@@ -1,0 +1,120 @@
+use super::*;
+use crate::config::Config;
+use seam_net::JoinError;
+
+#[test]
+fn removed_member_closes_joins_and_cannot_rejoin_until_explicitly_readmitted() {
+    let owner_id = Uuid::from_u128(701);
+    let member_id = Uuid::from_u128(702);
+    let owner_dir = temp_config_dir("sec01-owner");
+    let member_dir = temp_config_dir("sec01-member");
+
+    let (_om, ob) = MockPlatform::with_os(Os::Windows, vec![display(1, 1920, 1080)]);
+    let (_mm, mb) = MockPlatform::with_os(Os::MacOs, vec![display(2, 1440, 900)]);
+
+    let owner =
+        Engine::start_with_backend(owner_dir.clone(), ob, loopback_start_opts(owner_id, "Owner"))
+            .unwrap();
+    let member = Engine::start_with_backend(
+        member_dir.clone(),
+        mb,
+        loopback_start_opts(member_id, "Member"),
+    )
+    .unwrap();
+
+    let code = owner.create_space("SecSpace", None).unwrap();
+    let owner_addr = owner.listen_addr().unwrap();
+    assert!(owner.snapshot().space.unwrap().allow_joins);
+    assert!(!owner.snapshot().joins_closed_by_removal);
+
+    member.join_space_at(&code, None, &[owner_addr]).unwrap();
+    let wait = Duration::from_secs(5);
+    assert!(wait_until(wait, || {
+        owner.snapshot().peers.iter().any(|p| p.id == member_id && p.online)
+    }));
+
+    // Remove member: joins close automatically and snapshot flags joins_closed_by_removal.
+    owner.remove_member(member_id).unwrap();
+    let snap = owner.snapshot();
+    assert!(!snap.space.unwrap().allow_joins);
+    assert!(snap.joins_closed_by_removal);
+
+    // Wait for member to notice removal.
+    assert!(wait_until(wait, || member.snapshot().space.is_none()));
+
+    // 1. Removed member cannot rejoin while joins are closed.
+    let err = member.join_space_at(&code, None, &[owner_addr]).unwrap_err();
+    assert_eq!(err, JoinError::JoinsClosed);
+
+    // 2. Even after owner re-opens joins, removed member's static key is still refused.
+    owner.set_allow_joins(true).unwrap();
+    assert!(!owner.snapshot().joins_closed_by_removal);
+    let err2 = member.join_space_at(&code, None, &[owner_addr]).unwrap_err();
+    assert_eq!(
+        err2,
+        JoinError::JoinsClosed,
+        "revoked static key must be refused even when joins are reopened"
+    );
+
+    // 3. Owner explicitly re-admits the removed static key -> member can join again.
+    let cfg = Config::load_or_create(&owner_dir, None, None).unwrap();
+    assert_eq!(cfg.revoked_static_pubs.len(), 1);
+    owner
+        .allow_removed_static_key(&cfg.revoked_static_pubs[0])
+        .unwrap();
+    member.join_space_at(&code, None, &[owner_addr]).unwrap();
+    assert!(wait_until(wait, || {
+        owner.snapshot().peers.iter().any(|p| p.id == member_id && p.online)
+    }));
+
+    member.shutdown();
+    owner.shutdown();
+    let _ = std::fs::remove_dir_all(owner_dir);
+    let _ = std::fs::remove_dir_all(member_dir);
+}
+
+#[test]
+fn remote_audio_output_redirect_raises_visible_notice_and_snapshot_field() {
+    let a_id = Uuid::from_u128(711);
+    let b_id = Uuid::from_u128(712);
+    let a_dir = temp_config_dir("sec10-a");
+    let b_dir = temp_config_dir("sec10-b");
+
+    let (_am, ab) = MockPlatform::with_os(Os::Windows, vec![display(1, 1920, 1080)]);
+    let (_bm, bb) = MockPlatform::with_os(Os::MacOs, vec![display(2, 1440, 900)]);
+
+    let a = Engine::start_with_backend(a_dir.clone(), ab, loopback_start_opts(a_id, "A")).unwrap();
+    let b = Engine::start_with_backend(b_dir.clone(), bb, loopback_start_opts(b_id, "B")).unwrap();
+
+    let code = a.create_space("AudioNotice", None).unwrap();
+    b.join_space_at(&code, None, &[a.listen_addr().unwrap()]).unwrap();
+    let wait = Duration::from_secs(5);
+    assert!(wait_until(wait, || {
+        a.snapshot().peers.iter().any(|p| p.id == b_id && p.online)
+            && b.snapshot().peers.iter().any(|p| p.id == a_id && p.online)
+    }));
+
+    // Verify audio_send_enabled still defaults to true.
+    assert!(a.snapshot().options.audio_send_enabled);
+    assert!(a.snapshot().audio_redirected_by.is_none());
+
+    // B switches audio_output_host to itself -> A begins sending audio and MUST get a visible notice.
+    let mut a_events = a.subscribe();
+    b.set_audio_output_host(Some(b_id)).unwrap();
+
+    assert!(wait_until(wait, || a.snapshot().audio_redirected_by == Some(b_id)));
+    // The normal case must not raise an error toast.
+    std::thread::sleep(Duration::from_millis(200));
+    while let Ok(event) = a_events.try_recv() {
+        assert!(!matches!(event, crate::EngineEvent::Error(_)), "unexpected error event: {event:?}");
+    }
+
+    // Dismissing the notice clears Snapshot.audio_redirected_by.
+    a.dismiss_notice();
+    assert!(a.snapshot().audio_redirected_by.is_none());
+
+    b.shutdown();
+    a.shutdown();
+    let _ = std::fs::remove_dir_all(a_dir);
+    let _ = std::fs::remove_dir_all(b_dir);
+}

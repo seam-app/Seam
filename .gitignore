@@ -1,0 +1,17 @@
+target/
+*.log
+
+# Built packages live in GitHub Releases. This folder is the local copy.
+/installers/
+
+# Per-machine Cargo settings
+/.cargo/config.toml
+
+# Signing keys and certificates must live outside the repository
+*.p12
+*.pfx
+*.key
+*.key.pub
+*.pem
+seam-codesign*
+seam-updater*

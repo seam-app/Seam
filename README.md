@@ -1,0 +1,155 @@
+<div align="center">
+
+<img src="app/src-tauri/icons/128x128.png" width="96" alt="Seam logo">
+
+# Seam
+
+**One mouse, one keyboard, one clipboard and one set of speakers across your Windows and macOS computers.**
+
+[![Latest release](https://img.shields.io/github/v/release/zrscom/Seam?label=release)](https://github.com/zrscom/Seam/releases/latest)
+[![CI](https://github.com/zrscom/Seam/actions/workflows/ci.yml/badge.svg)](https://github.com/zrscom/Seam/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS-lightgrey)
+
+[Download](#download) · [Quick start](#quick-start) · [Build from source](#build-from-source) · [Contributing](CONTRIBUTING.md)
+
+</div>
+
+Seam joins the computers on your desk into one **Space**. Push the cursor past the edge of a monitor and it continues
+on the next computer, and the keyboard follows it. Copy on one machine and paste on another. Send the sound of any
+computer to the one that has your speakers. Everything stays on your local network and is encrypted end to end.
+
+## Features
+
+- **One cursor and keyboard.** Arrange every monitor of every computer on a shared canvas. Any computer can drive any
+  other; there is no fixed "server".
+- **Combine devices.** Use the mouse of one computer with the keyboard of another.
+- **Shared clipboard.** Text, images and files. A file copy is instant; the transfer starts when you paste.
+- **System audio.** Play the sound of one computer through another with low delay.
+- **Windows and macOS together.** Modifier keys are mapped between the two layouts.
+- **Private by design.** No account, no cloud, no telemetry. Computers find each other on the local network and talk
+  over encrypted connections (Noise protocol, ChaCha20-Poly1305).
+- **Built-in updates.** New versions arrive inside the app and install with one click. Updates are signed.
+- **Small and native.** Written in Rust with a Tauri interface. The installer is about 5 MB.
+
+## Download
+
+Get the latest installer from the **[Releases page](https://github.com/zrscom/Seam/releases/latest)**.
+
+| System | File | Requirements |
+| --- | --- | --- |
+| Windows | `Seam_<version>_x64-setup.exe` | Windows 11 (Windows 10 is best effort) |
+| macOS | `Seam_<version>_universal.dmg` | macOS 15 or newer, Apple Silicon or Intel |
+
+All computers in a Space should run the same version.
+
+<details>
+<summary><b>First launch on Windows</b></summary>
+
+The installer is not signed with a paid certificate, so SmartScreen may show "Windows protected your PC". Choose
+**More info → Run anyway**. When Windows Firewall asks, allow Seam on **private** networks.
+</details>
+
+<details>
+<summary><b>First launch on macOS</b></summary>
+
+The app is signed with the project's own certificate, not an Apple Developer ID, so macOS blocks the first launch:
+
+1. Open the `.dmg` and drag **Seam** to **Applications**.
+2. Open Seam once. macOS refuses to start it.
+3. Open **System Settings → Privacy & Security**, scroll down and press **Open Anyway**.
+
+Seam then asks for the permissions it needs, in **System Settings → Privacy & Security**:
+
+- **Accessibility**: to move the cursor and type on this Mac.
+- **Input Monitoring**: to read this Mac's mouse and keyboard.
+- **System Audio Recording**: only if you send this Mac's sound to another computer.
+
+Quit and reopen Seam after granting them.
+</details>
+
+## Quick start
+
+1. On the first computer press **Create space**. Seam shows a join code. You can add a password.
+2. On every other computer press **Join** and type the code.
+3. Open **Arrange**, drag the monitors so that their edges touch the way they stand on your desk, and press **Apply**.
+4. Move the cursor across a shared edge. You now control the other computer.
+
+Closing the window keeps Seam running in the tray. Choose **Quit** in the tray menu to stop it.
+
+> **Emergency release:** press **`Ctrl+Alt+Shift+Esc`** (`⌃⌥⇧Esc` on a Mac) at any time to return the cursor and
+> keyboard to the computer in front of you. Seam also does this by itself when the other computer stops answering,
+> goes to sleep or disconnects.
+
+## Network
+
+Seam works on a local network (Wi-Fi or Ethernet). It uses:
+
+| Port | Purpose |
+| --- | --- |
+| TCP and UDP `24800` | Control, input and audio (encrypted) |
+| TCP `24801` | Clipboard and file transfers (encrypted) |
+| UDP `5353` | mDNS discovery of other computers |
+
+If discovery is blocked on your network, you can connect by address from the app.
+
+## Build from source
+
+You need the [Rust toolchain](https://rustup.rs/). No Node.js or bundler is required: the interface in `ui/` is plain
+HTML, CSS and JavaScript.
+
+- **Windows:** Visual Studio Build Tools with the *Desktop development with C++* workload, and the WebView2 runtime
+  (included in Windows 11).
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`).
+
+```sh
+git clone https://github.com/zrscom/Seam.git
+cd Seam
+
+# Run the app
+cargo run -p seam-app
+
+# Run only the interface with fake data (no input hooks, no networking)
+cargo run -p seam-app --no-default-features --features mock-engine,custom-protocol
+```
+
+Build installers:
+
+```sh
+cargo install tauri-cli --version "^2" --locked
+
+# Windows: produces target/release/bundle/nsis/Seam_<version>_x64-setup.exe
+cd app/src-tauri && cargo tauri build --bundles nsis
+
+# macOS: builds, signs and installs Seam.app, and writes a .dmg to the Desktop
+bash scripts/build-macos.sh
+```
+
+There is also a headless command line client:
+
+```sh
+cargo run -p seam-daemon --bin seam-cli -- --help
+```
+
+How the code is organised is described in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Known limitations
+
+- **Elevated windows on Windows.** A Seam that runs as a normal user cannot send input to windows that run as
+  Administrator. Run Seam as Administrator if you need that.
+- **Windows lock screen and UAC prompts** do not accept remote input.
+- Computers must be on the same local network. Seam does not work over the internet.
+
+## Security
+
+Every connection is encrypted and authenticated. Joining a Space needs its code and, if you set one, its password. The
+Space owner can close joining and remove members. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Changes are listed in
+[CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE)

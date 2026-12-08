@@ -1,0 +1,347 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod bridge;
+mod updater;
+
+use std::sync::Mutex;
+
+use serde_json::Value;
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+
+/// Manages the tray menu, tooltip, and dot-indicator icon so they stay in sync with snapshots.
+pub(crate) struct TrayController {
+    menu: Menu<tauri::Wry>,
+    active: MenuItem<tauri::Wry>,
+    icon_normal: Image<'static>,
+    icon_dot: Image<'static>,
+    state: Mutex<TraySyncState>,
+}
+
+#[derive(Default)]
+struct TraySyncState {
+    update_item: Option<MenuItem<tauri::Wry>>,
+    last_active: String,
+    last_label: Option<(String, bool)>,
+    last_tooltip: String,
+    last_dot: bool,
+}
+
+impl TrayController {
+    fn new(
+        menu: Menu<tauri::Wry>,
+        active: MenuItem<tauri::Wry>,
+        icon_normal: Image<'static>,
+    ) -> Self {
+        let icon_dot = make_tray_dot_icon(&icon_normal);
+        Self {
+            menu,
+            active,
+            icon_normal,
+            icon_dot,
+            state: Mutex::new(TraySyncState {
+                last_tooltip: "Seam".into(),
+                ..TraySyncState::default()
+            }),
+        }
+    }
+
+    pub(crate) fn sync(&self, app: &AppHandle, snapshot: &Value) {
+        let active_id = &snapshot["activeHost"];
+        let local = &snapshot["local"];
+        let peer = snapshot["peers"]
+            .as_array()
+            .and_then(|peers| peers.iter().find(|p| p["id"] == *active_id));
+        let host_name = peer
+            .unwrap_or(local)["name"]
+            .as_str()
+            .unwrap_or("Seam");
+        let active_text = format!("Active computer · {host_name}");
+
+        let upd = &snapshot["update"];
+        let upd_state = upd["state"].as_str().unwrap_or("idle");
+        let avail = upd["available"].as_str();
+
+        let desired_item: Option<(String, bool)> = match upd_state {
+            "available" => avail.map(|v| (format!("Update to {v}…"), true)),
+            "downloading" => Some(("Downloading update".into(), false)),
+            "ready" => Some(("Restart to update…".into(), true)),
+            "error" => avail.map(|v| (format!("Update to {v}…"), true)),
+            _ => None,
+        };
+
+        let desired_tooltip = match upd_state {
+            "ready" => "Seam · Restart to update",
+            "available" | "downloading" => "Seam · Update available",
+            "error" if avail.is_some() => "Seam · Update available",
+            _ => "Seam",
+        };
+
+        let desired_dot = matches!(upd_state, "available" | "ready")
+            || (upd_state == "error" && avail.is_some());
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.last_active != active_text {
+            let _ = self.active.set_text(&active_text);
+            st.last_active = active_text;
+        }
+
+        if st.last_label != desired_item {
+            match (&desired_item, &st.update_item) {
+                (Some((text, enabled)), Some(item)) => {
+                    let _ = item.set_text(text);
+                    let _ = item.set_enabled(*enabled);
+                }
+                (Some((text, enabled)), None) => {
+                    if let Ok(item) = MenuItem::with_id(app, "update", text, *enabled, None::<&str>) {
+                        // Insert right after "Open Seam" (0) and "Active computer" (1).
+                        if self.menu.insert(&item, 2).is_ok() {
+                            st.update_item = Some(item);
+                        }
+                    }
+                }
+                (None, Some(item)) => {
+                    let _ = self.menu.remove(item);
+                    st.update_item = None;
+                }
+                (None, None) => {}
+            }
+            st.last_label = desired_item;
+        }
+
+        if let Some(tray) = app.tray_by_id("seam") {
+            if st.last_tooltip != desired_tooltip {
+                let _ = tray.set_tooltip(Some(desired_tooltip));
+                st.last_tooltip = desired_tooltip.into();
+            }
+            if st.last_dot != desired_dot {
+                let icon = if desired_dot {
+                    self.icon_dot.clone()
+                } else {
+                    self.icon_normal.clone()
+                };
+                let _ = tray.set_icon(Some(icon));
+                let _ = tray.set_icon_as_template(true);
+                st.last_dot = desired_dot;
+            }
+        }
+    }
+}
+
+/// Produces a monochrome tray icon variant with a filled 4px-on-16px-grid dot in the top-right
+/// corner (stays monochrome for macOS template rendering).
+fn make_tray_dot_icon(base: &Image<'static>) -> Image<'static> {
+    let w = base.width();
+    let h = base.height();
+    let mut rgba = base.rgba().to_vec();
+    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+        return base.clone();
+    }
+    // 4px diameter on a 16px grid -> radius = w * 0.125, centered near top-right corner.
+    let radius = (w as f32 * 0.14).max(2.0);
+    let cx = w as f32 - radius - (w as f32 * 0.04);
+    let cy = radius + (h as f32 * 0.04);
+    let r_outer = radius + 0.6;
+    let r_inner = (radius - 0.6).max(0.0);
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f32 + 0.5) - cx;
+            let dy = (y as f32 + 0.5) - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= r_outer {
+                let coverage = if dist <= r_inner {
+                    1.0
+                } else {
+                    ((r_outer - dist) / (r_outer - r_inner)).clamp(0.0, 1.0)
+                };
+                let idx = ((y * w + x) * 4) as usize;
+                let a = (coverage * 255.0).round() as u8;
+                if a >= rgba[idx + 3] {
+                    rgba[idx] = 255;
+                    rgba[idx + 1] = 255;
+                    rgba[idx + 2] = 255;
+                    rgba[idx + 3] = a;
+                }
+            }
+        }
+    }
+    Image::new_owned(rgba, w, h)
+}
+
+fn show_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+        #[cfg(target_os = "windows")]
+        let _ = window.set_skip_taskbar(false);
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        if let Some(bridge) = app.try_state::<bridge::Bridge>() {
+            bridge.set_app_window_focused(true);
+        }
+        let _ = window.emit("seam-window-shown", ());
+    }
+}
+
+fn hide_window(app: &AppHandle) {
+    if let Some(bridge) = app.try_state::<bridge::Bridge>() {
+        bridge.set_app_window_focused(false);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+        #[cfg(target_os = "windows")]
+        let _ = window.set_skip_taskbar(true);
+        #[cfg(target_os = "macos")]
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+}
+
+pub(crate) fn shutdown_engine(app: &AppHandle) {
+    if let Some(bridge) = app.try_state::<bridge::Bridge>() {
+        bridge.shutdown();
+    }
+}
+
+fn main() {
+    let login = tauri_plugin_autostart::Builder::new()
+        .app_name("Seam")
+        .arg("--background");
+    #[cfg(target_os = "macos")]
+    let login = login.macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent);
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_window(app)
+        }))
+        .plugin(login.build());
+    #[cfg(feature = "real-engine")]
+    let builder = builder.plugin(updater::build_plugin());
+    builder
+        .setup(|app| {
+            let startup_effect = updater::consume_startup_effect(app.handle());
+            let show = MenuItem::with_id(app, "show", "Open Seam", true, None::<&str>)?;
+            let active = MenuItem::with_id(app, "active", "Active computer", false, None::<&str>)?;
+            let separator = PredefinedMenuItem::separator(app)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &active, &separator, &quit])?;
+            let base_icon = app
+                .default_window_icon()
+                .expect("bundled Seam icon")
+                .clone()
+                .to_owned();
+            TrayIconBuilder::with_id("seam")
+                .icon(base_icon.clone())
+                .icon_as_template(true)
+                .tooltip("Seam")
+                .menu(&menu)
+                .show_menu_on_left_click(cfg!(target_os = "macos"))
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_window(app),
+                    "update" => {
+                        show_window(app);
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.emit("seam-update-open", ());
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if !cfg!(target_os = "macos") {
+                            show_window(tray.app_handle());
+                        }
+                    }
+                })
+                .build(app)?;
+            app.manage(TrayController::new(menu, active, base_icon));
+            bridge::attach(app.handle(), startup_effect.show_updated_notice)?;
+            let start_hidden = startup_effect.start_hidden
+                || std::env::args_os().any(|arg| arg == "--background");
+            if start_hidden {
+                hide_window(app.handle());
+            } else {
+                show_window(app.handle());
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                hide_window(window.app_handle());
+            }
+            WindowEvent::Focused(focused) => {
+                if let Some(bridge) = window.app_handle().try_state::<bridge::Bridge>() {
+                    bridge.set_app_window_focused(*focused);
+                }
+            }
+            _ => {}
+        })
+        .invoke_handler(tauri::generate_handler![
+            bridge::get_snapshot,
+            bridge::create_space,
+            bridge::join_space,
+            bridge::leave_space,
+            bridge::apply_layout,
+            bridge::move_display,
+            bridge::snap_host_displays,
+            bridge::validate_layout,
+            bridge::set_host_lock_arrangement,
+            bridge::revert_layout,
+            bridge::set_options,
+            bridge::cancel_transfer,
+            bridge::request_permissions,
+            bridge::request_permission,
+            bridge::relaunch_app,
+            bridge::set_allow_joins,
+            bridge::remove_member,
+            bridge::change_password,
+            bridge::connect_manual,
+            bridge::dismiss_notice,
+            bridge::set_audio_output_host,
+            bridge::set_audio_send,
+            bridge::request_audio_permission,
+            bridge::restart_audio,
+            updater::check_update,
+            updater::install_update
+        ])
+        .build(tauri::generate_context!())
+        .expect("could not build Seam")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = event {
+                show_window(app);
+            }
+            if let RunEvent::Exit = event {
+                shutdown_engine(app);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_dot_icon_adds_opaque_top_right_dot_without_changing_dimensions() {
+        let base = Image::new_owned(vec![0u8; 32 * 32 * 4], 32, 32);
+        let dotted = make_tray_dot_icon(&base);
+        assert_eq!(dotted.width(), 32);
+        assert_eq!(dotted.height(), 32);
+        // Top-right area should now have opaque white pixels; bottom-left stays transparent.
+        let top_right_idx = ((5 * 32 + 26) * 4) as usize;
+        assert_eq!(dotted.rgba()[top_right_idx + 3], 255);
+        let bottom_left_idx = ((26 * 32 + 5) * 4) as usize;
+        assert_eq!(dotted.rgba()[bottom_left_idx + 3], 0);
+    }
+}

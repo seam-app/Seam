@@ -1,0 +1,252 @@
+{
+  "local": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "name": "Studio PC",
+    "os": "Windows"
+  },
+  "space": {
+    "code": "K7QF-2M9X-HD",
+    "name": "Studio",
+    "isOwner": true,
+    "ownerId": "00000000-0000-4000-8000-000000000001",
+    "allowJoins": true,
+    "hasPassword": false,
+    "members": [
+      {
+        "hostId": "00000000-0000-4000-8000-000000000001",
+        "name": "Studio PC",
+        "os": "Windows",
+        "online": true
+      },
+      {
+        "hostId": "00000000-0000-4000-8000-000000000002",
+        "name": "MacBook Pro",
+        "os": "MacOs",
+        "online": true
+      },
+      {
+        "hostId": "00000000-0000-4000-8000-000000000003",
+        "name": "Mac mini",
+        "os": "MacOs",
+        "online": true
+      }
+    ]
+  },
+  "peers": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "name": "Studio PC",
+      "os": "Windows",
+      "online": true,
+      "latencyMs": null,
+      "displays": [
+        {
+          "id": 1,
+          "name": "DELL U2723QE",
+          "localX": 0,
+          "localY": 0,
+          "width": 2560,
+          "height": 1440,
+          "scale": 1,
+          "primary": true
+        },
+        {
+          "id": 2,
+          "name": "LG 24MP60",
+          "localX": 2560,
+          "localY": 180,
+          "width": 1920,
+          "height": 1080,
+          "scale": 1,
+          "primary": false
+        }
+      ],
+      "lockArrangement": false,
+      "link": {
+        "rttMs": 3,
+        "jitterMs": 0.5,
+        "lossPct": 0,
+        "transport": "udp"
+      },
+      "address": "192.168.1.12"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "name": "MacBook Pro",
+      "os": "MacOs",
+      "online": true,
+      "latencyMs": 2,
+      "displays": [
+        {
+          "id": 1,
+          "name": "Built-in Retina Display",
+          "localX": 0,
+          "localY": 0,
+          "width": 1512,
+          "height": 982,
+          "scale": 2,
+          "primary": true
+        },
+        {
+          "id": 2,
+          "name": "DELL P2423 (rotated)",
+          "localX": 1512,
+          "localY": -938,
+          "width": 1080,
+          "height": 1920,
+          "scale": 1,
+          "primary": false
+        }
+      ],
+      "lockArrangement": false,
+      "link": {
+        "rttMs": 3,
+        "jitterMs": 0.6,
+        "lossPct": 0,
+        "transport": "udp"
+      },
+      "address": "192.168.1.31"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000003",
+      "name": "Mac mini",
+      "os": "MacOs",
+      "online": true,
+      "latencyMs": null,
+      "displays": [
+        {
+          "id": 1,
+          "name": "LG UltraFine 4K",
+          "localX": 0,
+          "localY": 0,
+          "width": 1920,
+          "height": 1080,
+          "scale": 2,
+          "primary": true
+        }
+      ],
+      "lockArrangement": false,
+      "link": {
+        "rttMs": 2,
+        "jitterMs": 0.3,
+        "lossPct": 0,
+        "transport": "udp"
+      },
+      "address": "192.168.1.24"
+    }
+  ],
+  "layout": {
+    "version": 1,
+    "updatedBy": "00000000-0000-4000-8000-000000000001",
+    "placements": [
+      {
+        "host": "00000000-0000-4000-8000-000000000001",
+        "displayId": 1,
+        "gx": 0,
+        "gy": 0,
+        "w": 2560,
+        "h": 1440
+      },
+      {
+        "host": "00000000-0000-4000-8000-000000000001",
+        "displayId": 2,
+        "gx": 2560,
+        "gy": 180,
+        "w": 1920,
+        "h": 1080
+      },
+      {
+        "host": "00000000-0000-4000-8000-000000000002",
+        "displayId": 1,
+        "gx": 2968,
+        "gy": 1260,
+        "w": 1512,
+        "h": 982
+      },
+      {
+        "host": "00000000-0000-4000-8000-000000000002",
+        "displayId": 2,
+        "gx": 4480,
+        "gy": 0,
+        "w": 1080,
+        "h": 1920
+      },
+      {
+        "host": "00000000-0000-4000-8000-000000000003",
+        "displayId": 1,
+        "gx": -1920,
+        "gy": 180,
+        "w": 1920,
+        "h": 1080
+      }
+    ],
+    "hostLocks": {
+      "00000000-0000-4000-8000-000000000001": false,
+      "00000000-0000-4000-8000-000000000002": false,
+      "00000000-0000-4000-8000-000000000003": false
+    }
+  },
+  "activeHost": "00000000-0000-4000-8000-000000000002",
+  "permissions": {
+    "accessibility": true,
+    "inputMonitoring": true,
+    "elevated": false,
+    "note": null,
+    "captureActive": true,
+    "needsRestart": false
+  },
+  "options": {
+    "cornerDeadzone": 4,
+    "hotkey": "Ctrl+Alt+Shift+Esc",
+    "clipboardSync": true,
+    "startAtLogin": false,
+    "port": 24800,
+    "combineDevices": true,
+    "modifierLayout": "positional",
+    "clipboardMaxFileMb": 2048,
+    "audioSendEnabled": true
+  },
+  "audio": {
+    "outputHost": "00000000-0000-4000-8000-000000000002",
+    "sendEnabled": true,
+    "state": "streaming",
+    "latencyMs": 34,
+    "sources": []
+  },
+  "notice": null,
+  "transfers": [
+    {
+      "id": "clip-2",
+      "name": "Screenshots.zip",
+      "bytes": 18000000,
+      "total": 48000000,
+      "peer": "00000000-0000-4000-8000-000000000002",
+      "direction": "in",
+      "state": "active"
+    },
+    {
+      "id": "clip-1",
+      "name": "Notes.pdf",
+      "bytes": 0,
+      "total": 3200000,
+      "peer": "00000000-0000-4000-8000-000000000002",
+      "direction": "out",
+      "state": "queued"
+    }
+  ],
+  "hints": [],
+  "update": {
+    "current": "0.8.0",
+    "configured": true,
+    "available": "0.8.1",
+    "notes": "Audio no longer breaks up in long sessions.\nThe cursor enters at the edge it crossed.",
+    "state": "available",
+    "progress": null,
+    "message": null,
+    "interrupts": {
+      "cursor": true,
+      "audio": true,
+      "transfer": true
+    }
+  }
+}

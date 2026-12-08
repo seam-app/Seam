@@ -1,0 +1,3979 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use seam_proto::keymap::{self, hid, remap_modifier};
+use seam_proto::{
+    Button, FocusState, HostId, Layout, Message, ModifierLayout, MomentumPhase, Motion, Os,
+    ScrollEvent,
+};
+
+use crate::layout::{
+    check_local_exit_with_edge, resolve_exit_with_deadzone, Edge, Point, Target,
+    DEFAULT_CORNER_DEADZONE,
+};
+
+/// Maximum number of hops an in-flight input message may be relayed between hosts during a
+/// focus transition (prevents any possibility of a relay loop).
+pub const MAX_RELAY_HOPS: u8 = 2;
+
+/// Minimum local pointer movement distance (in logical units) within [`FOCUS_TAKE_MOTION_WINDOW_MS`]
+/// required on a non-focus host to steal focus back when `combine_devices == false`.
+pub const FOCUS_TAKE_MOTION_THRESHOLD: f64 = 6.0;
+
+/// Sliding time window (milliseconds) for accumulating local pointer movement toward
+/// [`FOCUS_TAKE_MOTION_THRESHOLD`] when `combine_devices == false`. Prevents slow 1-px resting
+/// optical-sensor jitter/drift over seconds from accumulating into a spurious `FocusTake`.
+pub const FOCUS_TAKE_MOTION_WINDOW_MS: u64 = 200;
+
+/// Cooldown (milliseconds) after receiving a `FocusGrant` across a display edge during which an
+/// immediate reverse crossing back off that same entry edge is ignored unless the cursor first
+/// moves inward by [`CROSSING_INWARD_CLEAR_PX`]. Prevents edge-seam ping-pong / oscillation.
+pub const CROSSING_REVERSE_COOLDOWN_MS: u64 = 150;
+
+/// Inward movement distance (logical units away from the entry edge) that immediately clears the
+/// post-crossing reverse cooldown so deliberate quick returns remain responsive.
+pub const CROSSING_INWARD_CLEAR_PX: f64 = 8.0;
+
+/// Maximum number of local triggering/follow-up events buffered while waiting (~1 RTT) for
+/// `FocusGrant` after sending `FocusTake`.
+pub const MAX_PENDING_TAKE_EVENTS: usize = 64;
+
+/// Maximum time (milliseconds) a non-focus host waits for `FocusGrant` after sending `FocusTake`
+/// before expiring `take_pending` so a dropped/ignored `FocusTake` (e.g., peer still processing
+/// a mode toggle or partial mesh) can never wedge local input.
+pub const FOCUS_TAKE_PENDING_TIMEOUT_MS: u64 = 350;
+
+/// Maximum focus epoch accepted over the network (exclusive ceiling: valid wire epochs are
+/// strictly `< MAX_WIRE_EPOCH`, preventing `u64::MAX` LWW lockouts and `+ 1` ceiling bricking).
+pub const MAX_WIRE_EPOCH: u64 = u64::MAX / 2;
+
+/// Maximum single-message jump allowed ahead of a host's local Lamport counter (focus epochs,
+/// availability fences, layout/options versions, topology profile `last_used`, clipboard seqs).
+///
+/// 100 million allows a computer offline for months/years in a heavily used Space (e.g. 10,000
+/// crossings/day for >25 years) to catch up seamlessly, while making it infeasible for a malicious
+/// peer to reach `u64::MAX / 2` (~9.2e10 packets).
+pub const MAX_COUNTER_JUMP: u64 = 100_000_000;
+
+/// Returns `true` when an incoming remote Lamport counter is strictly within `(0, ceiling)` and
+/// does not jump more than [`MAX_COUNTER_JUMP`] ahead of `local`.
+#[inline]
+pub const fn wire_counter_valid(incoming: u64, local: u64, ceiling: u64) -> bool {
+    incoming > 0 && incoming < ceiling && incoming <= local.saturating_add(MAX_COUNTER_JUMP)
+}
+
+/// Advance a local Lamport counter by 1 without ever reaching or exceeding `ceiling`.
+#[inline]
+pub const fn next_wire_counter(current: u64, ceiling: u64) -> u64 {
+    let max_local = ceiling.saturating_sub(1);
+    let next = current.saturating_add(1);
+    if next > max_local {
+        max_local
+    } else {
+        next
+    }
+}
+
+/// Maximum simultaneously held or relayed HID keys tracked per remote peer (bounds receiver memory
+/// and prevents massive OS key-release storms on disconnect).
+pub const MAX_HELD_KEYS_PER_PEER: usize = 128;
+
+/// Return `true` if `incoming` supersedes `current` according to the Space-wide focus LWW rule:
+/// higher `epoch` wins; equal `epoch` breaks ties by higher `host` [`HostId`].
+#[inline]
+pub fn focus_precedes(incoming: FocusState, current: FocusState) -> bool {
+    (incoming.epoch, incoming.host) > (current.epoch, current.host)
+}
+
+/// Deterministic focus conflict resolution: returns whichever state wins under [`focus_precedes`]
+/// (if identical, keeps `current`).
+#[inline]
+pub fn merge_focus(current: FocusState, incoming: FocusState) -> FocusState {
+    if focus_precedes(incoming, current) {
+        incoming
+    } else {
+        current
+    }
+}
+
+/// A synthetic input-release event emitted when leaving a host, disconnecting, or shutting down
+/// so no key or mouse button is ever left stuck down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReleaseEvent {
+    MouseButtonUp { button: Button },
+    KeyUp { usage: u16 },
+}
+
+impl ReleaseEvent {
+    /// Convert this release event into a protocol v3 release [`Message`] (with zero motion sync
+    /// so releasing a key on an old focus host never moves its cursor).
+    pub fn into_message(self, hops: u8) -> Message {
+        match self {
+            ReleaseEvent::MouseButtonUp { button } => Message::MouseButton {
+                epoch: 0,
+                motion_seq: 0,
+                cum_dx: 0.0,
+                cum_dy: 0.0,
+                button,
+                down: false,
+                hops,
+            },
+            ReleaseEvent::KeyUp { usage } => Message::Key {
+                epoch: 0,
+                motion_seq: 0,
+                cum_dx: 0.0,
+                cum_dy: 0.0,
+                usage,
+                down: false,
+                hops,
+            },
+        }
+    }
+}
+
+/// Tracks currently pressed HID keys and mouse buttons in deterministic order and drains release
+/// events on disconnect or `ReleaseAll`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldInputs {
+    keys: BTreeSet<u16>,
+    buttons: BTreeSet<Button>,
+}
+
+impl HeldInputs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn on_key(&mut self, usage: u16, down: bool) {
+        if down {
+            self.keys.insert(usage);
+        } else {
+            self.keys.remove(&usage);
+        }
+    }
+
+    pub fn on_button(&mut self, button: Button, down: bool) {
+        if down {
+            self.buttons.insert(button);
+        } else {
+            self.buttons.remove(&button);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.buttons.is_empty()
+    }
+
+    pub fn held_keys(&self) -> &BTreeSet<u16> {
+        &self.keys
+    }
+
+    pub fn held_buttons(&self) -> &BTreeSet<Button> {
+        &self.buttons
+    }
+
+    /// Clear all held state and return deterministic release events (mouse buttons first, then keys).
+    pub fn drain_releases(&mut self) -> Vec<ReleaseEvent> {
+        let mut releases = Vec::with_capacity(self.buttons.len() + self.keys.len());
+        for button in std::mem::take(&mut self.buttons) {
+            releases.push(ReleaseEvent::MouseButtonUp { button });
+        }
+        for usage in std::mem::take(&mut self.keys) {
+            releases.push(ReleaseEvent::KeyUp { usage });
+        }
+        releases
+    }
+}
+
+/// Check whether `usage` is one of the modifiers participating in `Ctrl+Alt+Shift+Esc`.
+fn is_emergency_modifier(usage: u16) -> bool {
+    matches!(
+        usage,
+        hid::KEY_LEFT_CONTROL
+            | hid::KEY_RIGHT_CONTROL
+            | hid::KEY_LEFT_ALT
+            | hid::KEY_RIGHT_ALT
+            | hid::KEY_LEFT_SHIFT
+            | hid::KEY_RIGHT_SHIFT
+    )
+}
+
+/// Check whether pressing `usage` triggers the emergency release hotkey `Ctrl+Alt+Shift+Esc`.
+pub fn is_emergency_hotkey(held_keys: &BTreeSet<u16>, usage: u16, down: bool) -> bool {
+    if !down || usage != hid::KEY_ESCAPE {
+        return false;
+    }
+    let ctrl =
+        held_keys.contains(&hid::KEY_LEFT_CONTROL) || held_keys.contains(&hid::KEY_RIGHT_CONTROL);
+    let alt = held_keys.contains(&hid::KEY_LEFT_ALT) || held_keys.contains(&hid::KEY_RIGHT_ALT);
+    let shift =
+        held_keys.contains(&hid::KEY_LEFT_SHIFT) || held_keys.contains(&hid::KEY_RIGHT_SHIFT);
+    ctrl && alt && shift
+}
+
+/// A local input event queued on a non-focus host (`combine_devices == false`) while waiting for
+/// `FocusGrant` so the triggering event is applied locally once focus arrives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PendingLocalEvent {
+    MoveRel { dx: f64, dy: f64 },
+    Button { button: Button, down: bool },
+    Scroll(ScrollEvent),
+    Key { usage: u16, down: bool },
+}
+
+/// Side effect produced by [`FocusSession`] for the daemon engine to execute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FocusAction {
+    /// Enable (`true`) or disable (`false`) local pointer/keyboard grab.
+    SetGrab(bool),
+    /// Warp the local OS cursor to display-local logical coordinates `(x, y)` on `display_id`.
+    WarpLocal { display_id: u32, x: f64, y: f64 },
+    /// Inject a queued local triggering event after focus was granted back via `FocusTake`.
+    ReplayLocal(PendingLocalEvent),
+    /// Send a reliable TCP protocol message to peer `to`.
+    SendTcp { to: HostId, message: Message },
+    /// Broadcast a reliable TCP protocol message to all online peers (optionally skipping `except`).
+    BroadcastTcp {
+        except: Option<HostId>,
+        message: Message,
+    },
+    /// Send a cumulative relative motion sample to peer `to` (UDP fast path or TCP fallback).
+    SendMotion { to: HostId, motion: Motion },
+}
+
+/// Tracks a recent `FocusGrant` entry position so immediate jitter right on the entry seam does
+/// not ping-pong focus back to the previous host within [`CROSSING_REVERSE_COOLDOWN_MS`] unless
+/// the cursor first moves inward by [`CROSSING_INWARD_CLEAR_PX`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EntryEdgeGuard {
+    display_id: u32,
+    x: f64,
+    y: f64,
+    entered_at_ms: u64,
+    inward_cleared_x: bool,
+    inward_cleared_y: bool,
+}
+
+impl EntryEdgeGuard {
+    fn new(display_id: u32, x: f64, y: f64, entered_at_ms: u64) -> Self {
+        Self {
+            display_id,
+            x,
+            y,
+            entered_at_ms,
+            inward_cleared_x: false,
+            inward_cleared_y: false,
+        }
+    }
+
+    fn note_cursor(&mut self, display_id: u32, x: f64, y: f64) -> bool {
+        if display_id != self.display_id {
+            return false;
+        }
+        if (x - self.x).abs() >= CROSSING_INWARD_CLEAR_PX {
+            self.inward_cleared_x = true;
+        }
+        if (y - self.y).abs() >= CROSSING_INWARD_CLEAR_PX {
+            self.inward_cleared_y = true;
+        }
+        true
+    }
+
+    /// Returns `true` if exiting across `edge` at `(display_id, x, y)` at `now_ms` should be
+    /// suppressed as an immediate reverse bounce on the entry seam.
+    fn should_suppress_exit(&self, display_id: u32, x: f64, y: f64, edge: Edge, now_ms: u64) -> bool {
+        if display_id != self.display_id {
+            return false;
+        }
+        if now_ms.saturating_sub(self.entered_at_ms) >= CROSSING_REVERSE_COOLDOWN_MS {
+            return false;
+        }
+        const SEAM_MATCH_TOLERANCE_PX: f64 = 2.0;
+        match edge {
+            Edge::Left | Edge::Right => {
+                !self.inward_cleared_x && (x - self.x).abs() <= SEAM_MATCH_TOLERANCE_PX
+            }
+            Edge::Top | Edge::Bottom => {
+                !self.inward_cleared_y && (y - self.y).abs() <= SEAM_MATCH_TOLERANCE_PX
+            }
+        }
+    }
+}
+
+/// Pure, deterministic v0.2 single-cursor focus & forwarding state machine (one per host).
+///
+/// Invariants:
+/// - The Space replicates the cursor host and the host driving it for each focus epoch.
+/// - When `focus.host == local_host`, local capture is ungrabbed (passthrough) and this host
+///   decides all crossings from its real cursor (both local moves and injected moves).
+/// - A healthy remote-focus participant grabs capture. A detached participant keeps its local
+///   pointer until a fresh crossing.
+/// - Every forwarded key/button press remembers WHICH host received its `down` (and the exact
+///   remapped HID usage) so its `up` is always delivered to that same host even if focus moved.
+#[derive(Debug, Clone)]
+pub struct FocusSession {
+    local_host: HostId,
+    local_os: Os,
+    focus: FocusState,
+    last_granted_epoch: u64,
+    sleep_epoch_floor: u64,
+    capture_active: bool,
+    independent: bool,
+    // Released by Ctrl+Alt+Shift+Esc: no remote message (Focus, FocusGrant, FocusTake/device call)
+    // can clear this or re-grab local devices. Only a deliberate local edge crossing or a local
+    // click with Combine devices on (making this host the caller) ends it.
+    emergency_released: bool,
+    // The lock screen is showing. A device call never takes a password off this computer.
+    screen_locked: bool,
+    grabbed: bool,
+    combine_devices: bool,
+    modifier_layout: ModifierLayout,
+    corner_deadzone: f64,
+    last_local_cursor: (u32, f64, f64),
+    // Post-crossing reverse-bounce guard on the focus host.
+    entry_guard: Option<EntryEdgeGuard>,
+    // Per-epoch cumulative motion state while forwarding.
+    motion_seq: u64,
+    cum_dx: f64,
+    cum_dy: f64,
+    // Physical HID usage -> (target host that received down, remapped HID usage sent to target).
+    forwarded_keys: BTreeMap<u16, (HostId, u16)>,
+    // Mouse button -> target host that received down.
+    forwarded_buttons: BTreeMap<Button, HostId>,
+    // Keys and buttons passed through or replayed on this host while it held focus.
+    local_held: HeldInputs,
+    // Physical HID usages / mouse buttons that were already released on an old target when focus
+    // moved away, awaiting physical release so OS auto-repeats are not re-delivered on the new
+    // target and the physical release is not sent twice or leaked locally.
+    released_keys_awaiting_up: BTreeSet<u16>,
+    released_buttons_awaiting_up: BTreeSet<Button>,
+    // Modifiers observed across local/forward transitions for Ctrl+Alt+Shift+Esc detection.
+    observed_modifiers: BTreeSet<u16>,
+    // `combine_devices == false` focus-take state.
+    take_pending: bool,
+    take_pending_since_ms: Option<u64>,
+    take_motion_dx: f64,
+    take_motion_dy: f64,
+    take_motion_window_start_ms: Option<u64>,
+    pending_local_events: Vec<PendingLocalEvent>,
+    pending_local_keys: BTreeSet<u16>,
+    pending_local_buttons: BTreeSet<Button>,
+}
+
+impl FocusSession {
+    /// Create a new session starting locally focused at epoch 0 (ungrabbed).
+    pub fn new(local_host: HostId, local_os: Os) -> Self {
+        Self {
+            local_host,
+            local_os,
+            focus: FocusState::new(local_host, 0),
+            last_granted_epoch: 0,
+            sleep_epoch_floor: 0,
+            capture_active: true,
+            independent: false,
+            emergency_released: false,
+            screen_locked: false,
+            grabbed: false,
+            combine_devices: true,
+            modifier_layout: ModifierLayout::Positional,
+            corner_deadzone: DEFAULT_CORNER_DEADZONE,
+            last_local_cursor: (1, 100.0, 100.0),
+            entry_guard: None,
+            motion_seq: 0,
+            cum_dx: 0.0,
+            cum_dy: 0.0,
+            forwarded_keys: BTreeMap::new(),
+            forwarded_buttons: BTreeMap::new(),
+            local_held: HeldInputs::new(),
+            released_keys_awaiting_up: BTreeSet::new(),
+            released_buttons_awaiting_up: BTreeSet::new(),
+            observed_modifiers: BTreeSet::new(),
+            take_pending: false,
+            take_pending_since_ms: None,
+            take_motion_dx: 0.0,
+            take_motion_dy: 0.0,
+            take_motion_window_start_ms: None,
+            pending_local_events: Vec::new(),
+            pending_local_keys: BTreeSet::new(),
+            pending_local_buttons: BTreeSet::new(),
+        }
+    }
+
+    #[inline]
+    pub fn local_host(&self) -> HostId {
+        self.local_host
+    }
+
+    #[inline]
+    pub fn local_os(&self) -> Os {
+        self.local_os
+    }
+
+    #[inline]
+    pub fn focus(&self) -> FocusState {
+        self.focus
+    }
+
+    /// Returns `true` when this host currently owns the single Space cursor.
+    #[inline]
+    pub fn is_focus(&self) -> bool {
+        self.focus.host == self.local_host
+    }
+
+    /// A host waking from sleep or released via the emergency hotkey keeps its own pointer until
+    /// a deliberate local action.
+    pub fn local_pointer(&self) -> bool {
+        self.independent || self.emergency_released || self.is_focus()
+    }
+
+    #[inline]
+    pub fn is_independent(&self) -> bool {
+        self.independent
+    }
+
+    #[inline]
+    pub fn is_emergency_released(&self) -> bool {
+        self.emergency_released
+    }
+
+    #[inline]
+    pub fn is_screen_locked(&self) -> bool {
+        self.screen_locked
+    }
+
+    pub fn set_screen_locked(&mut self, locked: bool) {
+        self.screen_locked = locked;
+    }
+
+    /// With Combine devices on, a click made on this computer with its own pointing device calls
+    /// every device in the Space to it. A computer that kept its devices home after wake, unlock
+    /// or restart cannot learn about the click otherwise, and its keyboard would keep typing
+    /// locally. If this computer is not the agreed focus host yet, the click claims focus first.
+    ///
+    /// The call reuses `FocusTake`, which peers ignore while Combine devices is on: sent by the
+    /// focus host for itself at the current epoch it means "bring your devices here".
+    fn call_devices(&mut self) -> Vec<FocusAction> {
+        if !self.combine_devices || self.screen_locked {
+            return Vec::new();
+        }
+        let mut actions = Vec::with_capacity(2);
+        self.emergency_released = false;
+        self.independent = false;
+        if !self.is_focus() || self.focus.epoch == 0 {
+            self.focus = FocusState::new(self.local_host, self.next_epoch());
+            self.last_granted_epoch = self.focus.epoch;
+            self.entry_guard = None;
+            self.reset_forwarding_ephemeral();
+            actions.push(FocusAction::BroadcastTcp {
+                except: None,
+                message: Message::Focus {
+                    driver: self.local_host,
+                    host: self.local_host,
+                    epoch: self.focus.epoch,
+                },
+            });
+        }
+        actions.push(FocusAction::BroadcastTcp {
+            except: None,
+            message: Message::FocusTake {
+                epoch: self.focus.epoch,
+                requester: self.local_host,
+                display_id: 0,
+                x: 0.0,
+                y: 0.0,
+            },
+        });
+        actions
+    }
+
+    /// A device call from the focus host ends local independence, except at the lock screen.
+    fn on_device_call<F>(&mut self, from: HostId, epoch: u64, requester: HostId, is_peer_online: F) -> Vec<FocusAction>
+    where
+        F: Fn(HostId) -> bool,
+    {
+        if from != requester
+            || requester != self.focus.host
+            || requester == self.local_host
+            || epoch == 0
+            || epoch != self.focus.epoch
+            || !self.independent
+            || self.emergency_released
+            || self.screen_locked
+            || !is_peer_online(requester)
+        {
+            return Vec::new();
+        }
+        let mut actions = self.release_held_on_focus_change();
+        self.independent = false;
+        self.reset_forwarding_ephemeral();
+        self.entry_guard = None;
+        if self.capture_active && !self.grabbed {
+            self.grabbed = true;
+            actions.push(FocusAction::SetGrab(true));
+        }
+        actions
+    }
+
+    pub fn detach_input(&mut self) -> Vec<FocusAction> {
+        let mut actions = self.release_held_on_focus_change();
+        self.reset_forwarding_ephemeral();
+        self.observed_modifiers.clear();
+        self.entry_guard = None;
+        self.independent = true;
+        self.grabbed = false;
+        actions.push(FocusAction::SetGrab(false));
+        actions
+    }
+
+    /// A resume may arrive with no preceding suspend. Preserve keys already
+    /// held locally and make repeated wake notifications idempotent.
+    pub fn keep_input_local(&mut self) -> Vec<FocusAction> {
+        if self.local_pointer() {
+            self.independent = true;
+            Vec::new()
+        } else {
+            self.detach_input()
+        }
+    }
+
+    /// Key-up events may have happened on another desktop or during sleep.
+    pub fn resume_input(&mut self) {
+        self.released_keys_awaiting_up.clear();
+        self.released_buttons_awaiting_up.clear();
+    }
+
+    /// Highest epoch locally known (focus epoch or observed sleep fence).
+    #[inline]
+    pub fn epoch_anchor(&self) -> u64 {
+        self.focus.epoch.max(self.sleep_epoch_floor)
+    }
+
+    /// Returns `true` if `epoch` is strictly below `MAX_WIRE_EPOCH` and within the allowed jump
+    /// ahead of the local epoch anchor.
+    #[inline]
+    pub fn is_valid_wire_epoch(&self, epoch: u64) -> bool {
+        wire_counter_valid(epoch, self.epoch_anchor(), MAX_WIRE_EPOCH)
+    }
+
+    /// Remember an invalidated epoch even when this host has just reconnected.
+    pub fn observe_sleep_fence(&mut self, epoch: u64) {
+        if self.is_valid_wire_epoch(epoch) {
+            self.sleep_epoch_floor = self.sleep_epoch_floor.max(epoch);
+        }
+    }
+
+    fn next_epoch(&self) -> u64 {
+        next_wire_counter(self.epoch_anchor(), MAX_WIRE_EPOCH)
+    }
+
+    pub fn repair_focus(&mut self, owner: HostId) -> Vec<FocusAction> {
+        let mut actions = if self.independent || (self.is_focus() && owner == self.local_host) {
+            Vec::new()
+        } else {
+            self.release_held_on_focus_change()
+        };
+        // A lease timeout or disconnect can be the only evidence of suspend.
+        self.independent |= owner == self.local_host;
+        self.reset_forwarding_ephemeral();
+        self.entry_guard = None;
+        self.focus = FocusState::new(owner, self.next_epoch());
+        self.last_granted_epoch = self.focus.epoch;
+        self.grabbed = !self.local_pointer() && self.capture_active;
+        actions.push(FocusAction::SetGrab(self.grabbed));
+        actions.push(FocusAction::BroadcastTcp {
+            except: None,
+            message: Message::Focus { host: owner, driver: owner, epoch: self.focus.epoch },
+        });
+        actions
+    }
+
+    /// Returns the Space-wide focus host ID.
+    #[inline]
+    pub fn active_host(&self) -> HostId {
+        self.focus.host
+    }
+
+    #[inline]
+    pub fn is_grabbed(&self) -> bool {
+        self.grabbed
+    }
+
+    #[inline]
+    pub fn is_capture_active(&self) -> bool {
+        self.capture_active
+    }
+
+    /// Update whether the local OS input capture backend is currently running and healthy.
+    ///
+    /// When capture becomes inactive, releases any forwarded inputs and ungrabs locally so the
+    /// user is never trapped. While capture is inactive, this host will never enter grab/forward
+    /// mode. When capture recovers (`false -> true`), enters grab/forward mode only if a remote
+    /// peer currently holds focus and is online.
+    pub fn set_capture_active<F>(&mut self, active: bool, is_peer_online: F) -> Vec<FocusAction>
+    where
+        F: Fn(HostId) -> bool,
+    {
+        if self.capture_active == active {
+            return Vec::new();
+        }
+        self.capture_active = active;
+        if !active {
+            let mut actions = self.release_forwarded(true);
+            self.local_held = HeldInputs::new();
+            self.released_keys_awaiting_up.clear();
+            self.released_buttons_awaiting_up.clear();
+            self.reset_forwarding_ephemeral();
+            if self.grabbed {
+                self.grabbed = false;
+                actions.push(FocusAction::SetGrab(false));
+            }
+            return actions;
+        }
+
+        if !self.local_pointer() && !self.grabbed && is_peer_online(self.focus.host) {
+            self.grabbed = true;
+            return vec![FocusAction::SetGrab(true)];
+        }
+        Vec::new()
+    }
+
+    #[inline]
+    pub fn combine_devices(&self) -> bool {
+        self.combine_devices
+    }
+
+    /// Returns `true` when this non-focus host should forward its local devices (mouse, keyboard,
+    /// scroll, buttons) to the current focus host instead of requesting `FocusTake`.
+    #[inline]
+    fn should_forward_while_grabbed(&self) -> bool {
+        self.combine_devices || self.focus.driver == self.local_host
+    }
+
+    /// In separate-device mode only the host driving the cursor may send input for this epoch.
+    #[inline]
+    pub fn accepts_remote_input(&self, from: HostId) -> bool {
+        self.combine_devices || self.focus.driver == from
+    }
+
+    #[inline]
+    pub fn modifier_layout(&self) -> ModifierLayout {
+        self.modifier_layout
+    }
+
+    #[inline]
+    pub fn corner_deadzone(&self) -> f64 {
+        self.corner_deadzone
+    }
+
+    #[inline]
+    pub fn last_local_cursor(&self) -> (u32, f64, f64) {
+        self.last_local_cursor
+    }
+
+    /// The display watcher can still see the old OS position while the
+    /// injection worker is applying this grant.
+    pub fn at_granted_entry(&self) -> bool {
+        self.entry_guard
+            .is_some_and(|g| self.last_local_cursor == (g.display_id, g.x, g.y))
+    }
+
+    pub fn set_last_local_cursor(&mut self, display_id: u32, x: f64, y: f64) {
+        if x.is_finite() && y.is_finite() {
+            self.last_local_cursor = (display_id, x, y);
+            if let Some(ref mut guard) = self.entry_guard {
+                if !guard.note_cursor(display_id, x, y) {
+                    self.entry_guard = None;
+                }
+            }
+        }
+    }
+
+    pub fn set_options(
+        &mut self,
+        combine_devices: bool,
+        modifier_layout: ModifierLayout,
+        corner_deadzone: f64,
+    ) {
+        if self.combine_devices != combine_devices {
+            self.take_motion_dx = 0.0;
+            self.take_motion_dy = 0.0;
+            self.take_motion_window_start_ms = None;
+            if combine_devices {
+                self.take_pending = false;
+                self.take_pending_since_ms = None;
+                self.pending_local_events.clear();
+                self.released_keys_awaiting_up.append(&mut self.pending_local_keys);
+                self.released_buttons_awaiting_up.append(&mut self.pending_local_buttons);
+            }
+        }
+        self.combine_devices = combine_devices;
+        self.modifier_layout = modifier_layout;
+        self.corner_deadzone = corner_deadzone.max(0.0);
+    }
+
+    /// Initialize Space focus as the Space creator: starts as focus at epoch 1 so newly joining
+    /// peers (epoch 0) yield immediately upon connecting.
+    pub fn enter_space_as_creator(&mut self) -> Vec<FocusAction> {
+        self.sleep_epoch_floor = 0;
+        self.independent = false;
+        self.emergency_released = false;
+        let mut actions = self.release_forwarded(true);
+        self.released_keys_awaiting_up.clear();
+        self.released_buttons_awaiting_up.clear();
+        self.reset_forwarding_ephemeral();
+        self.entry_guard = None;
+        self.focus = FocusState::new(self.local_host, 1);
+        self.last_granted_epoch = 1;
+        if self.grabbed {
+            self.grabbed = false;
+            actions.push(FocusAction::SetGrab(false));
+        }
+        actions
+    }
+
+    /// Initialize Space focus as a joining host: starts ungrabbed at epoch 0 and enters forward
+    /// mode only after receiving the Space's current `Focus`.
+    pub fn enter_space_as_joiner(&mut self) -> Vec<FocusAction> {
+        self.sleep_epoch_floor = 0;
+        self.independent = false;
+        self.emergency_released = false;
+        let mut actions = self.release_forwarded(true);
+        self.released_keys_awaiting_up.clear();
+        self.released_buttons_awaiting_up.clear();
+        self.reset_forwarding_ephemeral();
+        self.entry_guard = None;
+        self.focus = FocusState::new(self.local_host, 0);
+        self.last_granted_epoch = 0;
+        if self.grabbed {
+            self.grabbed = false;
+            actions.push(FocusAction::SetGrab(false));
+        }
+        actions
+    }
+
+    /// Reset to standalone local mode when leaving a Space or shutting down.
+    pub fn leave_space(&mut self) -> Vec<FocusAction> {
+        self.sleep_epoch_floor = 0;
+        self.independent = false;
+        self.emergency_released = false;
+        let mut actions = self.release_forwarded(true);
+        actions.extend(self.release_held_on_focus_change());
+        self.observed_modifiers.clear();
+        self.released_keys_awaiting_up.clear();
+        self.released_buttons_awaiting_up.clear();
+        self.reset_forwarding_ephemeral();
+        self.entry_guard = None;
+        self.focus = FocusState::new(self.local_host, 0);
+        self.last_granted_epoch = 0;
+        if self.grabbed {
+            self.grabbed = false;
+            actions.push(FocusAction::SetGrab(false));
+        }
+        actions
+    }
+
+    /// Handle a local captured pointer motion event (using `now_ms = 0`).
+    ///
+    /// Returns `(suppress, actions)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_local_move<F>(
+        &mut self,
+        layout: &Layout,
+        local_display_id: Option<u32>,
+        local_x: f64,
+        local_y: f64,
+        dx: f64,
+        dy: f64,
+        is_peer_online: F,
+    ) -> (bool, Vec<FocusAction>)
+    where
+        F: Fn(HostId) -> bool,
+    {
+        self.on_local_move_at(
+            layout,
+            local_display_id,
+            local_x,
+            local_y,
+            dx,
+            dy,
+            0,
+            is_peer_online,
+        )
+    }
+
+    /// Handle a local captured pointer motion event at monotonic timestamp `now_ms`.
+    ///
+    /// Returns `(suppress, actions)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_local_move_at<F>(
+        &mut self,
+        layout: &Layout,
+        local_display_id: Option<u32>,
+        local_x: f64,
+        local_y: f64,
+        dx: f64,
+        dy: f64,
+        now_ms: u64,
+        is_peer_online: F,
+    ) -> (bool, Vec<FocusAction>)
+    where
+        F: Fn(HostId) -> bool,
+    {
+        if !self.capture_active {
+            return (false, Vec::new());
+        }
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
+
+        if self.local_pointer() {
+            let Some(display_id) = local_display_id else {
+                return (false, Vec::new());
+            };
+            let previous = self.last_local_cursor;
+            self.set_last_local_cursor(display_id, local_x, local_y);
+            let Some((edge, target)) = check_local_exit_with_edge(
+                layout,
+                self.local_host,
+                display_id,
+                Point::new(local_x, local_y),
+                dx,
+                dy,
+                self.corner_deadzone,
+            ) else {
+                return (false, Vec::new());
+            };
+            if target.host == self.local_host || !is_peer_online(target.host) {
+                return (false, Vec::new());
+            }
+            if let Some(guard) = self.entry_guard {
+                if guard.should_suppress_exit(display_id, local_x, local_y, edge, now_ms) {
+                    return (false, Vec::new());
+                }
+                if now_ms.saturating_sub(guard.entered_at_ms) >= CROSSING_REVERSE_COOLDOWN_MS {
+                    self.entry_guard = None;
+                }
+            }
+            if (self.independent || self.emergency_released) && previous.0 == display_id {
+                // Already resting on the seam after wake or emergency release. One jitter sample is
+                // not a fresh crossing; accept an outward push without waiting.
+                let (normal, previous_normal, outward) = match edge {
+                    Edge::Left | Edge::Right => (local_x, previous.1, dx.abs()),
+                    Edge::Top | Edge::Bottom => (local_y, previous.2, dy.abs()),
+                };
+                if (normal - previous_normal).abs() <= 1.0
+                    && self.accumulate_motion(outward, 0.0, now_ms) <= FOCUS_TAKE_MOTION_THRESHOLD.powi(2)
+                {
+                    return (false, Vec::new());
+                }
+            }
+            self.independent = false;
+            self.emergency_released = false;
+            let actions = self.grant_focus_to(target, self.local_host);
+            return (true, actions);
+        }
+
+        // Non-focus host (grabbed).
+        if self.should_forward_while_grabbed() {
+            if dx == 0.0 && dy == 0.0 {
+                return (true, Vec::new());
+            }
+            self.motion_seq += 1;
+            self.cum_dx += dx;
+            self.cum_dy += dy;
+            let motion = Motion {
+                epoch: self.focus.epoch,
+                seq: self.motion_seq,
+                cum_dx: self.cum_dx,
+                cum_dy: self.cum_dy,
+            };
+            return (
+                true,
+                vec![FocusAction::SendMotion {
+                    to: self.focus.host,
+                    motion,
+                }],
+            );
+        }
+
+        // `combine_devices == false`: keep cursor hidden until deliberate local motion exceeds
+        // `FOCUS_TAKE_MOTION_THRESHOLD` within `FOCUS_TAKE_MOTION_WINDOW_MS`, then request
+        // `FocusTake` and replay the accumulated motion locally once granted.
+        if dx == 0.0 && dy == 0.0 {
+            return (true, Vec::new());
+        }
+        self.expire_stale_take_pending(now_ms);
+        if self.take_pending {
+            self.push_pending_local(PendingLocalEvent::MoveRel { dx, dy });
+            return (true, Vec::new());
+        }
+
+        let dist2 = self.accumulate_motion(dx, dy, now_ms);
+        if dist2 > FOCUS_TAKE_MOTION_THRESHOLD * FOCUS_TAKE_MOTION_THRESHOLD {
+            let adx = self.take_motion_dx;
+            let ady = self.take_motion_dy;
+            self.take_motion_dx = 0.0;
+            self.take_motion_dy = 0.0;
+            self.take_motion_window_start_ms = None;
+            let actions = self.trigger_focus_take(
+                PendingLocalEvent::MoveRel { dx: adx, dy: ady },
+                now_ms,
+                is_peer_online,
+            );
+            return (true, actions);
+        }
+
+        (true, Vec::new())
+    }
+
+    fn accumulate_motion(&mut self, dx: f64, dy: f64, now_ms: u64) -> f64 {
+        match self.take_motion_window_start_ms {
+            Some(start) if now_ms.saturating_sub(start) > FOCUS_TAKE_MOTION_WINDOW_MS => {
+                self.take_motion_dx = 0.0;
+                self.take_motion_dy = 0.0;
+                self.take_motion_window_start_ms = Some(now_ms);
+            }
+            None => {
+                self.take_motion_window_start_ms = Some(now_ms);
+            }
+            Some(_) => {}
+        }
+
+        self.take_motion_dx += dx;
+        self.take_motion_dy += dy;
+        self.take_motion_dx * self.take_motion_dx + self.take_motion_dy * self.take_motion_dy
+    }
+
+    /// Handle a local captured mouse button event (using `now_ms = 0`).
+    ///
+    /// Returns `(suppress, actions)`.
+    pub fn on_local_button<F>(
+        &mut self,
+        button: Button,
+        down: bool,
+        is_peer_online: F,
+    ) -> (bool, Vec<FocusAction>)
+    where
+        F: Fn(HostId) -> bool,
+    {
+        self.on_local_button_at(button, down, 0, is_peer_online)
+    }
+
+    /// Handle a local captured mouse button event at monotonic timestamp `now_ms`.
+    ///
+    /// Returns `(suppress, actions)`.
+    pub fn on_local_button_at<F>(
+        &mut self,
+        button: Button,
+        down: bool,
+        now_ms: u64,
+        is_peer_online: F,
+    ) -> (bool, Vec<FocusAction>)
+    where
+        F: Fn(HostId) -> bool,
+    {
+        if !self.capture_active {
+            return (false, Vec::new());
+        }
+        // Always deliver a release for a previously forwarded button to the exact host that
+        // received its press, even if focus has since moved (including back to this host!).
+        if !down {
+            if let Some(target_host) = self.forwarded_buttons.remove(&button) {
+                let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(target_host);
+                return (
+                    true,
+                    vec![FocusAction::SendTcp {
+                        to: target_host,
+                        message: Message::MouseButton {
+                            epoch,
+                            motion_seq,
+                            cum_dx,
+                            cum_dy,
+                            button,
+                            down: false,
+                            hops: 0,
+                        },
+                    }],
+                );
+            }
+            if self.released_buttons_awaiting_up.remove(&button) {
+                return (true, Vec::new());
+            }
+            if !self.local_pointer() {
+                self.expire_stale_take_pending(now_ms);
+            }
+            if !self.local_pointer()
+                && self.take_pending
+                && self.pending_local_buttons.remove(&button)
+            {
+                self.push_pending_local(PendingLocalEvent::Button {
+                    button,
+                    down: false,
+                });
+                return (true, Vec::new());
+            }
+            self.local_held.on_button(button, false);
+            // Button was pressed locally before grab (or we are focus): let local OS handle up.
+            return (false, Vec::new());
+        }
+
+        self.released_buttons_awaiting_up.remove(&button);
+
+        if self.local_pointer() {
+            self.local_held.on_button(button, true);
+            return (false, self.call_devices());
+        }
+
+        if self.should_forward_while_grabbed() {
+            let target = self.focus.host;
+            self.forwarded_buttons.insert(button, target);
+            let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(target);
+            return (
+                true,
+                vec![FocusAction::SendTcp {
+                    to: target,
+                    message: Message::MouseButton {
+                        epoch,
+                        motion_seq,
+                        cum_dx,
+                        cum_dy,
+                        button,
+                        down: true,
+                        hops: 0,
+                    },
+                }],
+            );
+        }
+
+        // `combine_devices == false`: click takes focus back and replays click locally.
+        self.expire_stale_take_pending(now_ms);
+        self.pending_local_buttons.insert(button);
+        let actions = self.trigger_focus_take(
+            PendingLocalEvent::Button { button, down: true },
+            now_ms,
+            is_peer_online,
+        );
+        (true, actions)
+    }
+
+    /// Handle a local captured scroll event (using `now_ms = 0`).
+    ///
+    /// Returns `(suppress, actions)`.
+    pub fn on_local_scroll<F>(
+        &mut self,
+        ev: ScrollEvent,
+        is_peer_online: F,
+    ) -> (bool, Vec<FocusAction>)
+    where
+        F: Fn(HostId) -> bool,
+    {
+        self.on_local_scroll_at(ev, 0, is_peer_online)
+    }
+
+    /// Handle a local captured scroll event at monotonic timestamp `now_ms`.
+    ///
+    /// Returns `(suppress, actions)`.
+    pub fn on_local_scroll_at<F>(
+        &mut self,
+        ev: ScrollEvent,
+        now_ms: u64,
+        is_peer_online: F,
+    ) -> (bool, Vec<FocusAction>)
+    where
+        F: Fn(HostId) -> bool,
+    {
+        if !self.capture_active || self.local_pointer() {
+            return (false, Vec::new());
+        }
+
+        if self.should_forward_while_grabbed() {
+            let target = self.focus.host;
+            let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(target);
+            return (
+                true,
+                vec![FocusAction::SendTcp {
+                    to: target,
+                    message: Message::Scroll {
+                        epoch,
+                        motion_seq,
+                        cum_dx,
+                        cum_dy,
+                        ev,
+                        hops: 0,
+                    },
+                }],
+            );
+        }
+
+        self.expire_stale_take_pending(now_ms);
+        // `combine_devices == false`: ignore zero-delta phase markers (`MayBegin`/`Ended`/`Cancelled`)
+        // and residual trackpad momentum so resting fingers or coasting momentum cannot steal focus.
+        if !self.take_pending
+            && ((ev.dx == 0.0 && ev.dy == 0.0) || ev.momentum != MomentumPhase::None)
+        {
+            return (true, Vec::new());
+        }
+
+        let actions = self.trigger_focus_take(PendingLocalEvent::Scroll(ev), now_ms, is_peer_online);
+        (true, actions)
+    }
+
+    /// Handle a local captured keyboard event (`usage` is USB HID Usage Page `0x07`, `now_ms = 0`).
+    ///
+    /// `peer_os` returns `Some(os)` for currently online peers and `None` for offline peers.
+    /// Returns `(suppress, actions)`.
+    pub fn on_local_key<F>(
+        &mut self,
+        usage: u16,
+        down: bool,
+        peer_os: F,
+    ) -> (bool, Vec<FocusAction>)
+    where
+        F: Fn(HostId) -> Option<Os>,
+    {
+        self.on_local_key_at(usage, down, 0, peer_os)
+    }
+
+    /// Handle a local captured keyboard event at monotonic timestamp `now_ms`.
+    ///
+    /// `peer_os` returns `Some(os)` for currently online peers and `None` for offline peers.
+    /// Returns `(suppress, actions)`.
+    pub fn on_local_key_at<F>(
+        &mut self,
+        usage: u16,
+        down: bool,
+        now_ms: u64,
+        peer_os: F,
+    ) -> (bool, Vec<FocusAction>)
+    where
+        F: Fn(HostId) -> Option<Os>,
+    {
+        if !self.capture_active {
+            return (false, Vec::new());
+        }
+        if is_emergency_modifier(usage) {
+            if down {
+                self.observed_modifiers.insert(usage);
+            } else {
+                self.observed_modifiers.remove(&usage);
+            }
+        }
+
+        // Engine-level emergency hotkey detection (`Ctrl+Alt+Shift+Esc`): works in every state,
+        // repeatedly, unconditionally releasing local devices and blocking remote re-grab.
+        if is_emergency_hotkey(&self.observed_modifiers, usage, down) {
+            return (true, self.on_emergency_release());
+        }
+
+        self.expire_stale_take_pending(now_ms);
+
+        // Always deliver a key release for a previously forwarded key to the exact host that
+        // received its press, using the exact remapped usage that was sent on key-down, even
+        // if focus moved (including back to this host) or `modifier_layout` changed!
+        if !down {
+            if let Some((target_host, mapped_usage)) = self.forwarded_keys.remove(&usage) {
+                let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(target_host);
+                return (
+                    true,
+                    vec![FocusAction::SendTcp {
+                        to: target_host,
+                        message: Message::Key {
+                            epoch,
+                            motion_seq,
+                            cum_dx,
+                            cum_dy,
+                            usage: mapped_usage,
+                            down: false,
+                            hops: 0,
+                        },
+                    }],
+                );
+            }
+            if self.released_keys_awaiting_up.remove(&usage) {
+                return (true, Vec::new());
+            }
+            if !self.local_pointer() && self.pending_local_keys.remove(&usage) {
+                if self.take_pending {
+                    self.push_pending_local(PendingLocalEvent::Key { usage, down: false });
+                }
+                return (true, Vec::new());
+            }
+            self.local_held.on_key(usage, false);
+            // Key was pressed locally before grab (or we are focus): let local OS handle key-up.
+            return (false, Vec::new());
+        }
+
+        // Suppress OS key-repeat for a physical key that was already released on the previous
+        // focus host when focus moved away, so it is never delivered twice or onto the new host.
+        if self.released_keys_awaiting_up.contains(&usage) {
+            return (true, Vec::new());
+        }
+
+        if self.local_pointer() {
+            self.local_held.on_key(usage, true);
+            return (false, Vec::new());
+        }
+
+        if self.should_forward_while_grabbed() || self.forwarded_keys.contains_key(&usage) {
+            return self.forward_key_down(usage, peer_os);
+        }
+
+        // A real non-modifier press on a non-driving host takes focus and replays after grant.
+        // Bare modifier `FlagsChanged` / CapsLock events alone must not steal focus (avoids
+        //    spurious macOS FlagsChanged / modifier sync steals); emergency hotkey was already
+        //    checked above.
+        if !self.take_pending && keymap::is_modifier(usage) {
+            self.pending_local_keys.insert(usage);
+            return (true, Vec::new());
+        }
+        if !self.take_pending && usage == hid::KEY_CAPS_LOCK {
+            return (true, Vec::new());
+        }
+        if self.take_pending && self.pending_local_keys.contains(&usage) {
+            self.push_pending_local(PendingLocalEvent::Key { usage, down: true });
+            return (true, Vec::new());
+        }
+        self.pending_local_keys.insert(usage);
+        let actions = self.trigger_focus_take(
+            PendingLocalEvent::Key { usage, down: true },
+            now_ms,
+            |h| peer_os(h).is_some(),
+        );
+        (true, actions)
+    }
+
+    /// Handle a foreign software-injected pointer motion captured while grabbed (e.g., touchpad
+    /// driver, Logitech Options+, pen/tablet).
+    ///
+    /// Forwards while this host is driving or devices are combined. Never triggers `FocusTake`.
+    pub fn on_local_synthetic_move(&mut self, dx: f64, dy: f64) -> (bool, Vec<FocusAction>) {
+        if !self.capture_active || self.local_pointer() {
+            return (false, Vec::new());
+        }
+        if !self.should_forward_while_grabbed() {
+            return (true, Vec::new());
+        }
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
+        if dx == 0.0 && dy == 0.0 {
+            return (true, Vec::new());
+        }
+        self.motion_seq += 1;
+        self.cum_dx += dx;
+        self.cum_dy += dy;
+        let motion = Motion {
+            epoch: self.focus.epoch,
+            seq: self.motion_seq,
+            cum_dx: self.cum_dx,
+            cum_dy: self.cum_dy,
+        };
+        (
+            true,
+            vec![FocusAction::SendMotion {
+                to: self.focus.host,
+                motion,
+            }],
+        )
+    }
+
+    /// Handle a foreign software-injected mouse button event captured while grabbed.
+    ///
+    /// Forwards while driving or combining devices and balances previous presses across transitions.
+    pub fn on_local_synthetic_button(
+        &mut self,
+        button: Button,
+        down: bool,
+    ) -> (bool, Vec<FocusAction>) {
+        if !self.capture_active {
+            return (false, Vec::new());
+        }
+        if !down {
+            if let Some(target_host) = self.forwarded_buttons.remove(&button) {
+                let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(target_host);
+                return (
+                    true,
+                    vec![FocusAction::SendTcp {
+                        to: target_host,
+                        message: Message::MouseButton {
+                            epoch,
+                            motion_seq,
+                            cum_dx,
+                            cum_dy,
+                            button,
+                            down: false,
+                            hops: 0,
+                        },
+                    }],
+                );
+            }
+            if self.released_buttons_awaiting_up.remove(&button) {
+                return (true, Vec::new());
+            }
+            self.local_held.on_button(button, false);
+            return (!self.local_pointer(), Vec::new());
+        }
+        self.released_buttons_awaiting_up.remove(&button);
+        if self.local_pointer() {
+            self.local_held.on_button(button, true);
+            return (false, Vec::new());
+        }
+        if !self.should_forward_while_grabbed() {
+            return (true, Vec::new());
+        }
+        let target = self.focus.host;
+        self.forwarded_buttons.insert(button, target);
+        let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(target);
+        (
+            true,
+            vec![FocusAction::SendTcp {
+                to: target,
+                message: Message::MouseButton {
+                    epoch,
+                    motion_seq,
+                    cum_dx,
+                    cum_dy,
+                    button,
+                    down: true,
+                    hops: 0,
+                },
+            }],
+        )
+    }
+
+    /// Handle a foreign software-injected scroll event captured while grabbed.
+    ///
+    /// Forwards while driving or combining devices. Never triggers `FocusTake`.
+    pub fn on_local_synthetic_scroll(&mut self, ev: ScrollEvent) -> (bool, Vec<FocusAction>) {
+        if !self.capture_active || self.local_pointer() {
+            return (false, Vec::new());
+        }
+        if !self.should_forward_while_grabbed() {
+            return (true, Vec::new());
+        }
+        let target = self.focus.host;
+        let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(target);
+        (
+            true,
+            vec![FocusAction::SendTcp {
+                to: target,
+                message: Message::Scroll {
+                    epoch,
+                    motion_seq,
+                    cum_dx,
+                    cum_dy,
+                    ev,
+                    hops: 0,
+                },
+            }],
+        )
+    }
+
+    /// Handle a foreign software-injected key event captured while grabbed (e.g., on-screen
+    /// keyboard, IME, Logitech macro).
+    ///
+    /// Forwards while driving or combining devices and balances previous presses across transitions.
+    /// Synthetic keys never trigger a focus take or the emergency hotkey.
+    pub fn on_local_synthetic_key<F>(
+        &mut self,
+        usage: u16,
+        down: bool,
+        peer_os: F,
+    ) -> (bool, Vec<FocusAction>)
+    where
+        F: Fn(HostId) -> Option<Os>,
+    {
+        if !self.capture_active {
+            return (false, Vec::new());
+        }
+        if !down {
+            if let Some((target_host, mapped_usage)) = self.forwarded_keys.remove(&usage) {
+                let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(target_host);
+                return (
+                    true,
+                    vec![FocusAction::SendTcp {
+                        to: target_host,
+                        message: Message::Key {
+                            epoch,
+                            motion_seq,
+                            cum_dx,
+                            cum_dy,
+                            usage: mapped_usage,
+                            down: false,
+                            hops: 0,
+                        },
+                    }],
+                );
+            }
+            if self.released_keys_awaiting_up.remove(&usage) {
+                return (true, Vec::new());
+            }
+            self.local_held.on_key(usage, false);
+            return (!self.local_pointer(), Vec::new());
+        }
+        if self.released_keys_awaiting_up.contains(&usage) {
+            return (true, Vec::new());
+        }
+        if self.local_pointer() {
+            self.local_held.on_key(usage, true);
+            return (false, Vec::new());
+        }
+
+        self.forward_key_down(usage, peer_os)
+    }
+
+    fn forward_key_down<F>(&mut self, usage: u16, peer_os: F) -> (bool, Vec<FocusAction>)
+    where
+        F: Fn(HostId) -> Option<Os>,
+    {
+        if let Some(&(target_host, mapped_usage)) = self.forwarded_keys.get(&usage) {
+            let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(target_host);
+            return (
+                true,
+                vec![FocusAction::SendTcp {
+                    to: target_host,
+                    message: Message::KeyRepeat {
+                        epoch,
+                        motion_seq,
+                        cum_dx,
+                        cum_dy,
+                        usage: mapped_usage,
+                        hops: 0,
+                    },
+                }],
+            );
+        }
+
+        if !self.should_forward_while_grabbed() {
+            return (true, Vec::new());
+        }
+        let target = self.focus.host;
+        let target_os = peer_os(target).unwrap_or(self.local_os);
+        let mapped_usage = remap_modifier(usage, self.local_os, target_os, self.modifier_layout);
+        self.forwarded_keys.insert(usage, (target, mapped_usage));
+        let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(target);
+        (
+            true,
+            vec![FocusAction::SendTcp {
+                to: target,
+                message: Message::Key {
+                    epoch,
+                    motion_seq,
+                    cum_dx,
+                    cum_dy,
+                    usage: mapped_usage,
+                    down: true,
+                    hops: 0,
+                },
+            }],
+        )
+    }
+
+    /// Emergency release on this host (`Ctrl+Alt+Shift+Esc` or backend `EmergencyRelease`):
+    /// unconditionally releases forwarded inputs, takes Space-wide focus for this host, ungrabs,
+    /// and broadcasts `Focus`.
+    pub fn on_emergency_release(&mut self) -> Vec<FocusAction> {
+        self.observed_modifiers.clear();
+        let mut actions = self.release_forwarded(true);
+        self.reset_forwarding_ephemeral();
+        self.entry_guard = None;
+
+        let new_epoch = self.next_epoch();
+        self.focus = FocusState::new(self.local_host, new_epoch);
+        self.last_granted_epoch = new_epoch;
+        self.independent = true;
+        self.emergency_released = true;
+        self.grabbed = false;
+
+        actions.push(FocusAction::SetGrab(false));
+        actions.push(FocusAction::BroadcastTcp {
+            except: None,
+            message: Message::Focus {
+                driver: self.focus.driver,
+                host: self.local_host,
+                epoch: new_epoch,
+            },
+        });
+        actions
+    }
+
+    /// Handle an injected relative motion on the focus host whose real cursor hit an outer edge
+    /// of this host's display union (`Inject::move_rel_checked` returned `blocked: Some(edge)`).
+    pub fn on_injected_move_blocked<F>(
+        &mut self,
+        layout: &Layout,
+        display_id: u32,
+        x: f64,
+        y: f64,
+        blocked: Edge,
+        is_peer_online: F,
+    ) -> Vec<FocusAction>
+    where
+        F: Fn(HostId) -> bool,
+    {
+        self.on_injected_move_blocked_at(
+            self.focus.driver,
+            layout,
+            display_id,
+            x,
+            y,
+            blocked,
+            0,
+            is_peer_online,
+        )
+    }
+
+    /// Handle an injected relative motion on the focus host whose real cursor hit an outer edge
+    /// at monotonic timestamp `now_ms`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_injected_move_blocked_at<F>(
+        &mut self,
+        from: HostId,
+        layout: &Layout,
+        display_id: u32,
+        x: f64,
+        y: f64,
+        blocked: Edge,
+        now_ms: u64,
+        is_peer_online: F,
+    ) -> Vec<FocusAction>
+    where
+        F: Fn(HostId) -> bool,
+    {
+        self.set_last_local_cursor(display_id, x, y);
+        if !self.is_focus() || self.emergency_released {
+            return Vec::new();
+        }
+
+        let Some(target) = resolve_exit_with_deadzone(
+            layout,
+            self.local_host,
+            display_id,
+            Point::new(x, y),
+            blocked,
+            self.corner_deadzone,
+        ) else {
+            return Vec::new();
+        };
+
+        if target.host == self.local_host || !is_peer_online(target.host) {
+            return Vec::new();
+        }
+
+        if let Some(guard) = self.entry_guard {
+            if guard.should_suppress_exit(display_id, x, y, blocked, now_ms) {
+                return Vec::new();
+            }
+            if now_ms.saturating_sub(guard.entered_at_ms) >= CROSSING_REVERSE_COOLDOWN_MS {
+                self.entry_guard = None;
+            }
+        }
+
+        self.grant_focus_to(target, from)
+    }
+
+    /// Handle an incoming `Message::FocusGrant` granting focus to `to` at `(display_id, x, y)`.
+    pub fn on_focus_grant(
+        &mut self,
+        epoch: u64,
+        to: HostId,
+        display_id: u32,
+        x: f64,
+        y: f64,
+    ) -> Vec<FocusAction> {
+        self.on_focus_grant_at(FocusState::new(to, epoch), display_id, x, y, 0)
+    }
+
+    /// Handle an incoming `Message::FocusGrant` at monotonic timestamp `now_ms`.
+    pub fn on_focus_grant_at(
+        &mut self,
+        focus: FocusState,
+        display_id: u32,
+        x: f64,
+        y: f64,
+        now_ms: u64,
+    ) -> Vec<FocusAction> {
+        let epoch = focus.epoch;
+        if self.emergency_released
+            || focus.host != self.local_host
+            || focus.driver.is_nil()
+            || !self.is_valid_wire_epoch(epoch)
+            || !x.is_finite()
+            || !y.is_finite()
+        {
+            return Vec::new();
+        }
+
+        let accept = focus_precedes(focus, self.focus)
+            || (epoch == self.focus.epoch
+                && self.focus.host == self.local_host
+                && epoch > self.last_granted_epoch);
+        if !accept {
+            return Vec::new();
+        }
+
+        let mut actions = if self.local_pointer() {
+            Vec::new()
+        } else {
+            self.release_held_on_focus_change()
+        };
+
+        self.focus = focus;
+        self.last_granted_epoch = epoch;
+        self.grabbed = false;
+        self.motion_seq = 0;
+        self.cum_dx = 0.0;
+        self.cum_dy = 0.0;
+        self.take_pending = false;
+        self.take_pending_since_ms = None;
+        self.take_motion_dx = 0.0;
+        self.take_motion_dy = 0.0;
+        self.take_motion_window_start_ms = None;
+        self.entry_guard = Some(EntryEdgeGuard::new(display_id, x, y, now_ms));
+        self.last_local_cursor = (display_id, x, y);
+
+        let pending = std::mem::take(&mut self.pending_local_events);
+        self.pending_local_keys.clear();
+        self.pending_local_buttons.clear();
+
+        actions.reserve(2 + pending.len());
+        actions.push(FocusAction::SetGrab(false));
+        actions.push(FocusAction::WarpLocal { display_id, x, y });
+        self.replay_pending(pending, &mut actions);
+        actions
+    }
+
+    /// Handle a replicated `Message::Focus { host, epoch }` announcement.
+    ///
+    /// Applies `(epoch, host)` LWW conflict resolution, refusing to grab for an offline peer so
+    /// no host can ever be trapped.
+    pub fn on_focus_message<F>(
+        &mut self,
+        incoming: FocusState,
+        is_peer_online: F,
+    ) -> Vec<FocusAction>
+    where
+        F: Fn(HostId) -> bool,
+    {
+        if !self.is_valid_wire_epoch(incoming.epoch)
+            || incoming.host.is_nil()
+            || incoming.driver.is_nil()
+        {
+            return Vec::new();
+        }
+        if !focus_precedes(incoming, self.focus) {
+            return Vec::new();
+        }
+        if incoming.host != self.local_host && !is_peer_online(incoming.host) {
+            return Vec::new();
+        }
+
+        // A peer joining the mesh may echo our new focus before the grant arrives on its
+        // direct link. Keep capturing the trigger's up until the grant can replay both.
+        if self.take_pending
+            && incoming.host == self.local_host
+            && incoming.driver == self.local_host
+        {
+            return Vec::new();
+        }
+
+        let mut actions = if !self.independent
+            && !self.emergency_released
+            && (incoming.host != self.focus.host
+                || (!self.is_focus() && incoming.driver != self.focus.driver))
+        {
+            self.release_held_on_focus_change()
+        } else {
+            Vec::new()
+        };
+
+        self.released_keys_awaiting_up.append(&mut self.pending_local_keys);
+        self.released_buttons_awaiting_up.append(&mut self.pending_local_buttons);
+        self.focus = incoming;
+        self.entry_guard = None;
+        self.reset_forwarding_ephemeral();
+
+        if incoming.host == self.local_host {
+            if self.grabbed {
+                self.grabbed = false;
+                actions.push(FocusAction::SetGrab(false));
+            }
+            return actions;
+        }
+
+        if self.capture_active && !self.independent && !self.emergency_released && !self.grabbed {
+            self.grabbed = true;
+            actions.push(FocusAction::SetGrab(true));
+        }
+        actions
+    }
+
+    /// Handle an incoming `Message::FocusTake` from `from` requesting focus for `requester`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_focus_take<F>(
+        &mut self,
+        from: HostId,
+        epoch: u64,
+        requester: HostId,
+        display_id: u32,
+        x: f64,
+        y: f64,
+        is_peer_online: F,
+    ) -> Vec<FocusAction>
+    where
+        F: Fn(HostId) -> bool,
+    {
+        // With Combine devices on the same message is a device call from the focus host.
+        if self.combine_devices {
+            return self.on_device_call(from, epoch, requester, is_peer_online);
+        }
+        // `FocusTake` is only valid when `combine_devices == false`.
+        if self.emergency_released
+            || requester == self.local_host
+            || requester.is_nil()
+            || !self.is_valid_wire_epoch(epoch)
+            || !x.is_finite()
+            || !y.is_finite()
+        {
+            return Vec::new();
+        }
+
+        if self.is_focus() {
+            if epoch != self.focus.epoch || !is_peer_online(requester) {
+                return Vec::new();
+            }
+            return self.grant_focus_to(
+                Target {
+                    host: requester,
+                    display_id,
+                    x,
+                    y,
+                },
+                requester,
+            );
+        }
+
+        // Not currently focus: relay at most once (only when sent directly by `requester`, so
+        // `from == requester`) to prevent 3-node infinite relay loops and requester spoofing.
+        if from != requester {
+            return Vec::new();
+        }
+        let target = self.focus.host;
+        if target != from && target != requester && is_peer_online(target) {
+            return vec![FocusAction::SendTcp {
+                to: target,
+                message: Message::FocusTake {
+                    epoch: self.focus.epoch,
+                    requester,
+                    display_id,
+                    x: x as f32,
+                    y: y as f32,
+                },
+            }];
+        }
+
+        Vec::new()
+    }
+
+    /// Handle a peer disconnect / heartbeat timeout.
+    ///
+    /// Drops forwarded input tracking targeting `peer` (the peer releases everything on its side
+    /// on disconnect). If `peer` was the Space focus host, this host unconditionally becomes focus
+    /// of itself (ungrabbing locally) and broadcasts `Focus` at `epoch + 1` so surviving hosts
+    /// converge deterministically via `(epoch, host)` tie-breaking.
+    pub fn on_peer_disconnected(&mut self, peer: HostId) -> Vec<FocusAction> {
+        self.forwarded_keys.retain(|usage, (host, _)| {
+            if *host == peer {
+                self.released_keys_awaiting_up.insert(*usage);
+            }
+            *host != peer
+        });
+        self.forwarded_buttons.retain(|button, host| {
+            if *host == peer {
+                self.released_buttons_awaiting_up.insert(*button);
+            }
+            *host != peer
+        });
+
+        if self.focus.host != peer {
+            return Vec::new();
+        }
+
+        let new_epoch = self.next_epoch();
+        self.focus = FocusState::new(self.local_host, new_epoch);
+        self.last_granted_epoch = new_epoch;
+        self.grabbed = false;
+        self.entry_guard = None;
+        self.motion_seq = 0;
+        self.cum_dx = 0.0;
+        self.cum_dy = 0.0;
+        self.take_pending = false;
+        self.take_pending_since_ms = None;
+        self.take_motion_dx = 0.0;
+        self.take_motion_dy = 0.0;
+        self.take_motion_window_start_ms = None;
+
+        let pending = std::mem::take(&mut self.pending_local_events);
+        self.pending_local_keys.clear();
+        self.pending_local_buttons.clear();
+
+        let mut actions = Vec::with_capacity(2 + pending.len());
+        actions.push(FocusAction::SetGrab(false));
+        actions.push(FocusAction::BroadcastTcp {
+            except: Some(peer),
+            message: Message::Focus {
+                driver: self.focus.driver,
+                host: self.local_host,
+                epoch: new_epoch,
+            },
+        });
+        self.replay_pending(pending, &mut actions);
+        actions
+    }
+
+    /// Unconditionally take local focus (e.g. `Engine::force_local` / `shutdown` / `leave_space`
+    /// safety call): releases forwarded inputs, ungrabs, and broadcasts `Focus` if in a Space.
+    pub fn force_local(&mut self) -> Vec<FocusAction> {
+        if self.is_focus()
+            && !self.grabbed
+            && self.forwarded_keys.is_empty()
+            && self.forwarded_buttons.is_empty()
+        {
+            return Vec::new();
+        }
+        self.on_emergency_release()
+    }
+
+    /// Hand off the cursor when this focus host loses its last display.
+    pub fn on_last_display_removed(&mut self, target: Target) -> Vec<FocusAction> {
+        if !self.is_focus() || target.host == self.local_host {
+            return Vec::new();
+        }
+        self.grant_focus_to(target, self.focus.driver)
+    }
+
+    fn grant_focus_to(&mut self, target: Target, driver: HostId) -> Vec<FocusAction> {
+        let mut actions = if self.independent || self.emergency_released {
+            Vec::new()
+        } else {
+            self.release_held_on_focus_change()
+        };
+        let new_epoch = self.next_epoch();
+        self.focus = FocusState {
+            host: target.host,
+            epoch: new_epoch,
+            driver,
+        };
+        self.entry_guard = None;
+        self.reset_forwarding_ephemeral();
+
+        actions.reserve(3);
+        if self.capture_active && !self.independent && !self.emergency_released {
+            self.grabbed = true;
+            actions.push(FocusAction::SetGrab(true));
+        } else {
+            self.grabbed = false;
+        }
+        actions.push(FocusAction::SendTcp {
+            to: target.host,
+            message: Message::FocusGrant {
+                driver,
+                epoch: new_epoch,
+                to: target.host,
+                display_id: target.display_id,
+                x: target.x as f32,
+                y: target.y as f32,
+            },
+        });
+        actions.push(FocusAction::BroadcastTcp {
+            except: Some(target.host),
+            message: Message::Focus {
+                driver: self.focus.driver,
+                host: target.host,
+                epoch: new_epoch,
+            },
+        });
+        actions
+    }
+
+    fn expire_stale_take_pending(&mut self, now_ms: u64) {
+        if self.take_pending {
+            if let Some(since) = self.take_pending_since_ms {
+                if now_ms.saturating_sub(since) >= FOCUS_TAKE_PENDING_TIMEOUT_MS {
+                    self.take_pending = false;
+                    self.take_pending_since_ms = None;
+                    self.pending_local_events.clear();
+                    self.released_keys_awaiting_up.append(&mut self.pending_local_keys);
+                    self.released_buttons_awaiting_up.append(&mut self.pending_local_buttons);
+                }
+            }
+        }
+    }
+
+    fn trigger_focus_take<F>(
+        &mut self,
+        event: PendingLocalEvent,
+        now_ms: u64,
+        is_peer_online: F,
+    ) -> Vec<FocusAction>
+    where
+        F: Fn(HostId) -> bool,
+    {
+        if !self.take_pending {
+            // Apply modifiers held before the trigger so e.g. Ctrl+C replays as a chord.
+            for &usage in &self.pending_local_keys {
+                if keymap::is_modifier(usage) {
+                    self.pending_local_events.push(PendingLocalEvent::Key { usage, down: true });
+                }
+            }
+        }
+        self.push_pending_local(event);
+        if self.take_pending {
+            return Vec::new();
+        }
+
+        let focus_host = self.focus.host;
+        let (display_id, x, y) = self.last_local_cursor;
+
+        if !is_peer_online(focus_host) {
+            // Current focus host is offline — reclaim locally immediately so user is never trapped.
+            let new_epoch = self.next_epoch();
+            self.focus = FocusState::new(self.local_host, new_epoch);
+            self.last_granted_epoch = new_epoch;
+            self.grabbed = false;
+            self.motion_seq = 0;
+            self.cum_dx = 0.0;
+            self.cum_dy = 0.0;
+            self.take_pending = false;
+            self.take_pending_since_ms = None;
+            let pending = std::mem::take(&mut self.pending_local_events);
+            self.pending_local_keys.clear();
+            self.pending_local_buttons.clear();
+            let mut actions = Vec::with_capacity(3 + pending.len());
+            actions.push(FocusAction::SetGrab(false));
+            actions.push(FocusAction::WarpLocal { display_id, x, y });
+            actions.push(FocusAction::BroadcastTcp {
+                except: None,
+                message: Message::Focus {
+                    driver: self.focus.driver,
+                    host: self.local_host,
+                    epoch: new_epoch,
+                },
+            });
+            self.replay_pending(pending, &mut actions);
+            return actions;
+        }
+
+        self.take_pending = true;
+        self.take_pending_since_ms = Some(now_ms);
+        vec![FocusAction::SendTcp {
+            to: focus_host,
+            message: Message::FocusTake {
+                epoch: self.focus.epoch,
+                requester: self.local_host,
+                display_id,
+                x: x as f32,
+                y: y as f32,
+            },
+        }]
+    }
+
+    fn replay_pending(&mut self, pending: Vec<PendingLocalEvent>, actions: &mut Vec<FocusAction>) {
+        for ev in pending {
+            match ev {
+                PendingLocalEvent::Key { usage, down } => self.local_held.on_key(usage, down),
+                PendingLocalEvent::Button { button, down } => {
+                    self.local_held.on_button(button, down)
+                }
+                _ => {}
+            }
+            actions.push(FocusAction::ReplayLocal(ev));
+        }
+    }
+
+    fn push_pending_local(&mut self, event: PendingLocalEvent) {
+        if self.pending_local_events.len() < MAX_PENDING_TAKE_EVENTS {
+            self.pending_local_events.push(event);
+        }
+    }
+
+    fn motion_sync_for(&self, target_host: HostId) -> (u64, u64, f64, f64) {
+        if target_host == self.focus.host && !self.is_focus() {
+            (self.focus.epoch, self.motion_seq, self.cum_dx, self.cum_dy)
+        } else {
+            (0, 0, 0.0, 0.0)
+        }
+    }
+
+    fn reset_forwarding_ephemeral(&mut self) {
+        self.motion_seq = 0;
+        self.cum_dx = 0.0;
+        self.cum_dy = 0.0;
+        self.take_pending = false;
+        self.take_pending_since_ms = None;
+        self.take_motion_dx = 0.0;
+        self.take_motion_dy = 0.0;
+        self.take_motion_window_start_ms = None;
+        self.pending_local_events.clear();
+        self.pending_local_keys.clear();
+        self.pending_local_buttons.clear();
+    }
+
+    fn release_held_on_focus_change(&mut self) -> Vec<FocusAction> {
+        let mut actions = self.release_forwarded(false);
+        for release in self.local_held.drain_releases() {
+            let event = match release {
+                ReleaseEvent::KeyUp { usage } => {
+                    self.released_keys_awaiting_up.insert(usage);
+                    PendingLocalEvent::Key { usage, down: false }
+                }
+                ReleaseEvent::MouseButtonUp { button } => {
+                    self.released_buttons_awaiting_up.insert(button);
+                    PendingLocalEvent::Button {
+                        button,
+                        down: false,
+                    }
+                }
+            };
+            actions.push(FocusAction::ReplayLocal(event));
+        }
+        actions
+    }
+
+    fn release_forwarded(&mut self, send_release_all: bool) -> Vec<FocusAction> {
+        let mut actions = Vec::new();
+        let mut touched_hosts: BTreeSet<HostId> = BTreeSet::new();
+
+        for (button, host) in std::mem::take(&mut self.forwarded_buttons) {
+            self.released_buttons_awaiting_up.insert(button);
+            if send_release_all {
+                touched_hosts.insert(host);
+            }
+            actions.push(FocusAction::SendTcp {
+                to: host,
+                message: ReleaseEvent::MouseButtonUp { button }.into_message(0),
+            });
+        }
+        for (usage, (host, mapped_usage)) in std::mem::take(&mut self.forwarded_keys) {
+            self.released_keys_awaiting_up.insert(usage);
+            if send_release_all {
+                touched_hosts.insert(host);
+            }
+            actions.push(FocusAction::SendTcp {
+                to: host,
+                message: ReleaseEvent::KeyUp {
+                    usage: mapped_usage,
+                }
+                .into_message(0),
+            });
+        }
+        for host in touched_hosts {
+            actions.push(FocusAction::SendTcp {
+                to: host,
+                message: Message::ReleaseAll,
+            });
+        }
+        actions
+    }
+}
+
+/// Decision returned by [`ReceiverTracker`] when processing an incoming remote input message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReceiverDirective {
+    /// Inject the event locally on this host.
+    InjectLocal,
+    /// This host is not currently focus (or previously relayed this key/button); relay the
+    /// message verbatim to `to` with incremented `hops`.
+    Relay { to: HostId, hops: u8 },
+    /// Drop/ignore (e.g. stale or hop limit exceeded).
+    Ignore,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PeerMotionCursor {
+    epoch: u64,
+    last_seq: u64,
+    last_cum_dx: f64,
+    last_cum_dy: f64,
+    /// Set after a peer link drop/replacement (`PeerConnectionLost`) so a reconnecting peer in the
+    /// same focus epoch neither teleports (by subtracting 0 from a large running `cum`) nor gets
+    /// stuck (if it restarted cleanly from `seq = 1`).
+    reconnecting: bool,
+}
+
+/// Pure receiver-side tracker owned exclusively by the dedicated inject thread.
+///
+/// Tracks:
+/// - Per-peer locally injected held keys & buttons (supports simultaneous input from multiple
+///   computers when `combine_devices == true`).
+/// - Per-peer in-flight relayed keys & buttons so key/button releases always follow their press.
+/// - Per-peer cumulative motion sequence & sums so UDP loss/reordering self-heal and TCP
+///   button/key/scroll messages catch up outstanding motion without ever rewinding.
+#[derive(Debug, Default)]
+pub struct ReceiverTracker {
+    held_by_peer: HashMap<HostId, HeldInputs>,
+    relayed_keys: HashMap<(HostId, u16), HostId>,
+    relayed_buttons: HashMap<(HostId, Button), HostId>,
+    peer_motion: HashMap<HostId, PeerMotionCursor>,
+}
+
+impl ReceiverTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Apply a cumulative [`Motion`] sample from `from` for `current_focus_epoch`.
+    ///
+    /// Returns `Some((dx, dy))` to inject if `motion.epoch == current_focus_epoch` and
+    /// `motion.seq` is strictly newer than the last applied sequence for `(from, epoch)`.
+    pub fn apply_motion(
+        &mut self,
+        from: HostId,
+        motion: Motion,
+        current_focus_epoch: u64,
+    ) -> Option<(f64, f64)> {
+        if motion.epoch != current_focus_epoch
+            || motion.seq == 0
+            || !motion.cum_dx.is_finite()
+            || !motion.cum_dy.is_finite()
+        {
+            return None;
+        }
+
+        let cursor = self
+            .peer_motion
+            .entry(from)
+            .or_insert(PeerMotionCursor {
+                epoch: current_focus_epoch,
+                last_seq: 0,
+                last_cum_dx: 0.0,
+                last_cum_dy: 0.0,
+                reconnecting: false,
+            });
+        if cursor.epoch != current_focus_epoch {
+            *cursor = PeerMotionCursor {
+                epoch: current_focus_epoch,
+                last_seq: 0,
+                last_cum_dx: 0.0,
+                last_cum_dy: 0.0,
+                reconnecting: false,
+            };
+        }
+        if cursor.reconnecting {
+            cursor.reconnecting = false;
+            if motion.seq <= cursor.last_seq {
+                // Peer restarted its per-epoch sequence from `seq = 1` in the same epoch:
+                // reset baseline so motion resumes immediately without dropping packets.
+                cursor.last_seq = 0;
+                cursor.last_cum_dx = 0.0;
+                cursor.last_cum_dy = 0.0;
+            }
+            // Otherwise (`motion.seq > cursor.last_seq`, e.g. PeerLinkReplaced): keep
+            // `last_cum_dx/dy` so we diff incrementally and NEVER apply the raw cumulative sum
+            // as a giant teleport delta!
+        }
+        if motion.seq <= cursor.last_seq {
+            return None;
+        }
+
+        let dx = motion.cum_dx - cursor.last_cum_dx;
+        let dy = motion.cum_dy - cursor.last_cum_dy;
+        cursor.last_seq = motion.seq;
+        cursor.last_cum_dx = motion.cum_dx;
+        cursor.last_cum_dy = motion.cum_dy;
+
+        if dx == 0.0 && dy == 0.0 {
+            None
+        } else {
+            Some((dx, dy))
+        }
+    }
+
+    /// Catch up outstanding motion carried by a TCP `MouseButton` / `Scroll` / `Key` message
+    /// before injecting that event. Never rewinds if UDP has already advanced past `motion_seq`.
+    pub fn catch_up_motion(
+        &mut self,
+        from: HostId,
+        epoch: u64,
+        motion_seq: u64,
+        cum_dx: f64,
+        cum_dy: f64,
+        current_focus_epoch: u64,
+    ) -> Option<(f64, f64)> {
+        if motion_seq == 0 {
+            return None;
+        }
+        self.apply_motion(
+            from,
+            Motion {
+                epoch,
+                seq: motion_seq,
+                cum_dx,
+                cum_dy,
+            },
+            current_focus_epoch,
+        )
+    }
+
+    /// Clear motion cursors belonging to epochs older than `current_focus_epoch`.
+    pub fn prune_old_motion(&mut self, current_focus_epoch: u64) {
+        self.peer_motion
+            .retain(|_, c| c.epoch == current_focus_epoch);
+    }
+
+    /// Decide whether an incoming `Message::Key` from `from` should be injected locally,
+    /// relayed to the current focus host, or ignored.
+    pub fn on_key(
+        &mut self,
+        from: HostId,
+        usage: u16,
+        down: bool,
+        is_focus: bool,
+        focus_host: HostId,
+        hops: u8,
+    ) -> ReceiverDirective {
+        if usage == 0 {
+            return ReceiverDirective::Ignore;
+        }
+        if !down {
+            // 1. If WE injected the matching key-down from `from`, ALWAYS release locally even
+            //    if focus has since moved elsewhere!
+            if let Some(held) = self.held_by_peer.get_mut(&from) {
+                if held.held_keys().contains(&usage) {
+                    held.on_key(usage, false);
+                    return ReceiverDirective::InjectLocal;
+                }
+            }
+            // 2. If we relayed the matching key-down to another host, relay key-up there too.
+            if let Some(relayed_to) = self.relayed_keys.remove(&(from, usage)) {
+                if hops < MAX_RELAY_HOPS {
+                    return ReceiverDirective::Relay {
+                        to: relayed_to,
+                        hops: hops + 1,
+                    };
+                }
+                return ReceiverDirective::Ignore;
+            }
+            // 3. Not held locally and not previously relayed: if not focus, relay best-effort so
+            //    a key-up is never dropped during a switch.
+            if !is_focus && hops < MAX_RELAY_HOPS && focus_host != from {
+                return ReceiverDirective::Relay {
+                    to: focus_host,
+                    hops: hops + 1,
+                };
+            }
+            return ReceiverDirective::Ignore;
+        }
+
+        if is_focus {
+            let held = self.held_by_peer.entry(from).or_default();
+            if !held.held_keys().contains(&usage) && held.held_keys().len() >= MAX_HELD_KEYS_PER_PEER
+            {
+                return ReceiverDirective::Ignore;
+            }
+            held.on_key(usage, true);
+            return ReceiverDirective::InjectLocal;
+        }
+
+        if hops < MAX_RELAY_HOPS && focus_host != from {
+            if !self.relayed_keys.contains_key(&(from, usage)) {
+                let peer_relayed = self
+                    .relayed_keys
+                    .keys()
+                    .filter(|(origin, _)| *origin == from)
+                    .count();
+                if peer_relayed >= MAX_HELD_KEYS_PER_PEER {
+                    return ReceiverDirective::Ignore;
+                }
+            }
+            self.relayed_keys.insert((from, usage), focus_host);
+            return ReceiverDirective::Relay {
+                to: focus_host,
+                hops: hops + 1,
+            };
+        }
+        ReceiverDirective::Ignore
+    }
+
+    /// Decide how to handle an incoming `Message::KeyRepeat` from `from`.
+    ///
+    /// Only repeats a key that `from` already holds locally or has an active relay for (never
+    /// synthesizes a brand-new held key on an unsolicited `KeyRepeat`).
+    pub fn on_key_repeat(
+        &mut self,
+        from: HostId,
+        usage: u16,
+        _is_focus: bool,
+        _focus_host: HostId,
+        hops: u8,
+    ) -> ReceiverDirective {
+        if usage == 0 {
+            return ReceiverDirective::Ignore;
+        }
+        if self
+            .held_by_peer
+            .get(&from)
+            .is_some_and(|h| h.held_keys().contains(&usage))
+        {
+            return ReceiverDirective::InjectLocal;
+        }
+        if let Some(&relayed_to) = self.relayed_keys.get(&(from, usage)) {
+            if hops < MAX_RELAY_HOPS {
+                return ReceiverDirective::Relay {
+                    to: relayed_to,
+                    hops: hops + 1,
+                };
+            }
+        }
+        ReceiverDirective::Ignore
+    }
+
+    /// Decide how to handle an incoming `Message::MouseButton` from `from`.
+    pub fn on_button(
+        &mut self,
+        from: HostId,
+        button: Button,
+        down: bool,
+        is_focus: bool,
+        focus_host: HostId,
+        hops: u8,
+    ) -> ReceiverDirective {
+        if !down {
+            if let Some(held) = self.held_by_peer.get_mut(&from) {
+                if held.held_buttons().contains(&button) {
+                    held.on_button(button, false);
+                    return ReceiverDirective::InjectLocal;
+                }
+            }
+            if let Some(relayed_to) = self.relayed_buttons.remove(&(from, button)) {
+                if hops < MAX_RELAY_HOPS {
+                    return ReceiverDirective::Relay {
+                        to: relayed_to,
+                        hops: hops + 1,
+                    };
+                }
+                return ReceiverDirective::Ignore;
+            }
+            if !is_focus && hops < MAX_RELAY_HOPS && focus_host != from {
+                return ReceiverDirective::Relay {
+                    to: focus_host,
+                    hops: hops + 1,
+                };
+            }
+            return ReceiverDirective::Ignore;
+        }
+
+        if is_focus {
+            self.held_by_peer
+                .entry(from)
+                .or_default()
+                .on_button(button, true);
+            return ReceiverDirective::InjectLocal;
+        }
+
+        if hops < MAX_RELAY_HOPS && focus_host != from {
+            self.relayed_buttons.insert((from, button), focus_host);
+            return ReceiverDirective::Relay {
+                to: focus_host,
+                hops: hops + 1,
+            };
+        }
+        ReceiverDirective::Ignore
+    }
+
+    /// Decide how to handle an incoming `Message::Scroll` from `from`.
+    pub fn on_scroll(
+        &mut self,
+        from: HostId,
+        is_focus: bool,
+        focus_host: HostId,
+        hops: u8,
+    ) -> ReceiverDirective {
+        if is_focus {
+            return ReceiverDirective::InjectLocal;
+        }
+        if hops < MAX_RELAY_HOPS && focus_host != from {
+            return ReceiverDirective::Relay {
+                to: focus_host,
+                hops: hops + 1,
+            };
+        }
+        ReceiverDirective::Ignore
+    }
+
+    /// Release all locally held inputs and relayed inputs attributed to `from` on an explicit
+    /// `Message::ReleaseAll`, preserving `from`'s cumulative motion cursor so subsequent motion in
+    /// the same epoch does not re-apply the accumulated delta as a teleport.
+    pub fn on_peer_release_all(
+        &mut self,
+        from: HostId,
+    ) -> (Vec<ReleaseEvent>, Vec<(HostId, ReleaseEvent)>) {
+        self.drain_peer_held_and_relayed(from)
+    }
+
+    /// Release all locally held inputs and relayed inputs attributed to `from` when `from`'s link
+    /// drops or is replaced (`PeerConnectionLost`).
+    ///
+    /// Marks `from`'s cumulative motion cursor as `reconnecting` rather than erasing it so a
+    /// `PeerLinkReplaced` transition in the same epoch continues diffing incrementally (no
+    /// cumulative teleport), while a fresh peer restart from `seq = 1` resets cleanly.
+    pub fn on_peer_release_or_disconnect(
+        &mut self,
+        from: HostId,
+    ) -> (Vec<ReleaseEvent>, Vec<(HostId, ReleaseEvent)>) {
+        if let Some(cursor) = self.peer_motion.get_mut(&from) {
+            cursor.reconnecting = true;
+        }
+        self.drain_peer_held_and_relayed(from)
+    }
+
+    fn drain_peer_held_and_relayed(
+        &mut self,
+        from: HostId,
+    ) -> (Vec<ReleaseEvent>, Vec<(HostId, ReleaseEvent)>) {
+        let local_releases = self
+            .held_by_peer
+            .remove(&from)
+            .map(|mut h| h.drain_releases())
+            .unwrap_or_default();
+
+        let mut relayed_releases = Vec::new();
+        let relayed_btn_keys: Vec<(HostId, Button)> = self
+            .relayed_buttons
+            .keys()
+            .copied()
+            .filter(|(origin, _)| *origin == from)
+            .collect();
+        for key in relayed_btn_keys {
+            if let Some(target) = self.relayed_buttons.remove(&key) {
+                relayed_releases.push((target, ReleaseEvent::MouseButtonUp { button: key.1 }));
+            }
+        }
+        let relayed_key_keys: Vec<(HostId, u16)> = self
+            .relayed_keys
+            .keys()
+            .copied()
+            .filter(|(origin, _)| *origin == from)
+            .collect();
+        for key in relayed_key_keys {
+            if let Some(target) = self.relayed_keys.remove(&key) {
+                relayed_releases.push((target, ReleaseEvent::KeyUp { usage: key.1 }));
+            }
+        }
+
+        (local_releases, relayed_releases)
+    }
+
+    /// Release inputs forwarded on behalf of other hosts before local sleep.
+    pub fn release_all_relayed(&mut self) -> Vec<(HostId, ReleaseEvent)> {
+        let mut releases = Vec::new();
+        for ((_, usage), host) in self.relayed_keys.drain() {
+            releases.push((host, ReleaseEvent::KeyUp { usage }));
+        }
+        for ((_, button), host) in self.relayed_buttons.drain() {
+            releases.push((host, ReleaseEvent::MouseButtonUp { button }));
+        }
+        releases
+    }
+
+    pub fn release_all_local(&mut self) -> Vec<ReleaseEvent> {
+        self.peer_motion.clear();
+        self.relayed_keys.clear();
+        self.relayed_buttons.clear();
+        let mut all = Vec::new();
+        let mut peers: Vec<HostId> = self.held_by_peer.keys().copied().collect();
+        peers.sort();
+        for p in peers {
+            if let Some(mut held) = self.held_by_peer.remove(&p) {
+                all.extend(held.drain_releases());
+            }
+        }
+        all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use seam_proto::{MomentumPhase, Placement, PointerDevice, ScrollPhase};
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn h(n: u128) -> HostId {
+        Uuid::from_u128(n)
+    }
+
+    fn p(host: HostId, display_id: u32, gx: i32, gy: i32, w: u32, h: u32) -> Placement {
+        Placement {
+            host,
+            display_id,
+            gx,
+            gy,
+            w,
+            h,
+        }
+    }
+
+    #[test]
+    fn sleep_at_the_return_edge_does_not_turn_a_wake_jitter_into_another_crossing() {
+        let (mac, win) = (h(1), h(2));
+        let layout = Layout::new(
+            1,
+            mac,
+            vec![p(mac, 1, 0, 0, 800, 600), p(win, 2, 800, 0, 900, 600)],
+        );
+        let mut s = FocusSession::new(mac, Os::MacOs);
+        s.on_local_move(&layout, Some(1), 799.0, 250.0, 4.0, 0.0, |_| true);
+        s.on_focus_grant_at(FocusState::new(mac, 2), 1, 799.0, 250.0, 100);
+        s.detach_input();
+        s.resume_input();
+        s.on_focus_message(FocusState::new(win, 3), |_| true);
+        let at_seam = |s: &mut FocusSession, dx, time| {
+            s.on_local_move_at(&layout, Some(1), 799.0, 250.0, dx, 0.0, time, |_| true)
+                .0
+        };
+        assert!(!at_seam(&mut s, 1.0, 10_000));
+        assert!(!s.on_local_key(hid::KEY_A, true, |_| Some(Os::Windows)).0);
+        assert!(!at_seam(&mut s, 2.0, 40_000));
+        assert!(!at_seam(&mut s, 2.0, 40_010));
+        assert!(at_seam(&mut s, 3.0, 40_020));
+    }
+
+    #[test]
+    fn click_on_the_focus_host_calls_independent_devices_except_at_the_lock_screen() {
+        fn deliver(to: &mut FocusSession, from: HostId, actions: &[FocusAction]) -> Vec<FocusAction> {
+            let mut out = Vec::new();
+            for action in actions {
+                match action {
+                    FocusAction::BroadcastTcp { message: Message::Focus { host, driver, epoch }, .. } => {
+                        let incoming = FocusState { host: *host, driver: *driver, epoch: *epoch };
+                        out.extend(to.on_focus_message(incoming, |_| true));
+                    }
+                    FocusAction::BroadcastTcp {
+                        message: Message::FocusTake { epoch, requester, display_id, x, y },
+                        ..
+                    } => out.extend(to.on_focus_take(
+                        from,
+                        *epoch,
+                        *requester,
+                        *display_id,
+                        f64::from(*x),
+                        f64::from(*y),
+                        |_| true,
+                    )),
+                    other => panic!("unexpected action {other:?}"),
+                }
+            }
+            out
+        }
+
+        let (win, mac) = (h(1), h(2));
+        let mut w = FocusSession::new(win, Os::Windows);
+        let mut m = FocusSession::new(mac, Os::MacOs);
+        // Both restarted from a saved Space: each keeps its own devices.
+        w.keep_input_local();
+        m.keep_input_local();
+
+        // The Mac shows its lock screen: a click on Windows claims focus but cannot take the
+        // Mac keyboard, so a password stays on the Mac.
+        m.set_screen_locked(true);
+        let (suppress, click) = w.on_local_button(Button::Left, true, |_| true);
+        assert!(!suppress);
+        assert_eq!(w.focus(), FocusState::new(win, 1));
+        assert!(deliver(&mut m, win, &click).is_empty());
+        assert_eq!(m.focus(), FocusState::new(win, 1));
+        assert!(m.local_pointer() && !m.is_grabbed());
+
+        // Unlocking alone changes nothing (0.7 rule).
+        m.set_screen_locked(false);
+        assert!(m.local_pointer());
+
+        // A stale call or a call from a computer that is not the focus host is ignored.
+        assert!(m.on_focus_take(win, 7, win, 0, 0.0, 0.0, |_| true).is_empty());
+        assert!(m.on_focus_take(h(3), 1, h(3), 0, 0.0, 0.0, |_| true).is_empty());
+        assert!(m.on_focus_take(h(3), 1, win, 0, 0.0, 0.0, |_| true).is_empty());
+        assert!(m.local_pointer());
+
+        // The next click repeats the call without changing the epoch; the Mac rejoins.
+        w.on_local_button(Button::Left, false, |_| true);
+        let (_, click) = w.on_local_button(Button::Left, true, |_| true);
+        assert_eq!(w.focus(), FocusState::new(win, 1));
+        assert_eq!(click.len(), 1);
+        assert_eq!(deliver(&mut m, win, &click), vec![FocusAction::SetGrab(true)]);
+        assert!(!m.local_pointer() && m.is_grabbed());
+        let (suppress, sent) = m.on_local_key(hid::KEY_A, true, |_| Some(Os::Windows));
+        assert!(suppress);
+        assert!(matches!(
+            sent.as_slice(),
+            [FocusAction::SendTcp { to, message: Message::Key { down: true, .. } }] if *to == win
+        ));
+    }
+
+    #[test]
+    fn wake_keeps_own_devices_through_remote_grant_and_return() {
+        let (mac, win, third) = (h(1), h(2), h(3));
+        let layout = Layout::new(
+            1,
+            mac,
+            vec![p(mac, 1, 0, 0, 800, 600), p(win, 2, 800, 100, 900, 500)],
+        );
+        for combine in [true, false] {
+            let mut s = FocusSession::new(mac, Os::MacOs);
+            s.set_options(combine, ModifierLayout::Positional, 4.0);
+            s.enter_space_as_creator();
+            assert!(
+                s.on_local_move(&layout, Some(1), 799.0, 250.0, 4.0, 0.0, |_| true)
+                    .0
+            );
+            s.on_focus_grant_at(FocusState::new(mac, 3), 1, 799.0, 250.0, 10);
+            s.detach_input();
+            s.resume_input();
+            s.on_focus_message(FocusState::new(third, 4), |_| true);
+            assert!(!s.on_local_key(hid::KEY_A, true, |_| Some(Os::Windows)).0);
+
+            // The Windows mouse enters the Mac, then drives back off its right edge.
+            let grant = s.on_focus_grant_at(
+                FocusState {
+                    host: mac,
+                    driver: win,
+                    epoch: 5,
+                },
+                1,
+                799.0,
+                250.0,
+                20,
+            );
+            assert!(!grant
+                .iter()
+                .any(|a| matches!(a, FocusAction::ReplayLocal(_))));
+            let back = s.on_injected_move_blocked_at(
+                win,
+                &layout,
+                1,
+                799.0,
+                250.0,
+                Edge::Right,
+                400,
+                |_| true,
+            );
+            assert_eq!(s.active_host(), win);
+            assert!(!back.contains(&FocusAction::SetGrab(true)));
+            assert!(!s.is_grabbed());
+            assert!(!s.on_local_key(hid::KEY_A, false, |_| Some(Os::Windows)).0);
+            assert_eq!(
+                s.on_local_move(&layout, Some(1), 300.0, 250.0, 10.0, 0.0, |_| true),
+                (false, vec![])
+            );
+            assert!(
+                s.on_local_move(&layout, Some(1), 799.0, 250.0, 4.0, 0.0, |_| true)
+                    .0
+            );
+            assert!(s.is_grabbed());
+        }
+    }
+
+    #[test]
+    fn winning_recross_grant_places_cursor_even_when_competing_focus_arrives_first() {
+        let (mac, win) = (h(1), h(2));
+        let mut s = FocusSession::new(win, Os::Windows);
+        s.on_focus_grant_at(
+            FocusState {
+                host: win,
+                driver: mac,
+                epoch: 2,
+            },
+            2,
+            0.0,
+            281.0,
+            0,
+        );
+        s.on_focus_message(FocusState::new(mac, 3), |_| true);
+        s.on_focus_message(FocusState::new(mac, 4), |_| true);
+        let incoming = FocusState {
+            host: win,
+            driver: mac,
+            epoch: 4,
+        };
+        let actions = s.on_focus_grant_at(incoming, 2, 0.0, 173.0, 1);
+        assert!(actions.contains(&FocusAction::WarpLocal {
+            display_id: 2,
+            x: 0.0,
+            y: 173.0
+        }));
+        assert!(s.on_focus_grant_at(incoming, 2, 0.0, 173.0, 2).is_empty());
+    }
+
+    #[test]
+    fn focus_lww_epoch_then_host_id() {
+        let a = h(1);
+        let b = h(2);
+        assert!(focus_precedes(FocusState::new(a, 2), FocusState::new(b, 1)));
+        assert!(!focus_precedes(FocusState::new(b, 1), FocusState::new(a, 2)));
+        assert!(focus_precedes(FocusState::new(b, 2), FocusState::new(a, 2)));
+        assert!(!focus_precedes(FocusState::new(a, 2), FocusState::new(b, 2)));
+        assert!(!focus_precedes(FocusState::new(b, 2), FocusState::new(b, 2)));
+    }
+
+    #[test]
+    fn creator_and_joiner_converge_and_forward_keyboard_and_motion() {
+        let a = h(1);
+        let b = h(2);
+        let mut sa = FocusSession::new(a, Os::Windows);
+        let mut sb = FocusSession::new(b, Os::MacOs);
+
+        let _ = sa.enter_space_as_creator();
+        let _ = sb.enter_space_as_joiner();
+        assert!(sa.is_focus());
+        assert!(!sa.is_grabbed());
+        assert!(sb.is_focus()); // joiner stays local until Focus arrives!
+        assert!(!sb.is_grabbed());
+
+        // B receives A's Focus(A, 1) -> B enters forward mode (grabbed).
+        let actions_b = sb.on_focus_message(sa.focus(), |peer| peer == a);
+        assert_eq!(actions_b, vec![FocusAction::SetGrab(true)]);
+        assert!(!sb.is_focus());
+        assert!(sb.is_grabbed());
+        assert_eq!(sb.active_host(), a);
+
+        // B's keyboard types on A (Mac Command -> Positional Windows Alt!).
+        let (sup, actions) = sb.on_local_key(hid::KEY_LEFT_GUI, true, |peer| {
+            (peer == a).then_some(Os::Windows)
+        });
+        assert!(sup);
+        assert_eq!(
+            actions,
+            vec![FocusAction::SendTcp {
+                to: a,
+                message: Message::Key {
+                    epoch: 1,
+                    motion_seq: 0,
+                    cum_dx: 0.0,
+                    cum_dy: 0.0,
+                    usage: hid::KEY_LEFT_ALT,
+                    down: true,
+                    hops: 0,
+                }
+            }]
+        );
+
+        // B's mouse moves send cumulative UDP Motion to A.
+        let layout = Layout::new(
+            1,
+            a,
+            vec![p(a, 1, 0, 0, 1920, 1080), p(b, 2, 1920, 0, 1440, 900)],
+        );
+        let (sup, m1) = sb.on_local_move(&layout, None, 0.0, 0.0, 10.0, -5.0, |p| p == a);
+        assert!(sup);
+        assert_eq!(
+            m1,
+            vec![FocusAction::SendMotion {
+                to: a,
+                motion: Motion {
+                    epoch: 1,
+                    seq: 1,
+                    cum_dx: 10.0,
+                    cum_dy: -5.0,
+                }
+            }]
+        );
+        let (sup, m2) = sb.on_local_move(&layout, None, 0.0, 0.0, 4.5, 2.5, |p| p == a);
+        assert!(sup);
+        assert_eq!(
+            m2,
+            vec![FocusAction::SendMotion {
+                to: a,
+                motion: Motion {
+                    epoch: 1,
+                    seq: 2,
+                    cum_dx: 14.5,
+                    cum_dy: -2.5,
+                }
+            }]
+        );
+    }
+
+    #[test]
+    fn key_held_across_focus_change_releases_on_original_recipient() {
+        let a = h(1);
+        let b = h(2);
+        let c = h(3);
+
+        let mut sb = FocusSession::new(b, Os::MacOs);
+        let _ = sb.enter_space_as_joiner();
+        let _ = sb.on_focus_message(FocusState::new(a, 1), |peer| peer == a || peer == c);
+
+        // B presses Option (Mac LAlt -> Positional Windows LGUI) while focus is A.
+        let (sup, down_actions) = sb.on_local_key(hid::KEY_LEFT_ALT, true, |peer| match peer {
+            x if x == a => Some(Os::Windows),
+            x if x == c => Some(Os::MacOs),
+            _ => None,
+        });
+        assert!(sup);
+        assert!(matches!(
+            &down_actions[0],
+            FocusAction::SendTcp {
+                to,
+                message: Message::Key { usage, down: true, .. }
+            } if *to == a && *usage == hid::KEY_LEFT_GUI
+        ));
+
+        // Focus moves from A to C (epoch 2): B MUST immediately release Option (LGUI) on A so it
+        // is never stuck on A while focus is on C!
+        let focus_c_acts =
+            sb.on_focus_message(FocusState::new(c, 2), |peer| peer == a || peer == c);
+        assert_eq!(sb.active_host(), c);
+        assert_eq!(
+            focus_c_acts,
+            vec![FocusAction::SendTcp {
+                to: a,
+                message: Message::Key {
+                    epoch: 0,
+                    motion_seq: 0,
+                    cum_dx: 0.0,
+                    cum_dy: 0.0,
+                    usage: hid::KEY_LEFT_GUI,
+                    down: false,
+                    hops: 0,
+                }
+            }]
+        );
+
+        // OS key-repeat while Option is still physically held must be suppressed (NOT delivered to C!).
+        let (sup_rep, rep_acts) = sb.on_local_key(hid::KEY_LEFT_ALT, true, |peer| match peer {
+            x if x == a => Some(Os::Windows),
+            x if x == c => Some(Os::MacOs),
+            _ => None,
+        });
+        assert!(sup_rep);
+        assert!(rep_acts.is_empty());
+
+        // B physically releases Option: suppressed cleanly (NOT sent twice to A or spuriously to C!).
+        let (sup, up_actions) = sb.on_local_key(hid::KEY_LEFT_ALT, false, |peer| match peer {
+            x if x == a => Some(Os::Windows),
+            x if x == c => Some(Os::MacOs),
+            _ => None,
+        });
+        assert!(sup);
+        assert!(up_actions.is_empty());
+
+        // And even if focus returns to B itself while a key is held toward C, FocusGrant(B)
+        // immediately releases KEY_X on C, and subsequent repeat + physical release are suppressed
+        // (never delivered twice to C or leaked locally on B)!
+        let (sup, _) = sb.on_local_key(hid::KEY_X, true, |peer| (peer == c).then_some(Os::MacOs));
+        assert!(sup);
+        let grant_b_acts = sb.on_focus_grant(3, b, 2, 100.0, 100.0);
+        assert!(sb.is_focus());
+        assert!(grant_b_acts.contains(&FocusAction::SendTcp {
+            to: c,
+            message: Message::Key {
+                epoch: 0,
+                motion_seq: 0,
+                cum_dx: 0.0,
+                cum_dy: 0.0,
+                usage: hid::KEY_X,
+                down: false,
+                hops: 0,
+            }
+        }));
+        let (sup_rep_x, rep_x) =
+            sb.on_local_key(hid::KEY_X, true, |peer| (peer == c).then_some(Os::MacOs));
+        assert!(sup_rep_x);
+        assert!(rep_x.is_empty());
+        let (sup_up_x, up_x) =
+            sb.on_local_key(hid::KEY_X, false, |peer| (peer == c).then_some(Os::MacOs));
+        assert!(sup_up_x);
+        assert!(up_x.is_empty());
+    }
+
+    #[test]
+    fn combine_devices_off_waits_for_threshold_and_replays_trigger_after_grant() {
+        let a = h(1);
+        let b = h(2);
+        let layout = Layout::new(
+            1,
+            a,
+            vec![p(a, 1, 0, 0, 1920, 1080), p(b, 2, 1920, 0, 1440, 900)],
+        );
+
+        let mut sa = FocusSession::new(a, Os::Windows);
+        let mut sb = FocusSession::new(b, Os::MacOs);
+        let _ = sa.enter_space_as_creator();
+        let _ = sb.enter_space_as_joiner();
+        sa.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
+        sb.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
+        sb.set_last_local_cursor(2, 320.0, 240.0);
+
+        let _ = sb.on_focus_message(sa.focus(), |peer| peer == a);
+        assert!(sb.is_grabbed());
+
+        // Small jitter (4.0 units <= 6.0 threshold) does NOT steal focus.
+        let (sup, acts) = sb.on_local_move_at(&layout, None, 0.0, 0.0, 4.0, 0.0, 100, |p| p == a);
+        assert!(sup);
+        assert!(acts.is_empty());
+
+        // Additional 3.0 units within 200 ms pushes cumulative move to 7.0 > 6.0 -> triggers FocusTake!
+        let (sup, acts) = sb.on_local_move_at(&layout, None, 0.0, 0.0, 3.0, 0.0, 140, |p| p == a);
+        assert!(sup);
+        assert_eq!(
+            acts,
+            vec![FocusAction::SendTcp {
+                to: a,
+                message: Message::FocusTake {
+                    epoch: 1,
+                    requester: b,
+                    display_id: 2,
+                    x: 320.0,
+                    y: 240.0,
+                }
+            }]
+        );
+
+        // A receives FocusTake -> yields (grabs) and sends FocusGrant(epoch=2) to B.
+        let a_acts = sa.on_focus_take(b, 1, b, 2, 320.0, 240.0, |p| p == b);
+        assert!(sa.is_grabbed());
+        assert_eq!(sa.active_host(), b);
+        assert!(a_acts.contains(&FocusAction::SetGrab(true)));
+        assert!(a_acts.contains(&FocusAction::SendTcp {
+            to: b,
+            message: Message::FocusGrant {
+                driver: b,
+                epoch: 2,
+                to: b,
+                display_id: 2,
+                x: 320.0,
+                y: 240.0,
+            }
+        }));
+
+        // B receives FocusGrant -> ungrabs, warps to last cursor (320, 240), and replays the
+        // accumulated triggering MoveRel(7.0, 0.0) locally!
+        assert!(sb.on_focus_message(sa.focus(), |_| true).is_empty());
+        assert!(sb.is_grabbed());
+        let b_grant = sb.on_focus_grant(2, b, 2, 320.0, 240.0);
+        assert!(!sb.is_grabbed());
+        assert!(sb.is_focus());
+        assert_eq!(
+            b_grant,
+            vec![
+                FocusAction::SetGrab(false),
+                FocusAction::WarpLocal {
+                    display_id: 2,
+                    x: 320.0,
+                    y: 240.0,
+                },
+                FocusAction::ReplayLocal(PendingLocalEvent::MoveRel { dx: 7.0, dy: 0.0 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn focus_peer_disconnect_ungrabs_all_and_tie_breaks_by_host_id() {
+        let a = h(1);
+        let b = h(2);
+        let c = h(3);
+
+        let mut sb = FocusSession::new(b, Os::MacOs);
+        let mut sc = FocusSession::new(c, Os::Windows);
+        let _ = sb.enter_space_as_joiner();
+        let _ = sc.enter_space_as_joiner();
+        let _ = sb.on_focus_message(FocusState::new(a, 5), |p| p == a || p == c);
+        let _ = sc.on_focus_message(FocusState::new(a, 5), |p| p == a || p == b);
+        assert!(sb.is_grabbed());
+        assert!(sc.is_grabbed());
+
+        // Focus host A dies -> both B and C immediately ungrab at epoch 6 and broadcast Focus.
+        let b_disc = sb.on_peer_disconnected(a);
+        let c_disc = sc.on_peer_disconnected(a);
+        assert!(!sb.is_grabbed());
+        assert!(!sc.is_grabbed());
+        assert_eq!(sb.focus(), FocusState::new(b, 6));
+        assert_eq!(sc.focus(), FocusState::new(c, 6));
+        assert!(b_disc.contains(&FocusAction::SetGrab(false)));
+        assert!(c_disc.contains(&FocusAction::SetGrab(false)));
+
+        // Exchange Focus(B, 6) and Focus(C, 6): C > B wins -> B grabs, C stays focus!
+        let b_res = sb.on_focus_message(sc.focus(), |p| p == c);
+        let c_res = sc.on_focus_message(sb.focus(), |p| p == b);
+        assert_eq!(b_res, vec![FocusAction::SetGrab(true)]);
+        assert!(c_res.is_empty());
+        assert!(sb.is_grabbed());
+        assert!(!sc.is_grabbed());
+        assert_eq!(sb.active_host(), c);
+        assert_eq!(sc.active_host(), c);
+    }
+
+    #[test]
+    fn receiver_tracker_motion_loss_reorder_catchup_and_relay() {
+        let a = h(1);
+        let b = h(2);
+        let c = h(3);
+        let mut rx = ReceiverTracker::new();
+
+        // UDP seq 1 arrives: +10, +5
+        assert_eq!(
+            rx.apply_motion(
+                a,
+                Motion {
+                    epoch: 3,
+                    seq: 1,
+                    cum_dx: 10.0,
+                    cum_dy: 5.0
+                },
+                3
+            ),
+            Some((10.0, 5.0))
+        );
+        // UDP seq 2 lost! UDP seq 3 arrives with cum (35, 15) -> self-heals delta = (25, 10)!
+        assert_eq!(
+            rx.apply_motion(
+                a,
+                Motion {
+                    epoch: 3,
+                    seq: 3,
+                    cum_dx: 35.0,
+                    cum_dy: 15.0
+                },
+                3
+            ),
+            Some((25.0, 10.0))
+        );
+        // Late reordered UDP seq 2 arrives -> ignored!
+        assert_eq!(
+            rx.apply_motion(
+                a,
+                Motion {
+                    epoch: 3,
+                    seq: 2,
+                    cum_dx: 20.0,
+                    cum_dy: 8.0
+                },
+                3
+            ),
+            None
+        );
+        // TCP click with older motion_seq 2 -> does NOT rewind!
+        assert_eq!(rx.catch_up_motion(a, 3, 2, 20.0, 8.0, 3), None);
+        // UDP seq 4 lost, TCP click arrives with motion_seq 4 and cum (50, 20) -> catches up (+15, +5)!
+        assert_eq!(
+            rx.catch_up_motion(a, 3, 4, 50.0, 20.0, 3),
+            Some((15.0, 5.0))
+        );
+        // Stale epoch ignored.
+        assert_eq!(
+            rx.apply_motion(
+                a,
+                Motion {
+                    epoch: 2,
+                    seq: 99,
+                    cum_dx: 999.0,
+                    cum_dy: 999.0
+                },
+                3
+            ),
+            None
+        );
+
+        // In-flight KeyDown from A received on B while focus is C -> relays to C.
+        assert_eq!(
+            rx.on_key(a, hid::KEY_A, true, false, c, 0),
+            ReceiverDirective::Relay { to: c, hops: 1 }
+        );
+        // Later KeyUp from A arrives on B even if focus moved back to A -> still relays to C!
+        assert_eq!(
+            rx.on_key(a, hid::KEY_A, false, false, a, 0),
+            ReceiverDirective::Relay { to: c, hops: 1 }
+        );
+
+        // KeyDown injected locally on B while focus is B -> KeyUp still injects locally on B even
+        // after focus moves to C!
+        assert_eq!(
+            rx.on_key(a, hid::KEY_LEFT_SHIFT, true, true, b, 0),
+            ReceiverDirective::InjectLocal
+        );
+        assert_eq!(
+            rx.on_key(a, hid::KEY_LEFT_SHIFT, false, false, c, 0),
+            ReceiverDirective::InjectLocal
+        );
+
+        // Scroll relays when not focus, respects hop limit.
+        let _ev = ScrollEvent {
+            dx: 0.0,
+            dy: -120.0,
+            precise: false,
+            device: PointerDevice::Mouse,
+            phase: ScrollPhase::None,
+            momentum: MomentumPhase::None,
+        };
+        assert_eq!(
+            rx.on_scroll(a, false, c, 0),
+            ReceiverDirective::Relay { to: c, hops: 1 }
+        );
+        assert_eq!(
+            rx.on_scroll(a, false, c, MAX_RELAY_HOPS),
+            ReceiverDirective::Ignore
+        );
+    }
+
+    #[test]
+    fn security_rejects_extreme_epochs_non_finite_coords_spoofed_focus_take_and_key_flood() {
+        let a = h(1);
+        let b = h(2);
+        let c = h(3);
+        let mut sa = FocusSession::new(a, Os::Windows);
+        let _ = sa.enter_space_as_creator();
+        assert_eq!(sa.focus(), FocusState::new(a, 1));
+
+        // 1. Extreme epochs (> MAX_WIRE_EPOCH), zero epoch, nil host, and NaN/Inf coords rejected.
+        assert!(sa
+            .on_focus_message(FocusState::new(b, u64::MAX), |_| true)
+            .is_empty());
+        assert!(sa
+            .on_focus_message(FocusState::new(b, MAX_WIRE_EPOCH + 1), |_| true)
+            .is_empty());
+        assert!(sa
+            .on_focus_message(FocusState::new(HostId::nil(), 5), |_| true)
+            .is_empty());
+        assert!(sa
+            .on_focus_grant(u64::MAX, a, 1, 10.0, 10.0)
+            .is_empty());
+        assert!(sa.on_focus_grant(2, a, 1, f64::NAN, 10.0).is_empty());
+        assert!(sa
+            .on_focus_grant(2, a, 1, 10.0, f64::INFINITY)
+            .is_empty());
+        assert_eq!(sa.focus(), FocusState::new(a, 1));
+
+        // 2. FocusTake is rejected while combine_devices == true!
+        assert!(sa
+            .on_focus_take(b, 1, b, 2, 100.0, 100.0, |p| p == b)
+            .is_empty());
+        assert!(sa.is_focus());
+
+        // Turn off combine_devices: spoofed requester relay (from != requester on non-focus)
+        // and wrong-epoch / non-finite FocusTake must still be rejected.
+        sa.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
+        assert!(sa
+            .on_focus_take(b, 99, b, 2, 100.0, 100.0, |p| p == b)
+            .is_empty());
+        assert!(sa
+            .on_focus_take(b, 1, b, 2, f64::NAN, 100.0, |p| p == b)
+            .is_empty());
+
+        // Move A to non-focus (C is focus): relaying FocusTake works for direct requester (from == requester),
+        // but refuses a 2nd hop / spoofed requester (from != requester) -> prevents 3-node loop!
+        let _ = sa.on_focus_message(FocusState::new(c, 2), |p| p == c || p == b);
+        assert!(!sa.is_focus());
+        assert!(sa
+            .on_focus_take(b, 2, c, 2, 10.0, 10.0, |_| true)
+            .is_empty());
+        let spoofed = sa.on_focus_take(b, 2, h(99), 2, 10.0, 10.0, |_| true);
+        assert!(
+            spoofed.is_empty(),
+            "non-focus node must not relay FocusTake when from != requester"
+        );
+        let legit_relay = sa.on_focus_take(b, 2, b, 2, 10.0, 10.0, |p| p == c || p == b);
+        assert_eq!(legit_relay.len(), 1);
+
+        // 3. ReceiverTracker bounds held & relayed keys per peer and rejects unsolicited KeyRepeat.
+        let mut rx = ReceiverTracker::new();
+        assert_eq!(
+            rx.on_key_repeat(b, hid::KEY_A, true, a, 0),
+            ReceiverDirective::Ignore,
+            "unsolicited KeyRepeat without held KeyDown must be ignored"
+        );
+        assert_eq!(
+            rx.on_key(b, 0, true, true, a, 0),
+            ReceiverDirective::Ignore
+        );
+        for u in 1..=(MAX_HELD_KEYS_PER_PEER as u16) {
+            assert_eq!(
+                rx.on_key(b, u, true, true, a, 0),
+                ReceiverDirective::InjectLocal
+            );
+        }
+        assert_eq!(
+            rx.on_key(b, (MAX_HELD_KEYS_PER_PEER as u16) + 1, true, true, a, 0),
+            ReceiverDirective::Ignore,
+            "keys beyond MAX_HELD_KEYS_PER_PEER must be dropped"
+        );
+        // Repeat for an actually held key succeeds.
+        assert_eq!(
+            rx.on_key_repeat(b, 1, true, a, 0),
+            ReceiverDirective::InjectLocal
+        );
+    }
+
+    #[test]
+    fn capture_inactive_never_emits_set_grab_true_and_recovers_when_active() {
+        let a = h(1);
+        let b = h(2);
+        let mut sb = FocusSession::new(b, Os::MacOs);
+        let _ = sb.enter_space_as_joiner();
+        assert!(sb.set_capture_active(false, |_| false).is_empty());
+        assert!(!sb.is_capture_active());
+
+        // Peer A holds focus at epoch 1: B must NOT grab while capture is inactive.
+        let actions = sb.on_focus_message(FocusState::new(a, 1), |p| p == a);
+        assert!(
+            !actions.contains(&FocusAction::SetGrab(true)),
+            "inactive capture must never emit SetGrab(true)"
+        );
+        assert!(!sb.is_grabbed());
+        assert_eq!(sb.active_host(), a);
+
+        // Local events must not be suppressed or forwarded while capture is inactive.
+        let (suppress, key_actions) = sb.on_local_key(hid::KEY_A, true, |_| Some(Os::Windows));
+        assert!(!suppress);
+        assert!(key_actions.is_empty());
+
+        // Once capture recovers while peer A still holds focus and is online, B grabs.
+        let recover_actions = sb.set_capture_active(true, |p| p == a);
+        assert_eq!(recover_actions, vec![FocusAction::SetGrab(true)]);
+        assert!(sb.is_grabbed());
+
+        // If capture later becomes inactive again, B immediately ungrabs.
+        let stop_actions = sb.set_capture_active(false, |p| p == a);
+        assert!(stop_actions.contains(&FocusAction::SetGrab(false)));
+        assert!(!sb.is_grabbed());
+    }
+
+    #[test]
+    fn combine_devices_off_ignores_slow_sensor_jitter_bare_modifiers_and_zero_scroll() {
+        let a = h(1);
+        let b = h(2);
+        let layout = Layout::new(
+            1,
+            a,
+            vec![p(a, 1, 0, 0, 1920, 1080), p(b, 2, 1920, 0, 1440, 900)],
+        );
+
+        let mut sb = FocusSession::new(b, Os::MacOs);
+        let _ = sb.enter_space_as_joiner();
+        sb.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
+        let _ = sb.on_focus_message(FocusState::new(a, 1), |p| p == a);
+        assert!(sb.is_grabbed());
+
+        // 1. Slow 1-px resting optical sensor drift spaced > FOCUS_TAKE_MOTION_WINDOW_MS apart
+        //    must NEVER accumulate to trigger FocusTake!
+        for step in 0..20 {
+            let t = 1000 + step * (FOCUS_TAKE_MOTION_WINDOW_MS + 50);
+            let (sup, acts) = sb.on_local_move_at(&layout, None, 0.0, 0.0, 2.0, 0.0, t, |p| p == a);
+            assert!(sup);
+            assert!(
+                acts.is_empty(),
+                "slow 2px sensor drift at step {step} must not steal focus"
+            );
+        }
+
+        // Bare modifier FlagsChanged and CapsLock alone must NOT steal focus.
+        for mod_usage in [
+            hid::KEY_LEFT_CONTROL,
+            hid::KEY_LEFT_SHIFT,
+            hid::KEY_LEFT_ALT,
+            hid::KEY_LEFT_GUI,
+            hid::KEY_CAPS_LOCK,
+        ] {
+            let (sup, acts) =
+                sb.on_local_key(mod_usage, true, |p| (p == a).then_some(Os::Windows));
+            assert!(sup);
+            assert!(
+                acts.is_empty(),
+                "bare modifier {mod_usage:#x} must not trigger FocusTake"
+            );
+            let _ = sb.on_local_key(mod_usage, false, |p| (p == a).then_some(Os::Windows));
+        }
+
+        // 3. Zero-delta trackpad MayBegin/Ended and coasting Momentum scroll must NOT steal focus.
+        let zero_scroll = ScrollEvent {
+            dx: 0.0,
+            dy: 0.0,
+            precise: true,
+            device: PointerDevice::Trackpad,
+            phase: ScrollPhase::MayBegin,
+            momentum: MomentumPhase::None,
+        };
+        let (sup, acts) = sb.on_local_scroll(zero_scroll, |p| p == a);
+        assert!(sup);
+        assert!(acts.is_empty());
+
+        let momentum_scroll = ScrollEvent {
+            dx: 0.0,
+            dy: -12.0,
+            precise: true,
+            device: PointerDevice::Trackpad,
+            phase: ScrollPhase::None,
+            momentum: MomentumPhase::Changed,
+        };
+        let (sup, acts) = sb.on_local_scroll(momentum_scroll, |p| p == a);
+        assert!(sup);
+        assert!(acts.is_empty());
+
+        // 4. Genuine intentional motion (> 6 px within 200 ms) DOES trigger FocusTake.
+        let t0 = 50_000;
+        let (_, acts1) = sb.on_local_move_at(&layout, None, 0.0, 0.0, 4.0, 0.0, t0, |p| p == a);
+        assert!(acts1.is_empty());
+        let (_, acts2) =
+            sb.on_local_move_at(&layout, None, 0.0, 0.0, 3.0, 0.0, t0 + 30, |p| p == a);
+        assert!(
+            matches!(
+                acts2.as_slice(),
+                [FocusAction::SendTcp {
+                    message: Message::FocusTake { .. },
+                    ..
+                }]
+            ),
+            "deliberate 7px move within 30 ms must trigger FocusTake; got {acts2:?}"
+        );
+    }
+
+    #[test]
+    fn crossing_reverse_cooldown_prevents_edge_ping_pong_and_clears_on_inward_move_or_expiry() {
+        let a = h(1);
+        let b = h(2);
+        let c = h(3);
+        let layout = Layout::new(
+            1,
+            a,
+            vec![
+                p(a, 1, 0, 0, 1920, 1080),
+                p(b, 2, 1920, 0, 1440, 900),
+                p(c, 3, 3360, 0, 1920, 1080),
+            ],
+        );
+
+        let mut sb = FocusSession::new(b, Os::MacOs);
+        let _ = sb.enter_space_as_joiner();
+        let _ = sb.on_focus_message(FocusState::new(a, 1), |p| p == a || p == c);
+
+        // B receives FocusGrant entering at left edge (0.0, 400.0) at t = 1000 ms.
+        let grant_acts = sb.on_focus_grant_at(
+            FocusState {
+                host: b,
+                epoch: 2,
+                driver: a,
+            },
+            2,
+            0.0,
+            400.0,
+            1000,
+        );
+        assert!(sb.is_focus());
+        assert!(!grant_acts.is_empty());
+
+        // 1. Immediate reverse wobble at t = 1020 ms (< 150 ms) on Left edge must be suppressed!
+        let bounce_inj =
+            sb.on_injected_move_blocked_at(a, &layout, 2, 0.0, 400.0, Edge::Left, 1020, |p| {
+                p == a || p == c
+            });
+        assert!(
+            bounce_inj.is_empty(),
+            "immediate reverse injected bounce must be suppressed"
+        );
+        assert!(sb.is_focus());
+
+        let (sup_loc, bounce_loc) =
+            sb.on_local_move_at(&layout, Some(2), 0.0, 400.0, -2.0, 0.0, 1040, |p| {
+                p == a || p == c
+            });
+        assert!(!sup_loc);
+        assert!(
+            bounce_loc.is_empty(),
+            "immediate reverse local bounce must be suppressed"
+        );
+        assert!(sb.is_focus());
+
+        // 2. Sliding vertically along the seam (x still 0.0) does NOT clear X inward guard.
+        sb.set_last_local_cursor(2, 0.0, 450.0);
+        let bounce_after_slide =
+            sb.on_injected_move_blocked_at(a, &layout, 2, 0.0, 450.0, Edge::Left, 1060, |p| {
+                p == a || p == c
+            });
+        assert!(bounce_after_slide.is_empty());
+
+        // 3. Crossing the OPPOSITE (Right) edge to C is allowed immediately even within 150 ms!
+        let mut sb_fast_swipe = sb.clone();
+        let swipe_c = sb_fast_swipe.on_injected_move_blocked_at(
+            a,
+            &layout,
+            2,
+            1439.0,
+            450.0,
+            Edge::Right,
+            1070,
+            |p| p == a || p == c,
+        );
+        assert_eq!(sb_fast_swipe.active_host(), c);
+        assert!(!swipe_c.is_empty());
+
+        // 4. Moving inward by >= CROSSING_INWARD_CLEAR_PX (10 px) clears the cooldown immediately!
+        let mut sb_inward = sb.clone();
+        sb_inward.set_last_local_cursor(2, 10.0, 450.0);
+        let ret_inward = sb_inward.on_injected_move_blocked_at(
+            a,
+            &layout,
+            2,
+            0.0,
+            450.0,
+            Edge::Left,
+            1080,
+            |p| p == a || p == c,
+        );
+        assert_eq!(sb_inward.active_host(), a);
+        assert!(!ret_inward.is_empty());
+
+        // 5. After CROSSING_REVERSE_COOLDOWN_MS elapses (t = 1200 ms), crossing back is allowed
+        //    even without having moved inward!
+        let ret_expired = sb.on_injected_move_blocked_at(
+            a,
+            &layout,
+            2,
+            0.0,
+            450.0,
+            Edge::Left,
+            1000 + CROSSING_REVERSE_COOLDOWN_MS,
+            |p| p == a || p == c,
+        );
+        assert_eq!(sb.active_host(), a);
+        assert!(!ret_expired.is_empty());
+    }
+
+    #[test]
+    fn receiver_tracker_link_replacement_and_release_all_never_teleport_cumulative_motion() {
+        let a = h(1);
+        let mut rx = ReceiverTracker::new();
+
+        // Forwarder A sends seq 1..=2 accumulating cum = (2000.0, 1000.0) in epoch 5.
+        assert_eq!(
+            rx.apply_motion(
+                a,
+                Motion {
+                    epoch: 5,
+                    seq: 1,
+                    cum_dx: 1200.0,
+                    cum_dy: 600.0,
+                },
+                5
+            ),
+            Some((1200.0, 600.0))
+        );
+        assert_eq!(
+            rx.apply_motion(
+                a,
+                Motion {
+                    epoch: 5,
+                    seq: 2,
+                    cum_dx: 2000.0,
+                    cum_dy: 1000.0,
+                },
+                5
+            ),
+            Some((800.0, 400.0))
+        );
+
+        // 1. Explicit `ReleaseAll` must NOT wipe motion cursor -> next +2 px move yields (+2, 0),
+        //    NOT (+2002, +1000)!
+        let _ = rx.on_peer_release_all(a);
+        assert_eq!(
+            rx.apply_motion(
+                a,
+                Motion {
+                    epoch: 5,
+                    seq: 3,
+                    cum_dx: 2002.0,
+                    cum_dy: 1000.0,
+                },
+                5
+            ),
+            Some((2.0, 0.0))
+        );
+
+        // 2. Link replacement (`PeerConnectionLost` -> reconnect in same epoch with running seq 4)
+        //    must STILL diff incrementally (+3, -1), NOT teleport by (+2005, +999)!
+        let _ = rx.on_peer_release_or_disconnect(a);
+        assert_eq!(
+            rx.apply_motion(
+                a,
+                Motion {
+                    epoch: 5,
+                    seq: 4,
+                    cum_dx: 2005.0,
+                    cum_dy: 999.0,
+                },
+                5
+            ),
+            Some((3.0, -1.0))
+        );
+
+        // 3. Peer disconnect + full restart starting fresh at seq = 1 in same epoch must NOT get
+        //    stuck ignoring seq <= 4: resets baseline cleanly and applies (+5, +2)!
+        let _ = rx.on_peer_release_or_disconnect(a);
+        assert_eq!(
+            rx.apply_motion(
+                a,
+                Motion {
+                    epoch: 5,
+                    seq: 1,
+                    cum_dx: 5.0,
+                    cum_dy: 2.0,
+                },
+                5
+            ),
+            Some((5.0, 2.0))
+        );
+    }
+
+    #[test]
+    fn focus_take_pending_expires_after_timeout_and_allows_retry() {
+        let a = HostId::from_u128(1);
+        let b = HostId::from_u128(2);
+        let mut sb = FocusSession::new(b, Os::MacOs);
+        sb.set_options(false, ModifierLayout::Positional, 0.0);
+        let _ = sb.on_focus_message(FocusState::new(a, 5), |_| true);
+
+        // First click at t=1000 sends FocusTake and marks take_pending.
+        let (sup1, acts1) = sb.on_local_button_at(Button::Left, true, 1000, |_| true);
+        assert!(sup1);
+        assert!(acts1
+            .iter()
+            .any(|act| matches!(act, FocusAction::SendTcp { to, message: Message::FocusTake { .. } } if *to == a)));
+
+        // Follow-up click at t=1100 (within timeout) is buffered, no duplicate FocusTake.
+        let (sup2, acts2) = sb.on_local_button_at(Button::Right, true, 1100, |_| true);
+        assert!(sup2);
+        assert!(acts2.is_empty());
+
+        // Suppose FocusTake was dropped by peer (e.g. race with SpaceOptions). After timeout
+        // (>= 350 ms), next local click at t=1400 expires stale take_pending and retries FocusTake!
+        let (sup3, acts3) = sb.on_local_button_at(Button::Left, true, 1400, |_| true);
+        assert!(sup3);
+        assert!(
+            acts3
+                .iter()
+                .any(|act| matches!(act, FocusAction::SendTcp { to, message: Message::FocusTake { .. } } if *to == a)),
+            "stale take_pending must expire after FOCUS_TAKE_PENDING_TIMEOUT_MS and allow retry"
+        );
+    }
+
+    #[test]
+    fn synthetic_input_forwards_when_combined_and_never_steals_focus_or_triggers_emergency() {
+        let a = HostId::from_u128(1);
+        let b = HostId::from_u128(2);
+        let mut sb = FocusSession::new(b, Os::Windows);
+        let _ = sb.on_focus_message(FocusState::new(a, 3), |_| true);
+
+        // 1. combine_devices == true: synthetic move, button, scroll, and key all forward!
+        let (sup_m, acts_m) = sb.on_local_synthetic_move(12.0, -4.0);
+        assert!(sup_m);
+        assert!(matches!(
+            acts_m.as_slice(),
+            [FocusAction::SendMotion { to, motion }] if *to == a && motion.cum_dx == 12.0 && motion.cum_dy == -4.0
+        ));
+
+        let (sup_b, acts_b) = sb.on_local_synthetic_button(Button::Left, true);
+        assert!(sup_b);
+        assert!(matches!(
+            acts_b.as_slice(),
+            [FocusAction::SendTcp { to, message: Message::MouseButton { button: Button::Left, down: true, .. } }] if *to == a
+        ));
+
+        let (sup_k, acts_k) = sb.on_local_synthetic_key(hid::KEY_A, true, |_| Some(Os::MacOs));
+        assert!(sup_k);
+        assert!(matches!(
+            acts_k.as_slice(),
+            [FocusAction::SendTcp { to, message: Message::Key { usage: hid::KEY_A, down: true, .. } }] if *to == a
+        ));
+
+        // 2. Synthetic Ctrl+Alt+Shift+Esc must NEVER trigger emergency release!
+        for u in [hid::KEY_LEFT_CONTROL, hid::KEY_LEFT_ALT, hid::KEY_LEFT_SHIFT, hid::KEY_ESCAPE] {
+            let _ = sb.on_local_synthetic_key(u, true, |_| Some(Os::MacOs));
+        }
+        assert_eq!(sb.focus(), FocusState::new(a, 3));
+        assert!(sb.is_grabbed());
+
+        // 3. Switch to combine_devices == false: synthetic move/click/scroll/key must be suppressed
+        //    locally and NEVER emit FocusTake, while still releasing already-forwarded keys/buttons!
+        sb.set_options(false, ModifierLayout::Positional, 0.0);
+        let (sup_m2, acts_m2) = sb.on_local_synthetic_move(50.0, 50.0);
+        assert!(sup_m2);
+        assert!(acts_m2.is_empty());
+
+        let (sup_b2, acts_b2) = sb.on_local_synthetic_button(Button::Right, true);
+        assert!(sup_b2);
+        assert!(acts_b2.is_empty());
+
+        let (sup_s2, acts_s2) = sb.on_local_synthetic_scroll(ScrollEvent {
+            dx: 0.0,
+            dy: 120.0,
+            precise: false,
+            device: seam_proto::PointerDevice::Mouse,
+            phase: seam_proto::ScrollPhase::None,
+            momentum: MomentumPhase::None,
+        });
+        assert!(sup_s2);
+        assert!(acts_s2.is_empty());
+
+        let (sup_k2, acts_k2) = sb.on_local_synthetic_key(hid::KEY_B, true, |_| Some(Os::MacOs));
+        assert!(sup_k2);
+        assert!(acts_k2.is_empty());
+
+        // Previously forwarded synthetic button/key releases still deliver to A!
+        let (sup_bu, acts_bu) = sb.on_local_synthetic_button(Button::Left, false);
+        assert!(sup_bu);
+        assert!(matches!(
+            acts_bu.as_slice(),
+            [FocusAction::SendTcp { to, message: Message::MouseButton { button: Button::Left, down: false, .. } }] if *to == a
+        ));
+        let (sup_ku, acts_ku) = sb.on_local_synthetic_key(hid::KEY_A, false, |_| Some(Os::MacOs));
+        assert!(sup_ku);
+        assert!(matches!(
+            acts_ku.as_slice(),
+            [FocusAction::SendTcp { to, message: Message::Key { usage: hid::KEY_A, down: false, .. } }] if *to == a
+        ));
+    }
+
+    #[test]
+    fn combine_devices_off_crossing_forwards_all_driver_devices_and_third_host_takes_focus() {
+        let a = h(1);
+        let b = h(2);
+        let c = h(3);
+        let layout = Layout::new(
+            1,
+            a,
+            vec![
+                p(a, 1, 0, 0, 1920, 1080),
+                p(b, 2, 1920, 0, 1440, 900),
+                p(c, 3, 3360, 0, 1920, 1080),
+            ],
+        );
+
+        let mut sa = FocusSession::new(a, Os::Windows);
+        let mut sb = FocusSession::new(b, Os::MacOs);
+        let mut sc = FocusSession::new(c, Os::Windows);
+        let _ = sa.enter_space_as_creator();
+        let _ = sb.enter_space_as_joiner();
+        let _ = sc.enter_space_as_joiner();
+        sa.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
+        sb.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
+        sc.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
+
+        let _ = sb.on_focus_message(sa.focus(), |peer| peer == a || peer == c);
+        let _ = sc.on_focus_message(sa.focus(), |peer| peer == a || peer == b);
+
+        // 1. A (Windows) crosses onto B (Mac) with combine_devices == false.
+        let (sup, cross_acts) =
+            sa.on_local_move_at(&layout, Some(1), 1919.0, 400.0, 5.0, 0.0, 100, |p| {
+                p == b || p == c
+            });
+        assert!(sup);
+        assert!(sa.is_grabbed());
+        assert!(sa.should_forward_while_grabbed());
+        assert!(cross_acts.iter().any(|act| matches!(
+            act,
+            FocusAction::SendTcp { to, message: Message::FocusGrant { epoch: 2, .. } } if *to == b
+        )));
+
+        let _ = sb.on_focus_grant_at(
+            FocusState {
+                host: b,
+                epoch: 2,
+                driver: a,
+            },
+            2,
+            0.0,
+            400.0,
+            105,
+        );
+        let _ = sc.on_focus_message(sa.focus(), |p| p == a || p == b);
+        assert!(sb.is_focus());
+        assert!(
+            sb.accepts_remote_input(a),
+            "B must accept input from crossing driver A"
+        );
+
+        // 2. A's mouse AND A's keyboard BOTH forward to B (never FocusTake back to A!).
+        let (sup_m, m_acts) = sa.on_local_move_at(&layout, None, 0.0, 0.0, 20.0, 5.0, 120, |p| {
+            p == b || p == c
+        });
+        assert!(sup_m);
+        assert!(matches!(
+            m_acts.as_slice(),
+            [FocusAction::SendMotion { to, .. }] if *to == b
+        ));
+
+        let (sup_k, k_acts) =
+            sa.on_local_key_at(hid::KEY_A, true, 130, |p| (p == b).then_some(Os::MacOs));
+        assert!(sup_k);
+        assert!(matches!(
+            k_acts.as_slice(),
+            [FocusAction::SendTcp { to, message: Message::Key { usage: hid::KEY_A, down: true, .. } }] if *to == b
+        ));
+        let (sup_ku, ku_acts) =
+            sa.on_local_key_at(hid::KEY_A, false, 135, |p| (p == b).then_some(Os::MacOs));
+        assert!(sup_ku);
+        assert!(matches!(
+            ku_acts.as_slice(),
+            [FocusAction::SendTcp { to, message: Message::Key { usage: hid::KEY_A, down: false, .. } }] if *to == b
+        ));
+
+        // 3. A drives across B's right edge onto C: A continues driving C!
+        let b_cross =
+            sb.on_injected_move_blocked_at(a, &layout, 2, 1439.0, 400.0, Edge::Right, 300, |p| {
+                p == a || p == c
+            });
+        assert!(sb.is_grabbed());
+        assert!(
+            !sb.should_forward_while_grabbed(),
+            "B did not initiate the crossing"
+        );
+        assert!(b_cross.iter().any(|act| matches!(
+            act,
+            FocusAction::SendTcp { to, message: Message::FocusGrant { epoch: 3, .. } } if *to == c
+        )));
+        let _ = sc.on_focus_grant_at(
+            FocusState {
+                host: c,
+                epoch: 3,
+                driver: a,
+            },
+            3,
+            0.0,
+            400.0,
+            305,
+        );
+        let _ = sa.on_focus_message(sc.focus(), |p| p == b || p == c);
+        assert!(sa.should_forward_while_grabbed());
+        assert!(sc.accepts_remote_input(a));
+
+        let (sup_kc, kc_acts) =
+            sa.on_local_key_at(hid::KEY_Z, true, 320, |p| (p == c).then_some(Os::Windows));
+        assert!(sup_kc);
+        assert!(matches!(
+            kc_acts.as_slice(),
+            [FocusAction::SendTcp { to, message: Message::Key { usage: hid::KEY_Z, down: true, .. } }] if *to == c
+        ));
+
+        // 4. Touching non-driver B's keyboard while cursor is on C triggers FocusTake to B!
+        let (sup_b, b_take) =
+            sb.on_local_key_at(hid::KEY_B, true, 340, |p| (p == c).then_some(Os::Windows));
+        assert!(sup_b);
+        assert!(matches!(
+            b_take.as_slice(),
+            [FocusAction::SendTcp { to, message: Message::FocusTake { requester, .. } }] if *to == c && *requester == b
+        ));
+
+        assert!(!sc.accepts_remote_input(b));
+        let _ = sc.on_focus_take(b, 3, b, 2, 100.0, 100.0, |_| true);
+        assert_eq!(sc.focus(), FocusState::new(b, 4));
+        let _ = sb.on_focus_grant_at(sc.focus(), 2, 100.0, 100.0, 345);
+        let _ = sa.on_focus_message(sc.focus(), |_| true);
+        assert!(!sa.should_forward_while_grabbed());
+        assert!(!sb.accepts_remote_input(a));
+
+        // 5. Emergency hotkey Ctrl+Alt+Shift+Esc still works from A even while holding modifiers!
+        for mod_key in [
+            hid::KEY_LEFT_CONTROL,
+            hid::KEY_LEFT_ALT,
+            hid::KEY_LEFT_SHIFT,
+        ] {
+            let _ = sa.on_local_key_at(mod_key, true, 350, |p| (p == c).then_some(Os::Windows));
+        }
+        let (sup_em, em_acts) = sa.on_local_key_at(hid::KEY_ESCAPE, true, 355, |p| {
+            (p == c).then_some(Os::Windows)
+        });
+        assert!(sup_em);
+        assert!(sa.is_focus());
+        assert!(!sa.is_grabbed());
+        assert!(em_acts.contains(&FocusAction::SetGrab(false)));
+    }
+
+    #[test]
+    fn emergency_release_blocks_remote_regrab_via_focus_grant_and_device_call() {
+        let a = HostId::from_u128(1);
+        let b = HostId::from_u128(2);
+        let mut sa = FocusSession::new(a, Os::Windows);
+        sa.set_options(true, ModifierLayout::Positional, 4.0);
+        let _ = sa.enter_space_as_joiner();
+
+        // Peer B holds focus and A is grabbed.
+        let _ = sa.on_focus_message(FocusState::new(b, 5), |p| p == b);
+        assert!(sa.is_grabbed());
+        assert!(!sa.local_pointer());
+
+        // Trigger Ctrl+Alt+Shift+Esc on A.
+        for mod_key in [
+            hid::KEY_LEFT_CONTROL,
+            hid::KEY_LEFT_ALT,
+            hid::KEY_LEFT_SHIFT,
+        ] {
+            let _ = sa.on_local_key_at(mod_key, true, 10, |p| (p == b).then_some(Os::MacOs));
+        }
+        let (sup, em_acts) = sa.on_local_key_at(hid::KEY_ESCAPE, true, 15, |p| {
+            (p == b).then_some(Os::MacOs)
+        });
+        assert!(sup);
+        assert!(!sa.is_grabbed());
+        assert!(sa.local_pointer());
+        assert!(em_acts.contains(&FocusAction::SetGrab(false)));
+        let epoch_after_em = sa.focus().epoch;
+
+        // 1. Malicious peer sends Focus naming itself at a higher epoch: must NOT re-grab A.
+        let focus_acts = sa.on_focus_message(FocusState::new(b, epoch_after_em + 1), |p| p == b);
+        assert!(!sa.is_grabbed(), "Focus message must not re-grab after emergency release");
+        assert!(sa.local_pointer());
+        assert!(!focus_acts.contains(&FocusAction::SetGrab(true)));
+
+        // 2. Malicious peer follows up with a device call (FocusTake with combine_devices=true):
+        // must NOT end emergency release or re-grab A.
+        let call_acts = sa.on_focus_take(b, epoch_after_em + 1, b, 0, 0.0, 0.0, |p| p == b);
+        assert!(!sa.is_grabbed(), "device call must not re-grab after emergency release");
+        assert!(sa.local_pointer());
+        assert!(call_acts.is_empty());
+
+        // 3. Malicious peer sends FocusGrant to A: must NOT warp cursor or clear emergency state.
+        let grant_acts = sa.on_focus_grant_at(
+            FocusState {
+                host: a,
+                driver: b,
+                epoch: epoch_after_em + 2,
+            },
+            1,
+            500.0,
+            500.0,
+            20,
+        );
+        assert!(grant_acts.is_empty(), "FocusGrant must be ignored while emergency-released");
+        assert!(!sa.is_grabbed());
+        assert!(sa.local_pointer());
+
+        // Even after FocusGrant, another Focus + device call still cannot grab A.
+        let _ = sa.on_focus_message(FocusState::new(b, epoch_after_em + 3), |p| p == b);
+        let call_acts2 = sa.on_focus_take(b, epoch_after_em + 3, b, 0, 0.0, 0.0, |p| p == b);
+        assert!(!sa.is_grabbed());
+        assert!(call_acts2.is_empty());
+
+        // 4. With combine_devices = false, FocusTake from peer must not disturb emergency state.
+        sa.set_options(false, ModifierLayout::Positional, 4.0);
+        let take_acts = sa.on_focus_take(b, sa.focus().epoch, b, 2, 100.0, 100.0, |p| p == b);
+        assert!(take_acts.is_empty());
+        assert!(!sa.is_grabbed());
+
+        // 5. Hotkey works repeatedly even while already local/ungrabbed/emergency-released.
+        for mod_key in [
+            hid::KEY_LEFT_CONTROL,
+            hid::KEY_LEFT_ALT,
+            hid::KEY_LEFT_SHIFT,
+        ] {
+            let _ = sa.on_local_key_at(mod_key, true, 30, |p| (p == b).then_some(Os::MacOs));
+        }
+        let (sup2, em_acts2) = sa.on_local_key_at(hid::KEY_ESCAPE, true, 35, |p| {
+            (p == b).then_some(Os::MacOs)
+        });
+        assert!(sup2, "emergency hotkey must work repeatedly in every state");
+        assert!(em_acts2.contains(&FocusAction::SetGrab(false)));
+        assert!(!sa.is_grabbed());
+        assert!(sa.is_focus());
+    }
+
+    #[test]
+    fn emergency_release_ends_only_on_local_edge_crossing_or_combine_click() {
+        let a = HostId::from_u128(1);
+        let b = HostId::from_u128(2);
+        let layout = Layout {
+            version: 1,
+            updated_by: a,
+            placements: vec![
+                p(a, 1, 0, 0, 1920, 1080),
+                p(b, 2, 1920, 0, 1920, 1080),
+            ],
+            host_locks: Default::default(),
+        };
+
+        // Case 1: Local click with combine_devices = true makes this host the caller and exits
+        // emergency release.
+        let mut sa = FocusSession::new(a, Os::Windows);
+        sa.set_options(true, ModifierLayout::Positional, 4.0);
+        let _ = sa.enter_space_as_joiner();
+        let _ = sa.on_focus_message(FocusState::new(b, 5), |p| p == b);
+        let _ = sa.on_emergency_release();
+        let e1 = sa.focus().epoch;
+
+        // Peer tries to take over; A stays ungrabbed.
+        let _ = sa.on_focus_message(FocusState::new(b, e1 + 1), |p| p == b);
+        assert!(!sa.is_grabbed());
+
+        // Deliberate local click on A with combine_devices = true: A claims focus and calls devices.
+        let (sup, click_acts) = sa.on_local_button_at(Button::Left, true, 50, |p| p == b);
+        assert!(!sup);
+        assert!(sa.is_focus());
+        assert!(click_acts.iter().any(|act| matches!(
+            act,
+            FocusAction::BroadcastTcp { message: Message::FocusTake { requester, .. }, .. } if *requester == a
+        )));
+        let e2 = sa.focus().epoch;
+
+        // Now that A deliberately rejoined, a subsequent Focus from B grabs normally.
+        let _ = sa.on_focus_message(FocusState::new(b, e2 + 1), |p| p == b);
+        assert!(sa.is_grabbed());
+
+        // Case 2: Local edge crossing exits emergency release and grants focus to B.
+        let _ = sa.on_emergency_release();
+        assert!(!sa.is_grabbed());
+        sa.set_last_local_cursor(1, 1900.0, 500.0);
+        let (sup_cross, cross_acts) = sa.on_local_move_at(
+            &layout,
+            Some(1),
+            1919.0,
+            500.0,
+            10.0,
+            0.0,
+            100,
+            |p| p == b,
+        );
+        assert!(sup_cross);
+        assert!(sa.is_grabbed());
+        assert!(cross_acts.iter().any(|act| matches!(
+            act,
+            FocusAction::SendTcp { to, message: Message::FocusGrant { .. } } if *to == b
+        )));
+
+        // Case 3: Local click with combine_devices = false does NOT clear emergency release.
+        sa.set_options(false, ModifierLayout::Positional, 4.0);
+        let _ = sa.on_emergency_release();
+        let e3 = sa.focus().epoch;
+        let _ = sa.on_focus_message(FocusState::new(b, e3 + 1), |p| p == b);
+        let _ = sa.on_local_button_at(Button::Left, true, 200, |p| p == b);
+        let _ = sa.on_focus_message(FocusState::new(b, e3 + 2), |p| p == b);
+        assert!(!sa.is_grabbed(), "click with combine_devices=false must not clear emergency release");
+    }
+
+    #[test]
+    fn ceiling_and_jump_epochs_and_sleep_fences_are_rejected() {
+        let a = h(1);
+        let b = h(2);
+        let mut sa = FocusSession::new(a, Os::Windows);
+        let _ = sa.enter_space_as_creator(); // epoch = 1
+
+        // Exactly MAX_WIRE_EPOCH must be rejected in Focus, FocusGrant, FocusTake, and sleep fence.
+        assert!(sa.on_focus_message(FocusState::new(b, MAX_WIRE_EPOCH), |_| true).is_empty());
+        assert_eq!(sa.focus().epoch, 1);
+
+        assert!(sa
+            .on_focus_grant_at(FocusState::new(a, MAX_WIRE_EPOCH), 1, 10.0, 10.0, 10)
+            .is_empty());
+        assert_eq!(sa.focus().epoch, 1);
+
+        sa.observe_sleep_fence(MAX_WIRE_EPOCH);
+        let _ = sa.on_emergency_release();
+        assert!(
+            sa.focus().epoch < MAX_WIRE_EPOCH,
+            "poisoned sleep fence at MAX_WIRE_EPOCH must not push next_epoch to/past ceiling"
+        );
+        let base_epoch = sa.focus().epoch;
+
+        // Unreasonably huge jump (e.g. +200_000_000) must be rejected.
+        assert!(sa
+            .on_focus_message(FocusState::new(b, base_epoch + 200_000_000), |_| true)
+            .is_empty());
+        assert_eq!(sa.focus().epoch, base_epoch);
+
+        // Legitimate catch-up after weeks offline (e.g. +5_000_000) must still be accepted.
+        let _ = sa.on_focus_message(FocusState::new(b, base_epoch + 5_000_000), |_| true);
+        assert_eq!(sa.focus().epoch, base_epoch + 5_000_000);
+    }
+}

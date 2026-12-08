@@ -1,0 +1,801 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Result};
+use seam_audio::mock::{MockAudioBackend, MockAudioHandle};
+use seam_clipboard::MockClipboard;
+#[cfg(feature = "input-bench")]
+use seam_net::input_trace::{self, Stage};
+use seam_platform::{
+    BlockedEdge, Capture, CapturedEvent, DisplayPosition, Displays, Inject, MoveOutcome,
+    PermissionStatus,
+};
+use seam_proto::{Button, DisplayInfo, Os, ScrollEvent};
+
+use crate::engine::PlatformBackend;
+
+/// An input event recorded by [`MockPlatform`]'s [`Inject`] implementation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InjectedEvent {
+    MoveRel { dx: f64, dy: f64 },
+    MoveAbs { display_id: u32, x: f64, y: f64 },
+    Button { button: Button, down: bool },
+    Wheel { dx: f64, dy: f64, precise: bool },
+    Scroll(ScrollEvent),
+    Key { usage: u16, down: bool },
+    KeyRepeat { usage: u16 },
+}
+
+type CaptureSink = Box<dyn FnMut(CapturedEvent) -> bool + Send>;
+
+struct MockInner {
+    displays: Mutex<Vec<DisplayInfo>>,
+    applied_arrangements: Mutex<Vec<Vec<DisplayPosition>>>,
+    fail_apply_arrangement: Mutex<Option<String>>,
+    environment: Mutex<Option<seam_platform::EnvironmentSink>>,
+    activity_refreshes: AtomicU64,
+    #[cfg(test)]
+    reject_entry: AtomicBool,
+    #[cfg(test)]
+    motion_delay: Mutex<Duration>,
+    watch_cb: Mutex<Option<Box<dyn Fn() + Send>>>,
+    sink: Mutex<Option<CaptureSink>>,
+    grabbed: AtomicBool,
+    started: AtomicBool,
+    stopped: AtomicBool,
+    fail_capture_start: AtomicBool,
+    capture_start_attempts: AtomicU64,
+    grab_true_calls: AtomicU64,
+    heal_cursor_calls: AtomicU64,
+    permissions: Mutex<PermissionStatus>,
+    cursor: Mutex<(u32, f64, f64)>,
+    injected: Mutex<Vec<InjectedEvent>>,
+    injected_cv: Condvar,
+    grab_cv: Condvar,
+    grab_lock: Mutex<()>,
+    clipboard: Arc<MockClipboard>,
+    audio: MockAudioHandle,
+}
+
+/// Test controller handle paired with a [`PlatformBackend`] created via [`MockPlatform::new`].
+#[derive(Clone)]
+pub struct MockHandle {
+    inner: Arc<MockInner>,
+}
+
+impl MockHandle {
+    #[cfg(test)]
+    pub(crate) fn reject_next_entry(&self) {
+        self.inner.reject_entry.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_input(&self, reason: seam_platform::InputBlock, blocked: bool) {
+        self.inner.environment.lock().unwrap().as_ref().unwrap()(reason, blocked);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn activity_refreshes(&self) -> u64 {
+        self.inner.activity_refreshes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delay_motion(&self, delay: Duration) {
+        *self.inner.motion_delay.lock().unwrap() = delay;
+    }
+
+    /// Simulate a local captured input event on the mock capture hook thread.
+    /// Returns `true` if the engine suppressed the event locally.
+    pub fn emit(&self, event: CapturedEvent) -> bool {
+        let mut guard = self.inner.sink.lock().expect("mock sink lock");
+        match guard.as_mut() {
+            Some(sink) => sink(event),
+            None => false,
+        }
+    }
+
+    /// Returns `true` if `Capture::set_grab(true)` is currently active.
+    pub fn is_grabbed(&self) -> bool {
+        self.inner.grabbed.load(Ordering::Acquire)
+    }
+
+    /// Wait until `is_grabbed() == expected` or `timeout` elapses.
+    pub fn wait_for_grab(&self, expected: bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inner.grab_lock.lock().expect("mock grab lock");
+        while self.inner.grabbed.load(Ordering::Acquire) != expected {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (g, res) = self
+                .inner
+                .grab_cv
+                .wait_timeout(guard, rem)
+                .expect("grab_cv wait");
+            guard = g;
+            if res.timed_out() && self.inner.grabbed.load(Ordering::Acquire) != expected {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if `Capture::start` was called.
+    pub fn is_started(&self) -> bool {
+        self.inner.started.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if `Capture::stop` was called.
+    pub fn is_stopped(&self) -> bool {
+        self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    /// Control whether future `Capture::start` calls fail or succeed.
+    pub fn set_fail_capture_start(&self, fail: bool) {
+        self.inner.fail_capture_start.store(fail, Ordering::Release);
+    }
+
+    /// Simulate an unexpected platform capture stop/degradation (`Capture::is_active()` returning
+    /// `false`) without invoking `Capture::stop()` directly (for objective safety-net tests).
+    pub fn set_capture_active_simulated(&self, active: bool) {
+        self.inner.started.store(active, Ordering::Release);
+    }
+
+    /// Update the simulated OS permission status returned by `permissions()`.
+    pub fn set_permissions(&self, accessibility: bool, input_monitoring: bool) {
+        let mut perms = self.inner.permissions.lock().expect("mock permissions");
+        perms.accessibility = accessibility;
+        perms.input_monitoring = input_monitoring;
+    }
+
+    /// Number of times `Capture::start` was attempted.
+    pub fn capture_start_attempts(&self) -> u64 {
+        self.inner.capture_start_attempts.load(Ordering::Acquire)
+    }
+
+    /// Number of times `Capture::set_grab(true)` was invoked by the engine.
+    pub fn grab_true_calls(&self) -> u64 {
+        self.inner.grab_true_calls.load(Ordering::Acquire)
+    }
+
+    /// Number of times `heal_cursor` was invoked by the engine.
+    pub fn heal_cursor_calls(&self) -> u64 {
+        self.inner.heal_cursor_calls.load(Ordering::Acquire)
+    }
+
+    /// Replace the mock host's attached displays and invoke the registered watcher callback.
+    pub fn set_displays(&self, displays: Vec<DisplayInfo>) {
+        *self.inner.displays.lock().expect("mock displays") = displays;
+        if let Some(cb) = self.inner.watch_cb.lock().expect("mock watch_cb").as_ref() {
+            cb();
+        }
+    }
+
+    /// Return all `apply_arrangement` calls received by this mock host so far.
+    pub fn applied_arrangements(&self) -> Vec<Vec<DisplayPosition>> {
+        self.inner
+            .applied_arrangements
+            .lock()
+            .expect("mock applied_arrangements")
+            .clone()
+    }
+
+    /// Configure whether future `Displays::apply_arrangement` calls should fail with `err`.
+    pub fn set_fail_apply_arrangement(&self, err: Option<String>) {
+        *self
+            .inner
+            .fail_apply_arrangement
+            .lock()
+            .expect("mock fail_apply_arrangement") = err;
+    }
+
+    /// Return current displays of this mock host.
+    pub fn displays(&self) -> Vec<DisplayInfo> {
+        self.inner.displays.lock().expect("mock displays").clone()
+    }
+
+    /// Snapshot of all events injected into this mock host so far.
+    pub fn injected(&self) -> Vec<InjectedEvent> {
+        self.inner.injected.lock().expect("mock injected").clone()
+    }
+
+    /// Capacity of the mock sink's event log, for correlating growth with cold captures.
+    #[cfg(feature = "input-bench")]
+    pub fn injected_capacity(&self) -> usize {
+        self.inner.injected.lock().expect("mock injected").capacity()
+    }
+
+    /// Clear the recorded injected event log.
+    pub fn clear_injected(&self) {
+        self.inner.injected.lock().expect("mock injected").clear();
+    }
+
+    /// Block until `pred(&injected_events)` returns `true` or `timeout` elapses.
+    pub fn wait_for_injected<F>(&self, timeout: Duration, mut pred: F) -> bool
+    where
+        F: FnMut(&[InjectedEvent]) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inner.injected.lock().expect("mock injected");
+        while !pred(&guard) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (g, res) = self
+                .inner
+                .injected_cv
+                .wait_timeout(guard, rem)
+                .expect("injected_cv wait");
+            guard = g;
+            if res.timed_out() && !pred(&guard) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Current cursor position `(display_id, local_x, local_y)` tracked by `MockInject`.
+    pub fn cursor_pos(&self) -> (u32, f64, f64) {
+        *self.inner.cursor.lock().expect("mock cursor")
+    }
+
+    /// Directly set the mock cursor position `(display_id, local_x, local_y)` for test setup.
+    pub fn set_cursor_pos(&self, display_id: u32, x: f64, y: f64) {
+        *self.inner.cursor.lock().expect("mock cursor") = (display_id, x, y);
+    }
+
+    /// Access the in-memory [`MockClipboard`] bound to this mock host (never touches OS clipboard).
+    pub fn clipboard(&self) -> Arc<MockClipboard> {
+        Arc::clone(&self.inner.clipboard)
+    }
+
+    /// Access the in-memory [`MockAudioHandle`] bound to this mock host (never touches OS audio).
+    pub fn audio(&self) -> MockAudioHandle {
+        self.inner.audio.clone()
+    }
+}
+
+struct MockDisplays {
+    inner: Arc<MockInner>,
+}
+
+impl Displays for MockDisplays {
+    fn list(&self) -> Vec<DisplayInfo> {
+        self.inner.displays.lock().expect("mock displays").clone()
+    }
+
+    fn watch(&self, cb: Box<dyn Fn() + Send>) {
+        *self.inner.watch_cb.lock().expect("mock watch_cb") = Some(cb);
+    }
+
+    fn apply_arrangement(&self, positions: &[DisplayPosition]) -> Result<()> {
+        self.inner
+            .applied_arrangements
+            .lock()
+            .expect("mock applied_arrangements")
+            .push(positions.to_vec());
+
+        if let Some(err) = self
+            .inner
+            .fail_apply_arrangement
+            .lock()
+            .expect("mock fail_apply_arrangement")
+            .clone()
+        {
+            return Err(anyhow!(err));
+        }
+
+        let mut displays = self.inner.displays.lock().expect("mock displays");
+        if displays.is_empty() || positions.is_empty() {
+            return Ok(());
+        }
+        for pos in positions {
+            if !displays.iter().any(|d| d.id == pos.display_id) {
+                return Err(anyhow!("unknown mock display id {}", pos.display_id));
+            }
+        }
+        let primary_id = displays
+            .iter()
+            .find(|d| d.primary)
+            .unwrap_or(&displays[0])
+            .id;
+        let (px, py) = positions
+            .iter()
+            .find(|p| p.display_id == primary_id)
+            .map(|p| (p.local_x, p.local_y))
+            .unwrap_or((0, 0));
+        for d in displays.iter_mut() {
+            if let Some(pos) = positions.iter().find(|p| p.display_id == d.id) {
+                d.local_x = pos.local_x.saturating_sub(px);
+                d.local_y = pos.local_y.saturating_sub(py);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct MockCapture {
+    inner: Arc<MockInner>,
+}
+
+impl Capture for MockCapture {
+    fn note_activity(&self) {
+        self.inner.activity_refreshes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn watch_environment(&mut self, sink: seam_platform::EnvironmentSink) {
+        *self.inner.environment.lock().unwrap() = Some(sink);
+    }
+
+    fn start(&mut self, sink: Box<dyn FnMut(CapturedEvent) -> bool + Send>) -> Result<()> {
+        self.inner
+            .capture_start_attempts
+            .fetch_add(1, Ordering::AcqRel);
+        if self.inner.fail_capture_start.load(Ordering::Acquire) {
+            self.inner.started.store(false, Ordering::Release);
+            *self.inner.sink.lock().expect("mock sink") = None;
+            return Err(anyhow!("mock capture start failed"));
+        }
+        *self.inner.sink.lock().expect("mock sink") = Some(sink);
+        self.inner.stopped.store(false, Ordering::Release);
+        self.inner.started.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn set_grab(&self, grab: bool) {
+        if grab {
+            self.inner.grab_true_calls.fetch_add(1, Ordering::AcqRel);
+            if !self.is_active() {
+                return;
+            }
+        }
+        let _guard = self.inner.grab_lock.lock().expect("mock grab lock");
+        self.inner.grabbed.store(grab, Ordering::Release);
+        self.inner.grab_cv.notify_all();
+    }
+
+    fn stop(&mut self) {
+        self.set_grab(false);
+        self.inner.started.store(false, Ordering::Release);
+        self.inner.stopped.store(true, Ordering::Release);
+        *self.inner.sink.lock().expect("mock sink") = None;
+    }
+
+    fn is_active(&self) -> bool {
+        self.inner.started.load(Ordering::Acquire) && !self.inner.stopped.load(Ordering::Acquire)
+    }
+}
+
+struct MockInject {
+    inner: Arc<MockInner>,
+}
+
+impl MockInject {
+    fn record(&self, ev: InjectedEvent) {
+        let mut guard = self.inner.injected.lock().expect("mock injected");
+        guard.push(ev);
+        self.inner.injected_cv.notify_all();
+    }
+}
+
+/// Step `(dx, dy)` inside a host's display union, transitioning seamlessly across internal shared
+/// edges and reporting [`BlockedEdge`] ONLY when blocked by an outer edge of the display union.
+fn step_in_displays(
+    displays: &[DisplayInfo],
+    cur_display_id: u32,
+    cur_x: f64,
+    cur_y: f64,
+    dx: f64,
+    dy: f64,
+) -> MoveOutcome {
+    let valid: Vec<&DisplayInfo> = displays
+        .iter()
+        .filter(|d| d.width > 0 && d.height > 0)
+        .collect();
+    if valid.is_empty() {
+        return MoveOutcome {
+            display_id: cur_display_id,
+            x: cur_x + dx,
+            y: cur_y + dy,
+            blocked: None,
+        };
+    }
+
+    let mut disp = valid
+        .iter()
+        .copied()
+        .find(|d| d.id == cur_display_id)
+        .or_else(|| valid.iter().copied().find(|d| d.primary))
+        .unwrap_or(valid[0]);
+
+    let mut x = cur_x.clamp(0.0, (f64::from(disp.width) - 1.0).max(0.0));
+    let mut y = cur_y.clamp(0.0, (f64::from(disp.height) - 1.0).max(0.0));
+    let mut rem_dx = if dx.is_finite() { dx } else { 0.0 };
+    let mut rem_dy = if dy.is_finite() { dy } else { 0.0 };
+    let mut blocked: Option<BlockedEdge> = None;
+
+    let max_iters = valid.len().max(1) + 4;
+    for _ in 0..max_iters {
+        let max_x = (f64::from(disp.width) - 1.0).max(0.0);
+        let max_y = (f64::from(disp.height) - 1.0).max(0.0);
+
+        let nx = x + rem_dx;
+        let ny = y + rem_dy;
+
+        let hit_left = rem_dx < 0.0 && nx < 0.0;
+        let hit_right = rem_dx > 0.0 && nx > max_x;
+        let hit_top = rem_dy < 0.0 && ny < 0.0;
+        let hit_bottom = rem_dy > 0.0 && ny > max_y;
+
+        if !hit_left && !hit_right && !hit_top && !hit_bottom {
+            x = nx.clamp(0.0, max_x);
+            y = ny.clamp(0.0, max_y);
+            break;
+        }
+
+        let mut hits: Vec<(f64, BlockedEdge)> = Vec::with_capacity(2);
+        if hit_left {
+            let t = (x / -rem_dx).clamp(0.0, 1.0);
+            hits.push((t, BlockedEdge::Left));
+        } else if hit_right {
+            let t = ((f64::from(disp.width) - x) / rem_dx).clamp(0.0, 1.0);
+            hits.push((t, BlockedEdge::Right));
+        }
+        if hit_top {
+            let t = (y / -rem_dy).clamp(0.0, 1.0);
+            hits.push((t, BlockedEdge::Top));
+        } else if hit_bottom {
+            let t = ((f64::from(disp.height) - y) / rem_dy).clamp(0.0, 1.0);
+            hits.push((t, BlockedEdge::Bottom));
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let (t, dir) = hits[0];
+        let cross_x = (x + t * rem_dx).clamp(0.0, f64::from(disp.width));
+        let cross_y = (y + t * rem_dy).clamp(0.0, f64::from(disp.height));
+        let g_coord = match dir {
+            BlockedEdge::Left | BlockedEdge::Right => f64::from(disp.local_y) + cross_y,
+            BlockedEdge::Top | BlockedEdge::Bottom => f64::from(disp.local_x) + cross_x,
+        };
+
+        // Check for a same-host neighbor display sharing this edge (NOT blocked!).
+        if let Some((next_disp, seg_min, seg_max)) =
+            find_same_host_neighbor_display(&valid, disp, dir, g_coord)
+        {
+            let next_max_x = (f64::from(next_disp.width) - 1.0).max(0.0);
+            let next_max_y = (f64::from(next_disp.height) - 1.0).max(0.0);
+            let clamped_g = g_coord.clamp(seg_min, seg_max);
+            match dir {
+                BlockedEdge::Right => {
+                    rem_dx = (x + rem_dx - f64::from(disp.width)).max(0.0);
+                    rem_dy *= 1.0 - t;
+                    disp = next_disp;
+                    x = 0.0;
+                    y = (clamped_g - f64::from(disp.local_y)).clamp(0.0, next_max_y);
+                }
+                BlockedEdge::Left => {
+                    rem_dx = (x + rem_dx + 1.0).min(0.0);
+                    rem_dy *= 1.0 - t;
+                    disp = next_disp;
+                    x = next_max_x;
+                    y = (clamped_g - f64::from(disp.local_y)).clamp(0.0, next_max_y);
+                }
+                BlockedEdge::Bottom => {
+                    rem_dx *= 1.0 - t;
+                    rem_dy = (y + rem_dy - f64::from(disp.height)).max(0.0);
+                    disp = next_disp;
+                    x = (clamped_g - f64::from(disp.local_x)).clamp(0.0, next_max_x);
+                    y = 0.0;
+                }
+                BlockedEdge::Top => {
+                    rem_dx *= 1.0 - t;
+                    rem_dy = (y + rem_dy + 1.0).min(0.0);
+                    disp = next_disp;
+                    x = (clamped_g - f64::from(disp.local_x)).clamp(0.0, next_max_x);
+                    y = next_max_y;
+                }
+            }
+            continue;
+        }
+
+        // Outer edge of display union: clamp blocked axis, record `blocked`, slide on free axis.
+        if blocked.is_none() {
+            blocked = Some(dir);
+        }
+        match dir {
+            BlockedEdge::Left => {
+                x = 0.0;
+                rem_dx = 0.0;
+            }
+            BlockedEdge::Right => {
+                x = max_x;
+                rem_dx = 0.0;
+            }
+            BlockedEdge::Top => {
+                y = 0.0;
+                rem_dy = 0.0;
+            }
+            BlockedEdge::Bottom => {
+                y = max_y;
+                rem_dy = 0.0;
+            }
+        }
+    }
+
+    MoveOutcome {
+        display_id: disp.id,
+        x,
+        y,
+        blocked,
+    }
+}
+
+fn find_same_host_neighbor_display<'a>(
+    displays: &[&'a DisplayInfo],
+    src: &DisplayInfo,
+    dir: BlockedEdge,
+    g_coord: f64,
+) -> Option<(&'a DisplayInfo, f64, f64)> {
+    let src_l = i64::from(src.local_x);
+    let src_r = src_l + i64::from(src.width);
+    let src_t = i64::from(src.local_y);
+    let src_b = src_t + i64::from(src.height);
+
+    for &dst in displays {
+        if dst.id == src.id {
+            continue;
+        }
+        let dst_l = i64::from(dst.local_x);
+        let dst_r = dst_l + i64::from(dst.width);
+        let dst_t = i64::from(dst.local_y);
+        let dst_b = dst_t + i64::from(dst.height);
+
+        let (touching, seg_min, seg_max) = match dir {
+            BlockedEdge::Right => (dst_l == src_r, src_t.max(dst_t), src_b.min(dst_b)),
+            BlockedEdge::Left => (dst_r == src_l, src_t.max(dst_t), src_b.min(dst_b)),
+            BlockedEdge::Bottom => (dst_t == src_b, src_l.max(dst_l), src_r.min(dst_r)),
+            BlockedEdge::Top => (dst_b == src_t, src_l.max(dst_l), src_r.min(dst_r)),
+        };
+
+        if touching && seg_max > seg_min {
+            let min_f = seg_min as f64;
+            let max_f = seg_max as f64;
+            if g_coord >= min_f && g_coord <= max_f {
+                return Some((dst, min_f, max_f));
+            }
+        }
+    }
+    None
+}
+
+impl Inject for MockInject {
+    fn move_rel(&self, dx: f64, dy: f64) {
+        let _ = self.move_rel_checked(dx, dy);
+    }
+
+    fn move_rel_checked(&self, dx: f64, dy: f64) -> MoveOutcome {
+        #[cfg(test)]
+        {
+            let delay = std::mem::take(&mut *self.inner.motion_delay.lock().unwrap());
+            if !delay.is_zero() { std::thread::sleep(delay); }
+        }
+        #[cfg(feature = "input-bench")]
+        input_trace::mark(Stage::Inject, dx as u64);
+        let displays = self.inner.displays.lock().expect("mock displays").clone();
+        let outcome = {
+            let mut cur = self.inner.cursor.lock().expect("mock cursor");
+            let out = step_in_displays(&displays, cur.0, cur.1, cur.2, dx, dy);
+            *cur = (out.display_id, out.x, out.y);
+            out
+        };
+        self.record(InjectedEvent::MoveRel { dx, dy });
+        outcome
+    }
+
+    #[cfg(test)]
+    fn place_entry(&self, display_id: u32, x: f64, y: f64) -> bool {
+        if self.inner.reject_entry.swap(false, Ordering::AcqRel) { return false; }
+        self.move_abs(display_id, x, y);
+        true
+    }
+
+    fn move_abs(&self, display_id: u32, x: f64, y: f64) {
+        {
+            let mut cur = self.inner.cursor.lock().expect("mock cursor");
+            *cur = (display_id, x, y);
+        }
+        self.record(InjectedEvent::MoveAbs { display_id, x, y });
+    }
+
+    fn button(&self, b: Button, down: bool) {
+        #[cfg(feature = "input-bench")]
+        input_trace::mark(Stage::Inject, 0);
+        self.record(InjectedEvent::Button { button: b, down });
+    }
+
+    fn wheel(&self, dx: f64, dy: f64, precise: bool) {
+        self.record(InjectedEvent::Wheel { dx, dy, precise });
+    }
+
+    fn scroll(&self, ev: ScrollEvent) {
+        #[cfg(feature = "input-bench")]
+        input_trace::mark(Stage::Inject, 0);
+        self.record(InjectedEvent::Scroll(ev));
+    }
+
+    fn key(&self, usage: u16, down: bool) {
+        #[cfg(feature = "input-bench")]
+        input_trace::mark(Stage::Inject, 0);
+        self.record(InjectedEvent::Key { usage, down });
+    }
+
+    fn key_repeat(&self, usage: u16) {
+        self.record(InjectedEvent::KeyRepeat { usage });
+    }
+
+    fn cursor_pos(&self) -> (u32, f64, f64) {
+        *self.inner.cursor.lock().expect("mock cursor")
+    }
+}
+
+/// Factory for constructing a controllable in-memory [`PlatformBackend`] for headless testing.
+pub struct MockPlatform;
+
+impl MockPlatform {
+    /// Create a mock backend reporting the host's native OS and given `displays`.
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new(displays: Vec<DisplayInfo>) -> (MockHandle, PlatformBackend) {
+        Self::with_os(crate::config::current_os(), displays)
+    }
+
+    /// Create a mock backend reporting a specific `os` (useful for cross-OS modifier tests).
+    pub fn with_os(os: Os, displays: Vec<DisplayInfo>) -> (MockHandle, PlatformBackend) {
+        Self::with_os_and_downloads(os, displays, None)
+    }
+
+    /// Create a mock backend reporting a specific `os` and an explicit temporary `downloads_dir`
+    /// for clipboard file-transfer tests (so tests never touch the user's real Downloads folder).
+    pub fn with_os_and_downloads(
+        os: Os,
+        displays: Vec<DisplayInfo>,
+        downloads_dir: Option<PathBuf>,
+    ) -> (MockHandle, PlatformBackend) {
+        Self::with_permissions_and_capture(
+            os,
+            displays,
+            downloads_dir,
+            PermissionStatus {
+                accessibility: true,
+                input_monitoring: true,
+                elevated: false,
+                note: None,
+            },
+            false,
+        )
+    }
+
+    /// Create a mock backend with controllable initial `permissions` and `fail_capture_start`
+    /// behavior (used to test missing-permission, capture-failure, and auto-recovery paths).
+    pub fn with_permissions_and_capture(
+        os: Os,
+        displays: Vec<DisplayInfo>,
+        downloads_dir: Option<PathBuf>,
+        initial_permissions: PermissionStatus,
+        fail_capture_start: bool,
+    ) -> (MockHandle, PlatformBackend) {
+        let primary_id = displays
+            .iter()
+            .find(|d| d.primary)
+            .or_else(|| displays.first())
+            .map(|d| d.id)
+            .unwrap_or(1);
+
+        let clipboard = Arc::new(MockClipboard::new());
+        let (audio_handle, audio_backend) = MockAudioBackend::with_handle();
+        let inner = Arc::new(MockInner {
+            displays: Mutex::new(displays),
+            applied_arrangements: Mutex::new(Vec::new()),
+            fail_apply_arrangement: Mutex::new(None),
+            environment: Mutex::new(None),
+            activity_refreshes: AtomicU64::new(0),
+            #[cfg(test)]
+            reject_entry: AtomicBool::new(false),
+            #[cfg(test)]
+            motion_delay: Mutex::new(Duration::ZERO),
+            watch_cb: Mutex::new(None),
+            sink: Mutex::new(None),
+            grabbed: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            fail_capture_start: AtomicBool::new(fail_capture_start),
+            capture_start_attempts: AtomicU64::new(0),
+            grab_true_calls: AtomicU64::new(0),
+            heal_cursor_calls: AtomicU64::new(0),
+            permissions: Mutex::new(initial_permissions),
+            cursor: Mutex::new((primary_id, 100.0, 100.0)),
+            injected: Mutex::new(Vec::new()),
+            injected_cv: Condvar::new(),
+            grab_cv: Condvar::new(),
+            grab_lock: Mutex::new(()),
+            clipboard: Arc::clone(&clipboard),
+            audio: audio_handle,
+        });
+
+        let handle = MockHandle {
+            inner: Arc::clone(&inner),
+        };
+        let perms_inner = Arc::clone(&inner);
+        let heal_inner = Arc::clone(&inner);
+        let backend = PlatformBackend {
+            displays: Box::new(MockDisplays {
+                inner: Arc::clone(&inner),
+            }),
+            capture: Box::new(MockCapture {
+                inner: Arc::clone(&inner),
+            }),
+            inject: Box::new(MockInject { inner }),
+            os,
+            permissions: Arc::new(move || {
+                perms_inner.permissions.lock().expect("mock permissions").clone()
+            }),
+            request_permissions: Arc::new(|| {}),
+            request_permission: Arc::new(|_| {}),
+            heal_cursor: Arc::new(move || {
+                heal_inner.heal_cursor_calls.fetch_add(1, Ordering::AcqRel);
+            }),
+            clipboard,
+            clipboard_downloads_dir: downloads_dir,
+            audio: audio_backend,
+        };
+
+        (handle, backend)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disp(id: u32, lx: i32, ly: i32, w: u32, h: u32, primary: bool) -> DisplayInfo {
+        DisplayInfo {
+            id,
+            name: format!("D{id}"),
+            local_x: lx,
+            local_y: ly,
+            width: w,
+            height: h,
+            scale: 1.0,
+            primary,
+        }
+    }
+
+    #[test]
+    fn mock_move_rel_checked_distinguishes_internal_seams_from_outer_edges() {
+        let displays = vec![
+            disp(1, 0, 0, 1920, 1080, true),
+            disp(2, 1920, 0, 1920, 1080, false),
+        ];
+
+        // Crossing internal seam 1 -> 2 is NOT blocked!
+        let out = step_in_displays(&displays, 1, 1915.0, 500.0, 20.0, 0.0);
+        assert_eq!(out.display_id, 2);
+        assert!((out.x - 15.0).abs() < 1e-6);
+        assert!((out.y - 500.0).abs() < 1e-6);
+        assert_eq!(out.blocked, None);
+
+        // Hitting outer right edge of display 2 IS blocked!
+        let out2 = step_in_displays(&displays, 2, 1915.0, 500.0, 20.0, 10.0);
+        assert_eq!(out2.display_id, 2);
+        assert!((out2.x - 1919.0).abs() < 1e-6);
+        assert!((out2.y - 510.0).abs() < 1e-6);
+        assert_eq!(out2.blocked, Some(BlockedEdge::Right));
+
+        // Hitting outer left edge of display 1 IS blocked!
+        let out3 = step_in_displays(&displays, 1, 0.0, 500.0, -5.0, 0.0);
+        assert_eq!(out3.display_id, 1);
+        assert!((out3.x - 0.0).abs() < 1e-6);
+        assert_eq!(out3.blocked, Some(BlockedEdge::Left));
+    }
+}

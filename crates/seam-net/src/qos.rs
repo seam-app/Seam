@@ -1,0 +1,203 @@
+//! QoS DSCP socket marking (`IP_TOS` / `IPV6_TCLASS`) and macOS Wi-Fi AWDL (`awdl0`) spike
+//! detection.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use socket2::{SockRef, Socket};
+
+/// Expedited Forwarding (EF, DSCP 46): lowest-latency queue for pointer/keyboard input & control.
+pub const DSCP_EF: u8 = 46;
+
+/// Assured Forwarding 41 (AF41, DSCP 34): real-time audio streaming (below input, above bulk).
+pub const DSCP_AF41: u8 = 34;
+
+/// Class Selector 1 (CS1, DSCP 8): lower-effort background class for bulk clipboard/file transfers.
+pub const DSCP_CS1: u8 = 8;
+
+/// Cache TTL for `detect_network_hints()` so frequent `Engine::snapshot()` calls don't repeatedly
+/// walk OS interface tables.
+const HINTS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Convert a 6-bit DSCP value (`0..=63`) to an 8-bit IPv4 TOS / IPv6 Traffic Class byte (ECN = 0).
+#[inline]
+pub const fn dscp_to_tos(dscp: u8) -> u32 {
+    ((dscp & 0x3F) as u32) << 2
+}
+
+/// Best-effort DSCP marking on a `socket2::Socket` via `IP_TOS` (IPv4) and `IPV6_TCLASS` (IPv6).
+///
+/// Silently ignored when the OS or privileges disallow it (e.g. Windows default policy ignores
+/// `IP_TOS` without QWave/GPO, which is expected and safe).
+pub fn set_socket_dscp(socket: &Socket, is_ipv6: bool, dscp: u8) {
+    let tos = dscp_to_tos(dscp);
+    if !is_ipv6 {
+        let _ = socket.set_tos(tos);
+        return;
+    }
+
+    // Dual-stack IPv6 sockets carry both IPv6 and IPv4-mapped traffic: set both best-effort.
+    #[cfg(unix)]
+    {
+        let _ = socket.set_tclass_v6(tos);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_TCLASS: i32 = 39;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(s: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
+        }
+        // SAFETY: socket owns a live Winsock handle and the option points to a four-byte DWORD.
+        unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                IPPROTO_IPV6,
+                IPV6_TCLASS,
+                (&tos as *const u32).cast(),
+                std::mem::size_of_val(&tos) as i32,
+            );
+        }
+    }
+    let _ = socket.set_tos(tos);
+}
+
+/// Best-effort DSCP marking on a borrowed `socket2::SockRef` (e.g. a `tokio::net::TcpStream`).
+pub fn set_sock_ref_dscp(sock: &SockRef<'_>, is_ipv6: bool, dscp: u8) {
+    set_socket_dscp(sock, is_ipv6, dscp);
+}
+
+/// Build the user-facing network hints list from detected conditions.
+///
+/// Currently emits `"awdl"` when macOS Apple Wireless Direct Link (`awdl0`) is active, which is a
+/// common source of periodic 50–150 ms Wi-Fi latency spikes (AirDrop/Handoff/Sidecar).
+pub fn collect_network_hints(awdl_active: bool) -> Vec<String> {
+    let mut hints = Vec::new();
+    if awdl_active {
+        hints.push("awdl".to_string());
+    }
+    hints
+}
+
+/// Detect whether macOS AWDL (`awdl0`) interface is currently up and running without running any
+/// privileged commands or spawning subprocesses. Always returns `false` on non-macOS platforms.
+pub fn detect_awdl_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_awdl_interface_up()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Return cached user-facing network hints (refreshed at most once every 5 seconds).
+pub fn detect_network_hints() -> Vec<String> {
+    static CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    let now = Instant::now();
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((at, ref hints)) = *guard {
+            if now.saturating_duration_since(at) < HINTS_CACHE_TTL {
+                return hints.clone();
+            }
+        }
+    }
+    let hints = collect_network_hints(detect_awdl_active());
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((now, hints.clone()));
+    }
+    hints
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_awdl_up(name: &[u8], flags: u32) -> bool {
+    const IFF_UP: u32 = 0x1; // <net/if.h>
+    name == b"awdl0" && flags & IFF_UP != 0
+}
+
+#[cfg(target_os = "macos")]
+fn macos_awdl_interface_up() -> bool {
+    use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
+
+    #[repr(C)]
+    struct IfAddrs {
+        ifa_next: *mut IfAddrs,
+        ifa_name: *mut c_char,
+        ifa_flags: c_uint,
+        ifa_addr: *mut c_void,
+        ifa_netmask: *mut c_void,
+        ifa_dstaddr: *mut c_void,
+        ifa_data: *mut c_void,
+    }
+
+    extern "C" {
+        fn getifaddrs(ifap: *mut *mut IfAddrs) -> c_int;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+    }
+
+    let mut head: *mut IfAddrs = core::ptr::null_mut();
+    // SAFETY: `getifaddrs` writes a valid linked-list head pointer to `head` when returning 0,
+    // which we always release via `freeifaddrs` before returning.
+    let rc = unsafe { getifaddrs(&mut head) };
+    if rc != 0 || head.is_null() {
+        return false;
+    }
+
+    let mut active = false;
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a non-null node in the linked list returned by `getifaddrs`.
+        let node = unsafe { &*cur };
+        if !node.ifa_name.is_null() {
+            // SAFETY: `ifa_name` is a NUL-terminated C string owned by the `getifaddrs` list.
+            let name = unsafe { CStr::from_ptr(node.ifa_name) };
+            if is_awdl_up(name.to_bytes(), node.ifa_flags) {
+                active = true;
+                break;
+            }
+        }
+        cur = node.ifa_next;
+    }
+
+    // SAFETY: `head` was allocated by `getifaddrs` above.
+    unsafe { freeifaddrs(head) };
+    active
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dscp_to_tos_encodes_upper_six_bits() {
+        assert_eq!(dscp_to_tos(DSCP_EF), 46 << 2);
+        assert_eq!(dscp_to_tos(DSCP_AF41), 34 << 2);
+        assert_eq!(dscp_to_tos(DSCP_CS1), 8 << 2);
+        assert_eq!(dscp_to_tos(0), 0);
+    }
+
+    #[test]
+    fn collect_network_hints_reports_awdl_flag() {
+        assert!(is_awdl_up(b"awdl0", 1));
+        assert!(!is_awdl_up(b"awdl0", 0x40));
+        assert!(!is_awdl_up(b"en0", 1));
+        assert!(collect_network_hints(false).is_empty());
+        assert_eq!(collect_network_hints(true), vec!["awdl".to_string()]);
+    }
+
+    #[test]
+    fn set_socket_dscp_is_best_effort_and_never_panics() {
+        let sock = Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        set_socket_dscp(&sock, false, DSCP_EF);
+        set_socket_dscp(&sock, false, DSCP_AF41);
+        set_socket_dscp(&sock, false, DSCP_CS1);
+    }
+}
