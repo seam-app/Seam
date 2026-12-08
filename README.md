@@ -45,11 +45,19 @@ with no security warnings on the way. Running it again later updates Seam.
 irm https://raw.githubusercontent.com/zrscom/Seam/main/scripts/install-windows.ps1 | iex
 ```
 
-**macOS 15 or newer**, Apple Silicon or Intel. Open **Terminal**, paste this line and press Return:
+**macOS 15 or newer**, Apple Silicon or Intel. With [Homebrew](https://brew.sh), in **Terminal**:
+
+```sh
+brew install --cask zrscom/seam/seam
+```
+
+<details>
+<summary>macOS without Homebrew</summary>
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zrscom/Seam/main/scripts/install-macos.sh | bash
 ```
+</details>
 
 All computers in a Space should run the same version. After the first install Seam updates itself.
 
@@ -112,6 +120,22 @@ Closing the window keeps Seam running in the tray. Choose **Quit** in the tray m
 > **Emergency release:** press **`Ctrl+Alt+Shift+Esc`** (`⌃⌥⇧Esc` on a Mac) at any time to return the cursor and
 > keyboard to the computer in front of you. Seam also does this by itself when the other computer stops answering,
 > goes to sleep or disconnects.
+
+## Uninstall
+
+**Windows**, in PowerShell (or use **Settings → Apps → Installed apps**):
+
+```powershell
+& "$env:LOCALAPPDATA\Seam\uninstall.exe"
+```
+
+**macOS**:
+
+```sh
+brew uninstall --cask seam
+```
+
+If you installed without Homebrew, quit Seam and move it from **Applications** to the Trash.
 
 ## Network
 
