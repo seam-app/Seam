@@ -13,6 +13,8 @@
 
 [Download](#download) · [Quick start](#quick-start) · [Build from source](#build-from-source) · [Contributing](CONTRIBUTING.md)
 
+<img src="assets/screenshot.png" width="820" alt="Seam with three computers arranged on one canvas">
+
 </div>
 
 Seam joins the computers on your desk into one **Space**. Push the cursor past the edge of a monitor and it continues
@@ -30,7 +32,7 @@ computer to the one that has your speakers. Everything stays on your local netwo
 - **Private by design.** No account, no cloud, no telemetry. Computers find each other on the local network and talk
   over encrypted connections (Noise protocol, ChaCha20-Poly1305).
 - **Built-in updates.** New versions arrive inside the app and install with one click. Updates are signed.
-- **Small and native.** Written in Rust with a Tauri interface. The installer is about 5 MB.
+- **Small and native.** Written in Rust with a Tauri interface. The Windows installer is about 5 MB.
 
 ## Download
 
