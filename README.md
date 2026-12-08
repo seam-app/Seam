@@ -52,15 +52,13 @@ The installer is not signed with a paid certificate, so SmartScreen may show "Wi
 **More info → Run anyway**. When Windows Firewall asks, allow Seam on **private** networks.
 </details>
 
-<details>
-<summary><b>First launch on macOS</b></summary>
+**macOS: install with one command.** Open **Terminal**, paste this line and press Return:
 
-The app is signed with the project's own certificate, not an Apple Developer ID, so macOS blocks the first launch:
+```sh
+curl -fsSL https://raw.githubusercontent.com/zrscom/Seam/main/scripts/install-macos.sh | bash
+```
 
-1. Open the `.dmg` and drag **Seam** to **Applications**.
-2. Open Seam once. macOS refuses to start it.
-3. Open **System Settings → Privacy & Security**, scroll down and press **Open Anyway**.
-
+It downloads the latest release, puts Seam into Applications and starts it. No warning from macOS and no password.
 Seam then asks for the permissions it needs, in **System Settings → Privacy & Security**:
 
 - **Accessibility**: to move the cursor and type on this Mac.
@@ -68,6 +66,26 @@ Seam then asks for the permissions it needs, in **System Settings → Privacy & 
 - **System Audio Recording**: only if you send this Mac's sound to another computer.
 
 Quit and reopen Seam after granting them.
+
+<details>
+<summary><b>Installing from the .dmg by hand</b></summary>
+
+The app is signed with the project's own certificate, not an Apple Developer ID, so macOS blocks the first launch of
+a copy downloaded in a browser:
+
+1. Open the `.dmg` and drag **Seam** to **Applications**.
+2. Open Seam once. macOS refuses to start it. Press **Done**.
+3. Open **System Settings → Privacy & Security**, scroll down and press **Open Anyway**.
+</details>
+
+<details>
+<summary><b>Permissions are switched on, but Seam says they are missing</b></summary>
+
+This happens when an older copy of Seam was installed before. Reset the permissions and grant them again:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zrscom/Seam/main/scripts/install-macos.sh | SEAM_RESET_PERMISSIONS=1 bash
+```
 </details>
 
 ## Quick start
