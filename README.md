@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS-lightgrey)
 
-[Download](#download) · [Quick start](#quick-start) · [Build from source](#build-from-source) · [Contributing](CONTRIBUTING.md)
+[Install](#install) · [Quick start](#quick-start) · [Build from source](#build-from-source) · [Contributing](CONTRIBUTING.md)
 
 <img src="assets/screenshot.png" width="820" alt="Seam with three computers arranged on one canvas">
 
@@ -34,32 +34,30 @@ computer to the one that has your speakers. Everything stays on your local netwo
 - **Built-in updates.** New versions arrive inside the app and install with one click. Updates are signed.
 - **Small and native.** Written in Rust with a Tauri interface. The Windows installer is about 5 MB.
 
-## Download
+## Install
 
-Get the latest installer from the **[Releases page](https://github.com/zrscom/Seam/releases/latest)**.
+The recommended way is one command in the terminal. It downloads the latest release, installs Seam and starts it,
+with no security warnings on the way. Running it again later updates Seam.
 
-| System | File | Requirements |
-| --- | --- | --- |
-| Windows | `Seam_<version>_x64-setup.exe` | Windows 11 (Windows 10 is best effort) |
-| macOS | `Seam_<version>_universal.dmg` | macOS 15 or newer, Apple Silicon or Intel |
+**Windows 11** (Windows 10 is best effort). Open **PowerShell**, paste this line and press Enter:
 
-All computers in a Space should run the same version.
+```powershell
+irm https://raw.githubusercontent.com/zrscom/Seam/main/scripts/install-windows.ps1 | iex
+```
 
-<details>
-<summary><b>First launch on Windows</b></summary>
-
-The installer is not signed with a paid certificate, so SmartScreen may show "Windows protected your PC". Choose
-**More info → Run anyway**. When Windows Firewall asks, allow Seam on **private** networks.
-</details>
-
-**macOS: install with one command.** Open **Terminal**, paste this line and press Return:
+**macOS 15 or newer**, Apple Silicon or Intel. Open **Terminal**, paste this line and press Return:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zrscom/Seam/main/scripts/install-macos.sh | bash
 ```
 
-It downloads the latest release, puts Seam into Applications and starts it. No warning from macOS and no password.
-Seam then asks for the permissions it needs, in **System Settings → Privacy & Security**:
+All computers in a Space should run the same version. After the first install Seam updates itself.
+
+### After installing
+
+**Windows.** When Windows Firewall asks, allow Seam on **private** networks.
+
+**macOS.** Seam asks for the permissions it needs, in **System Settings → Privacy & Security**:
 
 - **Accessibility**: to move the cursor and type on this Mac.
 - **Input Monitoring**: to read this Mac's mouse and keyboard.
@@ -68,18 +66,7 @@ Seam then asks for the permissions it needs, in **System Settings → Privacy & 
 Quit and reopen Seam after granting them.
 
 <details>
-<summary><b>Installing from the .dmg by hand</b></summary>
-
-The app is signed with the project's own certificate, not an Apple Developer ID, so macOS blocks the first launch of
-a copy downloaded in a browser:
-
-1. Open the `.dmg` and drag **Seam** to **Applications**.
-2. Open Seam once. macOS refuses to start it. Press **Done**.
-3. Open **System Settings → Privacy & Security**, scroll down and press **Open Anyway**.
-</details>
-
-<details>
-<summary><b>Permissions are switched on, but Seam says they are missing</b></summary>
+<summary><b>macOS: permissions are switched on, but Seam says they are missing</b></summary>
 
 This happens when an older copy of Seam was installed before. Reset the permissions and grant them again:
 
@@ -87,6 +74,31 @@ This happens when an older copy of Seam was installed before. Reset the permissi
 curl -fsSL https://raw.githubusercontent.com/zrscom/Seam/main/scripts/install-macos.sh | SEAM_RESET_PERMISSIONS=1 bash
 ```
 </details>
+
+### Manual install
+
+You can also download the installer from the **[Releases page](https://github.com/zrscom/Seam/releases/latest)**:
+`Seam_<version>_x64-setup.exe` for Windows, `Seam_<version>_universal.dmg` for macOS.
+
+Seam is not signed with a paid Microsoft or Apple certificate, so the browser and the system warn about a file they
+do not know. The warnings are expected. This is how to get past them.
+
+**Windows**
+
+<img src="assets/install-windows-manual.png" width="820" alt="Windows: choose Keep in the browser, then More info, then Run anyway">
+
+1. The browser may say the file "isn't commonly downloaded". Open the **⋯** menu next to the download and choose
+   **Keep** (and **Keep anyway** if it asks again).
+2. Run the file. On "Windows protected your PC" press **More info**.
+3. Press **Run anyway**.
+
+**macOS**
+
+<img src="assets/install-macos-manual.png" width="820" alt="macOS: press Done, then Open Anyway in Privacy and Security, then confirm">
+
+1. Open the `.dmg`, drag **Seam** to **Applications** and open it. macOS says "Seam Not Opened". Press **Done**.
+2. Open **System Settings → Privacy & Security**, scroll down and press **Open Anyway**.
+3. Press **Open Anyway** again and confirm with Touch ID or your password. This is needed only once.
 
 ## Quick start
 
