@@ -1,4 +1,4 @@
-# Architecture (0.8.0, protocol 8)
+# Architecture (0.8.1, protocol 8)
 
 How the current code works.
 
@@ -23,6 +23,7 @@ Dependencies point downwards: app → daemon → net / platform / clipboard / au
 | Sleep, lock, wake | `seam-core/src/availability.rs`, `seam-daemon/src/engine/availability.rs`, `seam-platform/src/{windows.rs,macos/power.rs}` |
 | Monitor geometry, snapping | `seam-core/src/layout.rs`. Remembered layouts: `layout/topology.rs`, `engine/profiles.rs` |
 | Hooks and cursor hiding | `seam-platform/src/{windows,macos}/capture.rs`, `windows/cursor.rs` |
+| Pointer drawn by Seam on a computer without a mouse | `seam-platform/src/windows/overlay.rs`, `sync_pointer_overlay` in `seam-daemon/src/engine.rs` |
 | Injection | `seam-platform/src/{windows,macos}/inject.rs` |
 | Motion pacing, replay protection | `seam-net/src/udp.rs` |
 | Connecting, heartbeat, reconnect | `seam-net/src/node.rs`, `discovery.rs` |
@@ -61,6 +62,13 @@ A locked Windows host cannot, because its secure desktop refuses injected input.
 on release the platform orders in-flight parks first, and grab generations invalidate stale ones. Any new code that moves the
 real cursor must respect that ordering.
 
+**Pointer overlay.** Windows draws no pointer when no pointing device is attached, and injected motion does not bring it back. The engine calls
+`Inject::set_pointer_overlay_armed(true)` while this computer holds the cursor, is not blocked and has a connected peer, and `false` otherwise
+(`sync_pointer_overlay`: on focus transitions, in the periodic safety loop, on shutdown; never per motion event). While armed, the Windows backend's
+`seam-pointer-overlay` thread polls the OS cursor state (every 500 ms while Windows draws its own pointer, every 4 ms while it draws ours and the
+cursor moves) and shows the current cursor image in a click-through, topmost layered window only when Windows shows no pointer because no mouse is
+present. It changes no system setting, so there is nothing to restore after a crash: the window dies with the process. macOS needs none of this.
+
 ## Input path
 ```
 OS hook thread → focus state → UDP motion (or TCP for keys, buttons, scroll) → peer → seam-inject thread → OS injection
@@ -80,12 +88,13 @@ OS hook thread → focus state → UDP motion (or TCP for keys, buttons, scroll)
 | Bulk | Separate TCP listener, normally 24801, own Noise session, static key pinning and per-peer token, DSCP CS1 | Clipboard payloads and files |
 
 - Discovery uses mDNS `_seam._tcp.local.` (UDP 5353). Connecting by IP is the fallback.
-- Full mesh. Pings every 250 ms, a peer times out after 4 s without any traffic.
+- Full mesh. Pings every 250 ms, a peer times out after 4 s without any traffic. Saved addresses are redialled in the background; an address that does not answer is reported as `DialError { unreachable: true }` and the engine stays quiet about it.
 - Bulk traffic is paced against measured delay so that it does not disturb input. The first file chunk is 32 KiB (`FIRST_CHUNK`), so that data starts early.
+- Link diagnostics: once a second, per connected peer, a row of numbers goes to `link-quality.tsv` in the config directory (round trip, one-way keepalive offset, packets, loss, drops, how late the UDP, net and control loops woke, queue waits, bytes per channel; no names or addresses). Hot paths only update atomics in `seam-net/src/stats.rs`; a tick on the control runtime drains them and the `seam-link-log` thread writes (`seam-daemon/src/link_diagnostics.rs`). One rotation at 4 MiB.
 
 **Security.** Each install has X25519 and Ed25519 identities. Joining needs the code plus the optional password, turned into a 32-byte `join_psk` with Argon2id.
 On `CONN_MODE_JOIN` (`0x02`), the joiner and Space owner first run a 2-message asymmetric SPAKE2 (`Ed25519Group`) prelude over `join_psk` (with explicit role identities `seam-join-initiator-v8` / `seam-join-owner-v8`), then derive the Noise `XXpsk3` PSK via `SHA-256("seam-join-noise-psk-v8\0" || spake2_key)`. Non-owners and join-backed-off owners close `CONN_MODE_JOIN` immediately after the mode byte before reading or sending any PAKE bytes.
-Membership is a `SpaceState` signed by the Space owner, who can close joining and remove members. Members then use `CONN_MODE_MEMBER` (`0x01`) with a shared `member_psk` directly in Noise `XXpsk3`.
+Membership is a `SpaceState` signed by the Space owner, who can close joining and remove members. Removing a member closes joining and puts its static key on an owner-side denylist; turning joining back on clears that list. Members then use `CONN_MODE_MEMBER` (`0x01`) with a shared `member_psk` directly in Noise `XXpsk3`.
 
 
 **Protocol history:** 2 = 0.1, 3 = 0.2, 4 = 0.3, 5 = 0.4, 6 = 0.5, 7 = 0.6 and 0.7, 8 = 0.8 (SPAKE2 join prelude). `Message` in `seam-proto/src/types.rs` is append-only.
@@ -95,6 +104,8 @@ Text, HTML and PNG up to 32 MiB are pushed over the bulk lane when focus moves. 
 The data moves when the other side pastes. Selections up to 32 MiB may be prefetched when focus arrives.
 - Windows offers OLE virtual files with a delayed `CF_HDROP` fallback. macOS uses pasteboard file promises with a lazy file URL fallback.
 - Every file is checked with BLAKE3 and its name is sanitised. Fallback files land in `Downloads/Seam`.
+- Offers are ordered by a sequence number that every computer restarts from zero with the app. When a peer disconnects, its last offer is forgotten (and the applied-sequence floor, once no offer is left), so what it copies after a restart is accepted.
+- A local file copy that cannot be offered (over the limit, too many files, unreadable) raises one `EngineEvent::Error` per copy; the message never names files.
 - Content fingerprints and delivered IDs prevent echo loops. Do not weaken them.
 
 ## Audio
@@ -105,12 +116,15 @@ WASAPI loopback / Core Audio process tap → 10 ms frames → Opus + FEC → UDP
 - `deadlines.rs`: every frame has an age limit measured from its capture time. The sender drops audio older than 40 ms relative to the
   learned device lag. The receiver expires audio 200 ms above the learned transit floor and re-anchors after about 0.75 s of sustained change.
   These two learned floors matter: absolute limits would silence devices that are simply slow.
+- `jitter.rs`: keeps a 40 ms software buffer target on healthy links and after isolated stalls, and temporarily retains adaptive burst headroom
+  (up to 130 ms, below the 200 ms deadline) from the third network stall or delay jump in a row, each within 2 s of the previous one, draining back to 40 ms once the link settles.
+  The reserve covers the largest stall of the last 2 to 4 s, and whatever it no longer needs is spliced out at once.
 - Delay statistics without any audio content are written once a second to `audio-delay.tsv` in the config directory.
 
 ## Threads that matter
 `seam-mac-capture` or the Windows hook thread (capture), `seam-net-io` (TCP), `seam-udp-tx` and `seam-udp-rx`, `seam-inject` (all injection and
-focus effects), `seam-bulk-io` (files, low priority), `seam-audio-tx`, `seam-audio-rx` and `seam-audio-play`, plus clipboard watchers. Keep disk, logging and locks off
-the first five.
+focus effects), `seam-bulk-io` (files, low priority), `seam-audio-tx`, `seam-audio-rx` and `seam-audio-play`, plus clipboard watchers and, on Windows once
+needed, `seam-pointer-overlay`. Keep disk, logging and locks off the first five.
 
 ## App and UI
 **Updates (0.8).** `app/src-tauri/src/updater.rs` wraps `tauri-plugin-updater`: it checks `latest.json` in the latest GitHub release of the public repository at start and about every
@@ -119,6 +133,8 @@ State reaches the UI as `snapshot.update`; commands are `check_update` and `inst
 `.github/workflows/release.yml` on a `v*` tag.
 
 `Engine` exposes a JSON `Snapshot`. The app pushes it as a `snapshot` event, and `ui/` renders from it with no other state source.
+A saved Space whose network failed to start at launch is reported as `snapshot.networkError`, because that happens before the app can subscribe to events.
+A `config.json` that does not parse is a typed `ConfigDamaged` error: the app shows a native dialog with the path and exits, and never rewrites the file.
 Closing the window leaves the app in the tray. UI states can be built against `app/src-tauri/src/mock-space.json` with the `mock-engine` feature.
 
 

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LIMIT: u64 = 64 * 1024;
-const HEADER: &str = "unix_s\trole\tcapture_us\tencode_us\thalf_rtt_us\texcess_transit_us\tqueue_us\tmix_us\tfifo_us\tdevice_us\tstale_frames\tfifo_expired_pairs\n";
+const HEADER: &str = "unix_s\trole\tcapture_us\tencode_us\thalf_rtt_us\texcess_transit_us\tqueue_us\tmix_us\tfifo_us\tdevice_us\tstale_frames\tfifo_expired_pairs\tgap_frames\n";
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Sample {
@@ -22,6 +22,7 @@ pub(super) struct Sample {
     pub fifo: u64,
     pub stale: u64,
     pub expired_pairs: u64,
+    pub gap_frames: u64,
 }
 
 #[derive(Default)]
@@ -80,7 +81,7 @@ fn append(
         .as_secs();
     let role = if sample.tx { "tx" } else { "rx" };
     let line = format!(
-        "{timestamp}\t{role}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        "{timestamp}\t{role}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         sample.capture,
         sample.encode,
         sample.half_rtt,
@@ -90,7 +91,8 @@ fn append(
         sample.fifo,
         sample.device,
         sample.stale,
-        sample.expired_pairs
+        sample.expired_pairs,
+        sample.gap_frames
     );
     if state.as_ref().unwrap().1 + line.len() as u64 > limit {
         state.take();
@@ -127,9 +129,10 @@ mod tests {
                 &mut state,
                 Sample {
                     queue: i,
+                    gap_frames: i * 2,
                     ..Sample::default()
                 },
-                220,
+                240,
             )
             .unwrap();
             if i == 50 {
@@ -140,12 +143,15 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         for file in fs::read_dir(&dir).unwrap() {
             let text = fs::read_to_string(file.unwrap().path()).unwrap();
-            assert!(text.len() <= 220 && text.starts_with(HEADER));
+            assert!(text.len() <= 240 && text.starts_with(HEADER));
             for line in text.lines().skip(1) {
                 let fields: Vec<_> = line.split_whitespace().collect();
-                assert_eq!(fields.len(), 12);
+                assert_eq!(fields.len(), 13);
                 assert_eq!(fields[1], "rx");
                 assert!(fields[2..].iter().all(|v| v.parse::<u64>().is_ok()));
+                let q: u64 = fields[6].parse().unwrap();
+                let gaps: u64 = fields[12].parse().unwrap();
+                assert_eq!(gaps, q * 2);
             }
         }
         fs::remove_dir_all(dir).unwrap();

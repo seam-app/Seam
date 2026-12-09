@@ -363,6 +363,16 @@ struct PeerBulkRecord {
     /// Secret token this peer sent to us over the authenticated main link.
     outbound_token: Option<[u8; 32]>,
     cancel: Arc<Notify>,
+    tx_bytes: Arc<AtomicU64>,
+}
+
+struct OutboundPeerTarget {
+    addr: SocketAddr,
+    token: [u8; 32],
+    expected_static: Option<[u8; 32]>,
+    cancel: Arc<Notify>,
+    link: Option<crate::PeerHandle>,
+    tx_bytes: Arc<AtomicU64>,
 }
 
 impl Drop for PeerBulkRecord {
@@ -720,6 +730,7 @@ impl BulkNode {
             existing.peer_ip = peer_ip;
             existing.expected_static_pub = expected_static_pub;
             existing.expected_inbound_token = token;
+            existing.tx_bytes = Arc::new(AtomicU64::new(0));
             if let Some((port, out_tok)) = early_endpoint {
                 existing.outbound_port = Some(port);
                 existing.outbound_token = Some(out_tok);
@@ -740,6 +751,7 @@ impl BulkNode {
                     outbound_port,
                     outbound_token,
                     cancel: Arc::new(Notify::new()),
+                    tx_bytes: Arc::new(AtomicU64::new(0)),
                 },
             );
             if early_endpoint.is_some() {
@@ -806,21 +818,22 @@ impl BulkNode {
         self.shared.peers.read().expect("bulk peers lock").contains_key(&peer_id)
     }
 
+    /// Cumulative outbound bulk wire bytes sent to `peer_id`.
+    pub fn peer_tx_bytes(&self, peer_id: HostId) -> u64 {
+        self.shared
+            .peers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer_id)
+            .map_or(0, |rec| rec.tx_bytes.load(Ordering::Relaxed))
+    }
+
     /// Resolve the peer's bulk target address, outbound token, expected static pubkey, and cancel
     /// handle (waiting briefly for `ClipboardBulkEndpoint` if the peer just connected).
     async fn resolve_peer_outbound(
         &self,
         peer_id: HostId,
-    ) -> Result<
-        (
-            SocketAddr,
-            [u8; 32],
-            Option<[u8; 32]>,
-            Arc<Notify>,
-            Option<crate::PeerHandle>,
-        ),
-        NetError,
-    > {
+    ) -> Result<OutboundPeerTarget, NetError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             let notified = self.shared.endpoint_notify.notified();
@@ -831,13 +844,14 @@ impl BulkNode {
                 };
                 if let (Some(port), Some(token)) = (rec.outbound_port, rec.outbound_token) {
                     let addr = SocketAddr::new(rec.peer_ip, port);
-                    return Ok((
+                    return Ok(OutboundPeerTarget {
                         addr,
                         token,
-                        rec.expected_static_pub,
-                        Arc::clone(&rec.cancel),
-                        rec.link.clone(),
-                    ));
+                        expected_static: rec.expected_static_pub,
+                        cancel: Arc::clone(&rec.cancel),
+                        link: rec.link.clone(),
+                        tx_bytes: Arc::clone(&rec.tx_bytes),
+                    });
                 }
             }
             if tokio::time::Instant::now() >= deadline {
@@ -882,8 +896,14 @@ impl BulkNode {
             },
         };
 
-        let (addr, token, expected_static, cancel, link) =
-            self.resolve_peer_outbound(peer_id).await?;
+        let OutboundPeerTarget {
+            addr,
+            token,
+            expected_static,
+            cancel,
+            link,
+            tx_bytes,
+        } = self.resolve_peer_outbound(peer_id).await?;
         let auth = self.shared.auth.read().expect("bulk auth lock").clone();
         let local_id = self.shared.local_id;
         let shared_pace = Arc::clone(&self.shared);
@@ -893,6 +913,7 @@ impl BulkNode {
                 dial_bulk_authenticated(addr, local_id, peer_id, &auth, &token, expected_static)
                     .await?;
             stream.pacer = BulkPacer::new(link);
+            stream.tx_bytes = Some(tx_bytes);
             stream.write_control(&header).await?;
             match stream.read_control::<BulkDecision>().await? {
                 BulkDecision::Accept => {}
@@ -957,8 +978,14 @@ impl BulkNode {
             },
         };
 
-        let (addr, token, expected_static, cancel, link) =
-            self.resolve_peer_outbound(peer_id).await?;
+        let OutboundPeerTarget {
+            addr,
+            token,
+            expected_static,
+            cancel,
+            link,
+            tx_bytes,
+        } = self.resolve_peer_outbound(peer_id).await?;
         let auth = self.shared.auth.read().expect("bulk auth lock").clone();
         let local_id = self.shared.local_id;
         let shared_pace = Arc::clone(&self.shared);
@@ -968,6 +995,7 @@ impl BulkNode {
                 dial_bulk_authenticated(addr, local_id, peer_id, &auth, &token, expected_static)
                     .await?;
             stream.pacer = BulkPacer::new(link);
+            stream.tx_bytes = Some(tx_bytes);
             stream.write_control(&header).await?;
             match stream.read_control::<BulkDecision>().await? {
                 BulkDecision::Accept => {}
@@ -1046,8 +1074,14 @@ impl BulkNode {
             },
         };
 
-        let (addr, token, expected_static, cancel, link) =
-            self.resolve_peer_outbound(peer_id).await?;
+        let OutboundPeerTarget {
+            addr,
+            token,
+            expected_static,
+            cancel,
+            link,
+            tx_bytes,
+        } = self.resolve_peer_outbound(peer_id).await?;
         let auth = self.shared.auth.read().expect("bulk auth lock").clone();
         let local_id = self.shared.local_id;
         let shared_pace = Arc::clone(&self.shared);
@@ -1057,6 +1091,7 @@ impl BulkNode {
                 dial_bulk_authenticated(addr, local_id, peer_id, &auth, &token, expected_static)
                     .await?;
             stream.pacer = BulkPacer::new(link);
+            stream.tx_bytes = Some(tx_bytes);
             stream.write_control(&header).await?;
             match stream.read_control::<BulkDecision>().await? {
                 BulkDecision::Accept => {}
@@ -2106,6 +2141,7 @@ struct BulkNoiseStream {
     rx_ct: Vec<u8>,
     rx_pt: Vec<u8>,
     tx_ct: Vec<u8>,
+    tx_bytes: Option<Arc<AtomicU64>>,
     inbound_budget: Option<InboundRateBudget>,
 }
 
@@ -2122,6 +2158,7 @@ impl BulkNoiseStream {
             rx_ct: vec![0u8; MAX_NOISE_MESSAGE],
             rx_pt: vec![0u8; MAX_NOISE_PLAINTEXT],
             tx_ct: vec![0u8; 2 + MAX_NOISE_MESSAGE],
+            tx_bytes: None,
             inbound_budget: None,
         }
     }
@@ -2163,6 +2200,9 @@ impl BulkNoiseStream {
                     "bulk TCP write timed out",
                 ))
             })??;
+        if let Some(ref counter) = self.tx_bytes {
+            counter.fetch_add((2 + ct_len) as u64, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -2740,7 +2780,7 @@ pub(crate) mod tests {
         let tok_b = node_b.register_peer(id_a, node_a.local_addr(), Some(*ident_a.noise_public()));
         node_a.set_peer_endpoint(id_b, node_b.local_port(), tok_b);
         let endpoint = node_b.runtime_handle().block_on(node_b.resolve_peer_outbound(id_a)).unwrap();
-        assert_eq!((endpoint.0, endpoint.1), (node_a.local_addr(), tok_a));
+        assert_eq!((endpoint.addr, endpoint.token), (node_a.local_addr(), tok_a));
 
         // 1. Inline text + HTML.
         node_a
@@ -2755,6 +2795,7 @@ pub(crate) mod tests {
                 None,
             ))
             .unwrap();
+        assert!(node_a.peer_tx_bytes(id_b) > 0);
         let texts = state_b.texts.lock().unwrap().clone();
         assert_eq!(texts.len(), 1);
         assert_eq!(

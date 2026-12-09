@@ -1515,8 +1515,16 @@ async fn glass_to_glass() {
     }
     if std::env::var_os("SEAM_AUDIO_BENCH_WEAK_SKEW").is_some() {
         for schedule in [
-            WakeSchedule { seed: 0x71ab, first_ms: 4321, period_ms: 8173 },
-            WakeSchedule { seed: 0xd5e9, first_ms: 2017, period_ms: 13411 },
+            WakeSchedule {
+                seed: 0x71ab,
+                first_ms: 4321,
+                period_ms: 8173,
+            },
+            WakeSchedule {
+                seed: 0xd5e9,
+                first_ms: 2017,
+                period_ms: 13411,
+            },
         ] {
             run(
                 &trace,
@@ -1664,5 +1672,431 @@ async fn delayed_copy_at_dac() {
             let name = format!("W3 repair {lag:?}");
             run_with_copy(&trace, &name, 0.0, 0.0, Link::W3, Playout::None, lag);
         }
+    }
+}
+
+#[test]
+fn recurring_transit_step_and_burst_stalls_recover_to_continuous_playback() {
+    let pkts = stall_packets();
+    for (name, max_post_recovery_gaps, sched) in stall_scenarios().iter().take(3) {
+        let r = stall_run(&pkts, sched);
+        assert_eq!(
+            r.healthy_silent_cbs, 0,
+            "{name}: healthy period had silence"
+        );
+        assert_eq!(r.gaps_at_2s, 0, "{name}: healthy period had gap_frames");
+        assert_eq!(
+            r.fault_silent_cbs, 0,
+            "{name}: audible silence persisted past 2 s of fault onset"
+        );
+        assert!(
+            r.gaps_4_to_10s <= *max_post_recovery_gaps,
+            "{name}: gap_frames kept growing after 2 s recovery ({} > {max_post_recovery_gaps})",
+            r.gaps_4_to_10s
+        );
+        assert_eq!(
+            r.post_recovery_silent_cbs, 0,
+            "{name}: silence after returning to healthy link"
+        );
+        assert_eq!(r.expired_blocks, 0, "{name}: unexpected expired blocks");
+        assert_eq!(r.expired_pairs, 0, "{name}: unexpected expired FIFO pairs");
+        assert!(
+            r.final_depth_pairs <= 6 * crate::FRAME_SAMPLES,
+            "{name}: software buffer did not drain back after fault ended ({} ms)",
+            r.final_depth_pairs as f64 / 48.0
+        );
+    }
+}
+
+/// Paired measurement for the recurring-stall reserve: gaps against added software depth.
+/// Simulated only (virtual clock, in-memory DAC). Run with `--nocapture` to print the table.
+#[test]
+fn recurring_stall_reserve_depth_and_drain() {
+    let pkts = stall_packets();
+    println!(
+        "scenario\tsilent_cbs_2_10s\tsilent_cbs_total\tgaps_2_10s\tgaps_4_10s\tgaps_total\tdepth_mean_ms\tdepth_p95_ms\tdepth_max_ms\tdrain_ms\thealthy_ms\tfinal_ms"
+    );
+    for (name, _, sched) in &stall_scenarios() {
+        let r = stall_run(&pkts, sched);
+        let ms = |pairs: f64| pairs / 48.0;
+        let fault: Vec<usize> = r
+            .depth
+            .iter()
+            .filter(|(us, _)| (4_000_000.0..10_000_000.0).contains(us))
+            .map(|&(_, d)| d)
+            .collect();
+        let healthy: Vec<usize> = r
+            .depth
+            .iter()
+            .filter(|(us, _)| (1_000_000.0..2_000_000.0).contains(us))
+            .map(|&(_, d)| d)
+            .collect();
+        let mean = |v: &[usize]| v.iter().sum::<usize>() as f64 / v.len() as f64;
+        let mut sorted = fault.clone();
+        sorted.sort_unstable();
+        let p95 = sorted[sorted.len() * 95 / 100];
+        // Drained: the last callback after the fault still above the normal 40 ms target.
+        let limit = (crate::BUFFER_TARGET + 96) as f64;
+        let last: Vec<usize> = r.depth[r.depth.len() - 100..].iter().map(|x| x.1).collect();
+        let drain = r
+            .depth
+            .iter()
+            .rev()
+            .find(|&&(us, d)| us >= 10_000_000.0 && d as f64 > limit)
+            .map_or(0.0, |&(us, _)| (us - 10_000_000.0) / 1000.0 + 10.0);
+        println!(
+            "{name}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{drain:.0}\t{:.1}\t{:.1}",
+            r.silent_2_to_10s,
+            r.silent_total,
+            r.gaps_at_10s - r.gaps_at_2s,
+            r.gaps_4_to_10s,
+            r.gaps_total,
+            ms(mean(&fault)),
+            ms(p95 as f64),
+            ms(*sorted.last().unwrap() as f64),
+            ms(mean(&healthy)),
+            ms(mean(&last)),
+        );
+        assert!(
+            mean(&last) <= limit,
+            "{name}: the reserve was not handed back after the fault ({:.1} ms)",
+            ms(mean(&last))
+        );
+        if name.starts_with("90ms_bursts_then_50ms") {
+            // Four seconds after the long stalls stopped the reserve fits the short ones.
+            let late = r
+                .depth
+                .iter()
+                .filter(|x| (9_000_000.0..10_000_000.0).contains(&x.0));
+            let peak = late.map(|x| x.1).max().unwrap();
+            assert!(
+                peak <= 7 * crate::FRAME_SAMPLES,
+                "{name}: reserve still sized for the old stalls ({:.1} ms)",
+                ms(peak as f64)
+            );
+        }
+        assert_eq!(
+            r.healthy_silent_cbs, 0,
+            "{name}: healthy period had silence"
+        );
+        assert_eq!(r.expired_blocks, 0, "{name}: unexpected expired blocks");
+        assert_eq!(r.expired_pairs, 0, "{name}: unexpected expired FIFO pairs");
+        assert_eq!(
+            r.post_recovery_silent_cbs, 0,
+            "{name}: silence after returning to healthy link"
+        );
+    }
+}
+
+type StallSchedule = Box<dyn Fn(usize) -> f64>;
+
+struct StallRun {
+    healthy_silent_cbs: usize,
+    fault_silent_cbs: usize,
+    post_recovery_silent_cbs: usize,
+    silent_2_to_10s: usize,
+    silent_total: usize,
+    gaps_at_2s: u64,
+    gaps_at_10s: u64,
+    gaps_4_to_10s: u64,
+    gaps_total: u64,
+    expired_blocks: u64,
+    expired_pairs: u64,
+    final_depth_pairs: usize,
+    /// `(callback time in us, source queue + decoded tail + device FIFO in stereo pairs)`.
+    depth: Vec<(f64, usize)>,
+}
+
+/// 18 s of a 440 Hz tone: 0..2 s healthy, 2..10 s fault, 10..18 s healthy.
+fn stall_packets() -> Vec<AudioPacket> {
+    let mut enc = AudioEncoder::new(DEFAULT_BITRATE_BPS).unwrap();
+    let mut wire = [0u8; MAX_OPUS_PACKET_BYTES];
+    let total_frames = 1800usize;
+    let mut pkts = Vec::with_capacity(total_frames);
+    for seq in 0..total_frames {
+        let mut pcm = [0.0f32; FRAME_FLOATS];
+        for i in 0..crate::FRAME_SAMPLES {
+            let t = (seq * crate::FRAME_SAMPLES + i) as f32 / 48_000.0;
+            let s = (std::f32::consts::TAU * 440.0 * t).sin() * 0.4;
+            pcm[i * 2] = s;
+            pcm[i * 2 + 1] = s;
+        }
+        let n = enc.encode_frame(&pcm, &mut wire).unwrap();
+        pkts.push(AudioPacket {
+            flags: FLAG_FEC_ENABLED,
+            stream_id: 1,
+            seq: seq as u32,
+            timestamp_ms: (seq * FRAME_MS) as u32,
+            payload: wire[..n].to_vec(),
+        });
+    }
+    pkts
+}
+
+/// `(name, allowed gap_frames from 4 to 10 s, arrival time in us by sequence)`. The first
+/// three are the field-like faults; the last two probe the cost of the reserve on mild links.
+fn stall_scenarios() -> Vec<(&'static str, u64, StallSchedule)> {
+    // Packets `first..first + len` are held and released together after the last one.
+    fn held(seq: usize, first: usize, len: usize) -> f64 {
+        (first + len) as f64 * 10_000.0 + 3_000.0 + (seq - first) as f64 * 200.0
+    }
+    vec![
+        (
+            "sustained_85ms_step_with_jitter_dips_to_35ms",
+            0,
+            Box::new(|seq| {
+                let base = (seq + 1) as f64 * 10_000.0;
+                let j = f64::from(noise(seq) % 4_000);
+                if !(200..1000).contains(&seq) {
+                    base + j
+                } else {
+                    let d = if (seq / 10) % 2 == 0 {
+                        85_000.0
+                    } else {
+                        35_000.0
+                    };
+                    base + d + j
+                }
+            }),
+        ),
+        (
+            "periodic_90ms_burst_stalls_every_200ms",
+            0,
+            Box::new(|seq| {
+                let base = (seq + 1) as f64 * 10_000.0;
+                let j = f64::from(noise(seq) % 4_000);
+                if !(200..1000).contains(&seq) {
+                    base + j
+                } else {
+                    let phase = (seq - 200) % 20;
+                    if phase < 9 {
+                        held(seq, seq - phase, 9)
+                    } else {
+                        base + j
+                    }
+                }
+            }),
+        ),
+        (
+            "periodic_102_4ms_wifi_dtim_bursts",
+            3,
+            Box::new(|seq| {
+                let base = (seq + 1) as f64 * 10_000.0;
+                let j = f64::from(noise(seq) % 4_000);
+                if !(200..1000).contains(&seq) {
+                    base + j
+                } else {
+                    let t = base - 2_000_000.0;
+                    let k = (t / 102_400.0).ceil();
+                    let wake = 2_000_000.0 + k * 102_400.0;
+                    wake + f64::from(noise(seq) % 2_000)
+                }
+            }),
+        ),
+        (
+            "mild_60ms_hiccup_every_1500ms",
+            0,
+            Box::new(|seq| {
+                let base = (seq + 1) as f64 * 10_000.0;
+                let j = f64::from(noise(seq) % 4_000);
+                let phase = seq.wrapping_sub(200) % 150;
+                if (200..1000).contains(&seq) && phase < 6 {
+                    held(seq, seq - phase, 6)
+                } else {
+                    base + j
+                }
+            }),
+        ),
+        (
+            "double_90ms_stall_once",
+            0,
+            Box::new(|seq| {
+                let base = (seq + 1) as f64 * 10_000.0;
+                let j = f64::from(noise(seq) % 4_000);
+                match seq {
+                    200..209 => held(seq, 200, 9),
+                    250..259 => held(seq, 250, 9),
+                    _ => base + j,
+                }
+            }),
+        ),
+        (
+            "irregular_90ms_stalls_200_to_1200ms_apart",
+            0,
+            Box::new(|seq| {
+                let base = (seq + 1) as f64 * 10_000.0;
+                let j = f64::from(noise(seq) % 4_000);
+                let mut first = 200;
+                let mut k = 0;
+                while first + 9 <= 1000 {
+                    if (first..first + 9).contains(&seq) {
+                        return held(seq, first, 9);
+                    }
+                    first += 20 + noise(7_000 + k) as usize % 101;
+                    k += 1;
+                }
+                base + j
+            }),
+        ),
+        (
+            "90ms_bursts_then_50ms_hiccups_every_500ms",
+            0,
+            Box::new(|seq| {
+                let base = (seq + 1) as f64 * 10_000.0;
+                let j = f64::from(noise(seq) % 4_000);
+                let phase = seq.wrapping_sub(200) % 20;
+                let late = seq.wrapping_sub(500) % 50;
+                if (200..500).contains(&seq) && phase < 9 {
+                    held(seq, seq - phase, 9)
+                } else if (500..1000).contains(&seq) && late < 5 {
+                    held(seq, seq - late, 5)
+                } else {
+                    base + j
+                }
+            }),
+        ),
+    ]
+}
+
+fn stall_run(pkts: &[AudioPacket], sched: &StallSchedule) -> StallRun {
+    let total_frames = pkts.len();
+    let mut deliveries: Vec<Arrival> = (0..total_frames)
+        .map(|seq| Arrival {
+            us: sched(seq),
+            seq,
+        })
+        .collect();
+    deliveries.sort_by(|a, b| a.us.total_cmp(&b.us));
+    let mut deliveries = deliveries.into_iter().peekable();
+    let epoch = Instant::now();
+    let at = |us: f64| epoch + Duration::from_secs_f64(us / 1e6);
+    let mut mixer = AudioMixer::new();
+    let ring = Arc::new(Mutex::new(PlaybackRing::new()));
+    let mut pull = timed_output_reader(Arc::clone(&ring), SAMPLE_RATE);
+    let mut pcm = [0.0f32; FRAME_FLOATS];
+    let mut output = Vec::new();
+    let mut active = false;
+    let mut mix_deadline = 2_500.0_f64;
+    let mut next_mix = mix_deadline;
+    let mut next_callback = 5_000.0_f64;
+    let end = total_frames as f64 * 10_000.0;
+
+    let mut healthy_silent_cbs = 0usize;
+    let mut fault_silent_cbs = 0usize;
+    let mut post_recovery_silent_cbs = 0usize;
+    let mut silent_2_to_10s = 0usize;
+    let mut silent_total = 0usize;
+    let mut gaps_at_2s = None;
+    let mut gaps_at_4s = None;
+    let mut gaps_at_10s = None;
+    let mut depth = Vec::with_capacity(total_frames);
+
+    while next_callback < end {
+        if active {
+            let early_ticks = mixer.early_ticks();
+            let available = mix_deadline - 10_000.0 * f64::from(early_ticks);
+            if available < next_mix && mixer.ready_to_mix() {
+                next_mix = available;
+            }
+            while let Some(ev) =
+                deliveries.next_if(|e| e.us.max(available) < next_mix.min(next_callback))
+            {
+                mixer.push_packet(HostId::from_u128(1), pkts[ev.seq].clone(), at(ev.us));
+                if mixer.ready_to_mix() {
+                    next_mix = ev.us.max(available);
+                    break;
+                }
+            }
+        }
+        if next_mix <= next_callback {
+            while let Some(ev) = deliveries.next_if(|e| e.us <= next_mix) {
+                mixer.push_packet(HostId::from_u128(1), pkts[ev.seq].clone(), at(ev.us));
+            }
+            let (buffered, request) = {
+                let f = ring.lock().unwrap();
+                (f.buffered_pairs(), f.request_pairs)
+            };
+            let recover = mixer.limit_output_buffer(buffered, request, at(next_mix));
+            let stats = mixer.mix_frame(&mut pcm, at(next_mix));
+            if stats.active_sources > 0 {
+                active = true;
+                let mut f = ring.lock().unwrap();
+                f.push_mixed(
+                    &pcm,
+                    mixer.playback_lookahead(),
+                    recover,
+                    at(next_mix.min(mix_deadline)),
+                    at(next_mix),
+                    mixer
+                        .deadline()
+                        .unwrap_or(at(next_mix) + Duration::from_millis(150)),
+                );
+            }
+            if let Some((_, s)) = stats.per_source.first() {
+                if next_mix >= 2_000_000.0 && gaps_at_2s.is_none() {
+                    gaps_at_2s = Some(s.gap_frames);
+                }
+                if next_mix >= 4_000_000.0 && gaps_at_4s.is_none() {
+                    gaps_at_4s = Some(s.gap_frames);
+                }
+                if next_mix >= 10_000_000.0 && gaps_at_10s.is_none() {
+                    gaps_at_10s = Some(s.gap_frames);
+                }
+            }
+            mix_deadline += 10_000.0;
+            next_mix = mix_deadline;
+        } else {
+            let read = pull(
+                480,
+                &mut output,
+                Some(at(next_callback + 20_000.0)),
+                at(next_callback),
+            );
+            let rms = (output.iter().map(|s| s * s).sum::<f32>() / output.len() as f32).sqrt();
+            let audible = read == 480 && rms > 0.05;
+            if (500_000.0..2_000_000.0).contains(&next_callback) && !audible {
+                healthy_silent_cbs += 1;
+            } else if (4_000_000.0..10_000_000.0).contains(&next_callback) && !audible {
+                fault_silent_cbs += 1;
+            } else if (12_000_000.0..end).contains(&next_callback) && !audible {
+                post_recovery_silent_cbs += 1;
+            }
+            if (2_000_000.0..10_000_000.0).contains(&next_callback) && !audible {
+                silent_2_to_10s += 1;
+            }
+            if next_callback >= 500_000.0 && !audible {
+                silent_total += 1;
+            }
+            let source = mixer
+                .source_stats(at(next_callback))
+                .first()
+                .map_or(0, |(_, s)| s.buffered_pairs);
+            depth.push((
+                next_callback,
+                source + ring.lock().unwrap().buffered_pairs(),
+            ));
+            next_callback += 10_000.0;
+        }
+    }
+
+    let s = mixer.source_stats(at(end))[0].1;
+    let (fifo_pairs, expired_pairs) = {
+        let f = ring.lock().unwrap();
+        (f.buffered_pairs(), f.expired_pairs)
+    };
+    StallRun {
+        healthy_silent_cbs,
+        fault_silent_cbs,
+        post_recovery_silent_cbs,
+        silent_2_to_10s,
+        silent_total,
+        gaps_at_2s: gaps_at_2s.unwrap(),
+        gaps_at_10s: gaps_at_10s.unwrap(),
+        gaps_4_to_10s: gaps_at_10s.unwrap() - gaps_at_4s.unwrap(),
+        gaps_total: s.gap_frames,
+        expired_blocks: s.expired_blocks,
+        expired_pairs,
+        final_depth_pairs: s.buffered_pairs + fifo_pairs,
+        depth,
     }
 }

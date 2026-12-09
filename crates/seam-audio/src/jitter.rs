@@ -1,4 +1,4 @@
-//! Adaptive jitter buffer (20–80 ms) with sequence reordering, stale-packet dropping,
+//! Adaptive jitter buffer (20–80 ms, up to 130 ms while network stalls recur) with sequence reordering, stale-packet dropping,
 //! Opus in-band FEC recovery, and packet-loss concealment (PLC).
 
 use std::collections::BTreeMap;
@@ -57,6 +57,8 @@ pub struct SourceJitterStats {
     pub dropped_packets: u64,
     /// Decoded blocks past the capture-clock handoff deadline.
     pub expired_blocks: u64,
+    /// Total 10 ms frames lost to concealment (PLC) or mid-stream drought/re-prefill silence.
+    pub gap_frames: u64,
     /// Whether this source is actively delivering audio.
     pub active: bool,
 }
@@ -138,6 +140,23 @@ pub struct JitterBuffer {
     recovering: bool,
     /// First packet after a network pause that exceeded the gap on the source clock.
     burst_arrival: Option<Instant>,
+    /// Most recent network stall / delay jump `(arrival_time, stalled_ms)`.
+    last_stall: Option<(Instant, f64)>,
+    /// Stalls seen in a row, each within 2 s of the one before.
+    stall_run: u8,
+    /// Active from the third stall of a run, preserving buffer headroom across bursts.
+    /// Two stalls can be one radio scan; extra reserve would only add delay there.
+    recurring_stall_until: Option<Instant>,
+    /// Peak stall duration (ms) of the current run in the current and the previous 2 s
+    /// window. The reserve covers the larger one, so it follows the stalls of the last
+    /// 2-4 s down instead of keeping the peak of the whole episode.
+    stall_peaks: [f64; 2],
+    stall_window: Option<Instant>,
+    /// Reserve target in frames at the previous mix.
+    reserve_frames: usize,
+    /// The reserve target shrank or ended: hand the excess back instead of leaving up to
+    /// three frames above the normal target for the rest of the stream.
+    return_reserve: bool,
     /// Last measured phase error before the empty-queue PLC timeout reset the clock.
     timeout_drift: f64,
     /// Signed phase error at the radio wake, in stereo pairs. A negative error is a fast sender.
@@ -148,6 +167,8 @@ pub struct JitterBuffer {
     restore_pairs: usize,
     clock: PlayoutClock,
     consecutive_plc: u32,
+    /// True after concealment or a mid-stream re-prefill until real audio or clean silence ends it.
+    in_gap: bool,
     stable_frames: u32,
     regular_since: Option<Instant>,
     extra_startup: bool,
@@ -184,6 +205,13 @@ impl JitterBuffer {
             over_target_since: None,
             recovering: false,
             burst_arrival: None,
+            last_stall: None,
+            stall_run: 0,
+            recurring_stall_until: None,
+            stall_peaks: [0.0; 2],
+            stall_window: None,
+            reserve_frames: 0,
+            return_reserve: false,
             timeout_drift: 0.0,
             wake_drift: 0.0,
             wake_guard: FRAME_SAMPLES,
@@ -191,6 +219,7 @@ impl JitterBuffer {
             restore_pairs: 0,
             clock: PlayoutClock::default(),
             consecutive_plc: 0,
+            in_gap: false,
             stable_frames: 0,
             regular_since: None,
             extra_startup: false,
@@ -252,6 +281,7 @@ impl JitterBuffer {
             self.queue.clear();
             self.reset_clock();
             self.consecutive_plc = 0;
+            self.in_gap = false;
             self.stable_frames = 0;
             self.last_arrival = None;
             self.capture_gap = None;
@@ -276,11 +306,36 @@ impl JitterBuffer {
             }
             // A radio wake releases old packets together, possibly out of order. A
             // sender that was silent for the same interval has no network backlog.
-            if (60.0..250.0).contains(&arrival_diff_ms)
+            let stall_gap = (50.0..250.0).contains(&arrival_diff_ms)
                 && (-100.0..100.0).contains(&ts_diff_ms)
                 && arrival_diff_ms - ts_diff_ms >= 40.0
-                && !pkt.is_silence_end()
-            {
+                && !pkt.is_silence_end();
+            if stall_gap {
+                let stalled_ms = arrival_diff_ms.min(arrival_diff_ms - ts_diff_ms);
+                let previous = self
+                    .last_stall
+                    .filter(|&(at, _)| now.saturating_duration_since(at) <= Duration::from_secs(2));
+                if previous.is_some() {
+                    self.stall_run = self.stall_run.saturating_add(1);
+                } else {
+                    self.stall_run = 1;
+                    self.stall_peaks = [0.0; 2];
+                    self.stall_window = None;
+                }
+                let window = *self.stall_window.get_or_insert(now);
+                if now.saturating_duration_since(window) >= Duration::from_secs(2) {
+                    self.stall_peaks = [0.0, self.stall_peaks[0]];
+                    self.stall_window = Some(now);
+                }
+                if self.stall_run >= 2 {
+                    self.stall_peaks[0] = self.stall_peaks[0].max(stalled_ms);
+                }
+                if self.stall_run >= 3 {
+                    self.recurring_stall_until = Some(now + Duration::from_secs(3));
+                }
+                self.last_stall = Some((now, stalled_ms));
+            }
+            if stall_gap && arrival_diff_ms >= 60.0 {
                 // The timeout may have just reset the estimator. Keep only its sign and
                 // phase magnitude for this wake, never the previous stream's time anchor.
                 self.wake_drift = if self.playing {
@@ -325,8 +380,18 @@ impl JitterBuffer {
                         (reserve as usize).clamp(FRAME_SAMPLES / 2, FRAME_SAMPLES * 2);
                 }
                 self.burst_arrival = Some(now);
-                if !self.playing {
+                if !self.playing && !self.recurring_stall_active(now) {
                     self.target_frames = INITIAL_JITTER_FRAMES;
+                }
+            }
+            if stall_gap && self.recurring_stall_active(now) && self.playing {
+                if let Some(next) = self.next_seq {
+                    let late = seq_diff(next, pkt.seq);
+                    if late > 0 && late <= self.consecutive_plc as i32 {
+                        let rewind = late as u32;
+                        self.next_seq = Some(next.wrapping_sub(rewind));
+                        self.consecutive_plc -= rewind;
+                    }
                 }
             }
             // Ignore huge gaps (e.g. resuming after digital silence > 250 ms).
@@ -356,6 +421,7 @@ impl JitterBuffer {
                 self.media_clock.silence_end = Some(pkt.seq);
                 self.last_arrival = None;
                 self.consecutive_plc = 0;
+                self.in_gap = false;
                 self.reset_clock();
                 return;
             }
@@ -366,13 +432,24 @@ impl JitterBuffer {
         let rel = seq_diff(pkt.seq, next);
 
         // Drop stale packets (already played or too far behind) and absurd future jumps.
-        if !self.playing && rel < 0 && rel >= -(MAX_BUFFERED_FRAMES as i32) {
+        if !self.playing && rel < 0 && rel >= -(self.max_buffered_frames(now) as i32) {
             if self.fresh_decoder {
                 // Start with the reordered pair and recover one packet of margin
                 // through the playout clock instead of holding the first mix.
                 self.clock.applied = -(FRAME_SAMPLES as f64);
             }
             self.next_seq = Some(pkt.seq);
+        } else if rel < 0
+            && self.recurring_stall_active(now)
+            && self.last_stall.is_some_and(|(at, _)| {
+                now.saturating_duration_since(at) < Duration::from_millis(500)
+            })
+            && -rel <= self.consecutive_plc as i32
+        {
+            // Out-of-order packet within the returning burst: reclaim its PLC slot.
+            let rewind = (-rel) as u32;
+            self.next_seq = Some(pkt.seq);
+            self.consecutive_plc -= rewind;
         } else if rel < 0 {
             self.stats.dropped_packets += 1;
             // Late arrival indicates target buffer may be slightly too tight; bump up to max.
@@ -420,8 +497,9 @@ impl JitterBuffer {
         let deadline = earliest + PLAYOUT_BUDGET;
         self.queue.insert(pkt.seq, (pkt, now, deadline));
 
-        // Enforce hard latency cap: drop oldest stale frames if queue grows beyond MAX_BUFFERED_FRAMES.
-        while self.queue.len() > MAX_BUFFERED_FRAMES {
+        // Enforce hard latency cap: drop oldest stale frames if queue grows beyond cap.
+        let max_buffered = self.max_buffered_frames(now);
+        while self.queue.len() > max_buffered {
             if let Some(oldest_seq) = self.first_queued() {
                 self.queue.remove(&oldest_seq);
                 self.stats.dropped_packets += 1;
@@ -440,7 +518,13 @@ impl JitterBuffer {
         let desired = jitter_frames.clamp(MIN_JITTER_FRAMES, MAX_JITTER_FRAMES);
         if desired > self.target_frames {
             self.target_frames = desired;
-            self.playing = false;
+            // Outside a recurring-stall episode a higher target always re-arms prefill.
+            if !self.recurring_stall_active(now) || self.queue.len() < desired {
+                if self.playing {
+                    self.in_gap = true;
+                }
+                self.playing = false;
+            }
         }
         self.refresh_stats(now);
     }
@@ -452,29 +536,50 @@ impl JitterBuffer {
     /// Time sustained excess on the whole source path. Each source owns its decoder
     /// queue, while the mixed FIFO and converter are shared by every source.
     pub(crate) fn limit_buffer(&mut self, playback_pairs: usize, now: Instant) -> bool {
+        if self.recurring_stall_until.is_some_and(|until| now >= until) {
+            self.recurring_stall_until = None;
+        }
+        let reserve_frames = self.recurring_target_frames(now);
+        self.return_reserve |= reserve_frames < self.reserve_frames;
+        self.reserve_frames = reserve_frames;
+        let target_pairs = self.buffer_target_pairs(now);
         let total = self.buffered_pairs() + playback_pairs;
-        if total <= crate::BUFFER_TARGET || !self.playing {
+        if total <= target_pairs || !self.playing {
             self.recovering = false;
         }
-        if total > crate::BUFFER_TARGET + 3 * FRAME_SAMPLES && self.playing {
+        if self.return_reserve {
+            // The playout clock may still be shortening packets after a transit step back
+            // down. Leave it the depth it is going to remove on its own.
+            // An overfull device FIFO is not this source's reserve: count at most the
+            // share the reclaim below leaves at the device, and cut only the rest here.
+            let own = self.buffered_pairs() + playback_pairs.min(crate::BUFFER_TARGET / 2);
+            let excess = own.saturating_sub(target_pairs + self.clock.pending_cut());
+            if excess == 0 || !self.playing {
+                self.return_reserve = false;
+            } else {
+                self.trim_to(self.buffered_pairs().saturating_sub(excess), now);
+            }
+        }
+        let total = self.buffered_pairs() + playback_pairs;
+        if total > target_pairs + 3 * FRAME_SAMPLES && self.playing {
             let since = *self.over_target_since.get_or_insert(now);
             self.recovering |= now.saturating_duration_since(since) >= Duration::from_secs(1);
         } else {
             self.over_target_since = None;
         }
         if !self.recovering {
-            if self.playing && self.after_network_stall(now) && total > crate::BUFFER_TARGET {
+            if self.playing && self.after_network_stall(now) && total > target_pairs {
                 // Decode a contiguous radio backlog. A fast source can release a whole
                 // frame while more than a frame above target. Holes keep their deadlines.
                 let cut = if self.wake_drift < -(SAMPLE_RATE as f64 / 1000.0)
-                    && total > crate::BUFFER_TARGET + FRAME_SAMPLES
+                    && total > target_pairs + FRAME_SAMPLES
                 {
                     FRAME_SAMPLES
                 } else {
                     FRAME_SAMPLES / 2
                 };
                 let before = self.buffered_pairs();
-                let excess = (total - crate::BUFFER_TARGET).min(cut);
+                let excess = (total - target_pairs).min(cut);
                 self.trim_to(before.saturating_sub(excess), now);
                 let removed = before
                     .saturating_sub(self.buffered_pairs())
@@ -494,7 +599,7 @@ impl JitterBuffer {
                 {
                     let age = age + self.pcm.len() / CHANNELS + playback_pairs;
                     // Keep the headroom estimated from recent radio stalls above target.
-                    let limit = crate::BUFFER_TARGET + self.wake_guard;
+                    let limit = target_pairs + self.wake_guard;
                     let cut = age.saturating_sub(limit).min(FRAME_SAMPLES / 4);
                     if cut > 0 {
                         self.trim_to(self.buffered_pairs().saturating_sub(cut), now);
@@ -506,7 +611,7 @@ impl JitterBuffer {
         // Reclaim a private backlog at its source. On a shared backlog leave up
         // to half the budget at the device so other sources retain a mixer period.
         let playback_target = playback_pairs.min(crate::BUFFER_TARGET / 2);
-        self.trim_to(crate::BUFFER_TARGET - playback_target, now);
+        self.trim_to(target_pairs.saturating_sub(playback_target), now);
         playback_pairs > playback_target
     }
 
@@ -769,8 +874,52 @@ impl JitterBuffer {
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(500))
     }
 
+    fn recurring_stall_active(&self, now: Instant) -> bool {
+        self.recurring_stall_until.is_some_and(|until| now < until)
+    }
+
+    /// Largest stall of the run in the last 2-4 s, in ms, capped at 120.
+    fn recurring_stall_ms(&self) -> f64 {
+        self.stall_peaks[0].max(self.stall_peaks[1]).min(120.0)
+    }
+
+    fn recurring_target_frames(&self, now: Instant) -> usize {
+        if !self.recurring_stall_active(now) {
+            return 0;
+        }
+        // Cover the measured recurring stall plus two frames of wake/callback margin,
+        // capped at 13 frames (130 ms), below the 200 ms playout budget.
+        ((self.recurring_stall_ms() / FRAME_MS as f64).ceil() as usize + 2)
+            .clamp(crate::BUFFER_TARGET / FRAME_SAMPLES, 13)
+    }
+
+    fn recurring_prefill_frames(&self, now: Instant) -> usize {
+        if !self.recurring_stall_active(now) {
+            return INITIAL_JITTER_FRAMES;
+        }
+        ((self.recurring_stall_ms() / FRAME_MS as f64).ceil() as usize + 1)
+            .clamp(INITIAL_JITTER_FRAMES, 11)
+    }
+
+    fn buffer_target_pairs(&self, now: Instant) -> usize {
+        let frames = self.recurring_target_frames(now);
+        (frames * FRAME_SAMPLES).max(crate::BUFFER_TARGET)
+    }
+
+    fn max_buffered_frames(&self, now: Instant) -> usize {
+        let frames = self.recurring_target_frames(now);
+        MAX_BUFFERED_FRAMES.max(frames + 2)
+    }
+
     fn reset_clock(&mut self) {
         self.burst_arrival = None;
+        self.last_stall = None;
+        self.stall_run = 0;
+        self.recurring_stall_until = None;
+        self.stall_peaks = [0.0; 2];
+        self.stall_window = None;
+        self.reserve_frames = 0;
+        self.return_reserve = false;
         self.timeout_drift = 0.0;
         self.wake_drift = 0.0;
         self.wake_guard = FRAME_SAMPLES;
@@ -798,21 +947,30 @@ impl JitterBuffer {
             {
                 self.decoded_deadline = self.last_good_deadline;
                 self.consecutive_plc += 1;
+                self.in_gap = true;
                 self.stats.plc_frames += 1;
+                self.stats.gap_frames += 1;
                 for sample in out {
                     *sample *= 0.1;
                 }
                 self.refresh_stats(now);
                 return PopOutcome::Plc;
             }
+            if self.in_gap && self.is_active(now) {
+                self.stats.gap_frames += 1;
+            }
             out.fill(0.0);
             self.refresh_stats(now);
             return PopOutcome::Silence;
         }
 
-        // Wait until initial prefill reaches `target_frames` before starting playout.
+        // Wait until initial prefill reaches the active prefill target before starting playout.
         if !self.playing {
-            if self.queue.len() < self.target_frames {
+            let prefill = self.target_frames.max(self.recurring_prefill_frames(now));
+            if self.queue.len() < prefill {
+                if self.in_gap && self.is_active(now) {
+                    self.stats.gap_frames += 1;
+                }
                 out.fill(0.0);
                 self.refresh_stats(now);
                 return PopOutcome::Silence;
@@ -845,6 +1003,7 @@ impl JitterBuffer {
                 self.target_frames = INITIAL_JITTER_FRAMES;
                 out.fill(0.0);
                 self.playing = false;
+                self.in_gap = false;
                 self.next_seq = self.first_queued();
                 self.restore_budget = 0;
                 self.restore_pairs = 0;
@@ -864,10 +1023,18 @@ impl JitterBuffer {
                     self.clock.headroom = 0.0;
                 }
                 let jitter_floor = (((self.jitter_ms * 2.0) / FRAME_MS as f64).ceil() as usize)
-                    .clamp(MIN_JITTER_FRAMES, MAX_JITTER_FRAMES);
+                    .clamp(MIN_JITTER_FRAMES, MAX_JITTER_FRAMES)
+                    .max(if self.recurring_stall_active(now) {
+                        self.recurring_prefill_frames(now).min(MAX_JITTER_FRAMES)
+                    } else {
+                        0
+                    });
                 if self.target_frames > jitter_floor {
                     self.target_frames -= 1;
-                    if self.clock.applied == 0.0 && self.queue.len() > self.target_frames {
+                    if !self.recurring_stall_active(now)
+                        && self.clock.applied == 0.0
+                        && self.queue.len() > self.target_frames
+                    {
                         if let Some(oldest) = self.first_queued() {
                             self.queue.remove(&oldest);
                             self.next_seq = Some(oldest.wrapping_add(1));
@@ -879,11 +1046,14 @@ impl JitterBuffer {
             if self.decoder.decode_frame(&packet.payload, out).is_ok() {
                 let residence = now.saturating_duration_since(arrived).as_secs_f64() * 1000.0
                     + (self.pcm.len() / CHANNELS) as f64 * 1000.0 / f64::from(SAMPLE_RATE);
+                self.in_gap = false;
                 self.stats.residence_ms = residence;
                 self.stats.decoded_frames += 1;
                 self.refresh_stats(now);
                 return PopOutcome::Decoded;
             } else {
+                self.in_gap = true;
+                self.stats.gap_frames += 1;
                 out.fill(0.0);
                 self.refresh_stats(now);
                 return PopOutcome::Silence;
@@ -900,6 +1070,7 @@ impl JitterBuffer {
                 self.decoded_deadline = Some(*deadline - Duration::from_millis(FRAME_MS as u64));
                 self.next_seq = Some(next_after);
                 self.consecutive_plc = 0;
+                self.in_gap = false;
                 self.stable_frames = 0;
                 self.loss_ewma = self.loss_ewma * 0.96 + 4.0;
                 self.stats.fec_frames += 1;
@@ -927,7 +1098,9 @@ impl JitterBuffer {
                         *s *= gain;
                     }
                 }
+                self.in_gap = true;
                 self.stats.plc_frames += 1;
+                self.stats.gap_frames += 1;
                 if self.queue.is_empty() && self.consecutive_plc == MAX_CONSECUTIVE_PLC {
                     self.playing = false;
                     self.next_seq = None;
@@ -942,6 +1115,10 @@ impl JitterBuffer {
         // Extended drought (> 60 ms) -> stop playing, output silence, re-arm prefill on resume.
         out.fill(0.0);
         self.playing = false;
+        self.in_gap = true;
+        if self.is_active(now) {
+            self.stats.gap_frames += 1;
+        }
         self.next_seq = self.first_queued();
         self.consecutive_plc = 0;
         self.clock = PlayoutClock::default();
@@ -1038,14 +1215,27 @@ impl PlayoutClock {
         self.drift.abs() > SAMPLE_RATE as f64 / 1000.0 || self.applied != 0.0
     }
 
-    fn frame_samples(&mut self) -> usize {
-        let margin = if self.headroom > 0.0 {
+    fn margin(&self) -> f64 {
+        if self.headroom > 0.0 {
             self.headroom
         } else if self.late_margin {
             FRAME_SAMPLES as f64 * 0.4
         } else {
             0.0
-        };
+        }
+    }
+
+    /// Stereo pairs the slew below is still going to take out of the buffered audio.
+    fn pending_cut(&self) -> usize {
+        if self.adjusting() {
+            (self.applied - self.drift - self.margin()).max(0.0) as usize
+        } else {
+            0
+        }
+    }
+
+    fn frame_samples(&mut self) -> usize {
+        let margin = self.margin();
         if self.adjusting() {
             self.fraction += ((self.drift + margin - self.applied) / 100.0).clamp(-2.0, 2.0);
         }
@@ -1591,5 +1781,78 @@ mod tests {
         }
         assert_eq!(last, PopOutcome::Silence);
         assert_eq!(jb.stats(t0 + Duration::from_millis(300)).plc_frames, 0);
+        assert_eq!(jb.stats(t0 + Duration::from_millis(300)).gap_frames, 0);
+    }
+
+    #[test]
+    fn gap_frames_counts_plc_and_drought_silence_but_not_startup_or_dtx() {
+        let mut jb = JitterBuffer::new().unwrap();
+        let pkts = make_opus_packets(16, 1);
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut out = [0.0f32; FRAME_FLOATS];
+
+        // Startup prefill silence is not an audible gap.
+        jb.push(pkts[0].clone(), ms(0));
+        assert_eq!(jb.pop_frame(&mut out, ms(0)), PopOutcome::Silence);
+        jb.push(pkts[1].clone(), ms(10));
+        assert_eq!(jb.pop_frame(&mut out, ms(10)), PopOutcome::Decoded);
+        assert_eq!(jb.pop_frame(&mut out, ms(20)), PopOutcome::Decoded);
+        assert_eq!(jb.stats(ms(20)).gap_frames, 0);
+
+        // Clean DTX silence and idle ticks are not audible gaps.
+        let sil = AudioPacket {
+            flags: FLAG_SILENCE_END,
+            stream_id: 1,
+            seq: 2,
+            timestamp_ms: 20,
+            payload: Vec::new(),
+        };
+        jb.push(sil, ms(20));
+        assert_eq!(jb.pop_frame(&mut out, ms(30)), PopOutcome::Silence);
+        assert_eq!(jb.pop_frame(&mut out, ms(40)), PopOutcome::Silence);
+        assert_eq!(jb.stats(ms(40)).gap_frames, 0);
+
+        // Resume cleanly after DTX, then hit a mid-stream drought (6 PLC + 4 silence + 1 re-prefill).
+        let mut p3 = pkts[3].clone();
+        p3.timestamp_ms = 100;
+        let mut p4 = pkts[4].clone();
+        p4.timestamp_ms = 110;
+        jb.push(p3, ms(100));
+        assert_eq!(jb.pop_frame(&mut out, ms(100)), PopOutcome::Silence);
+        jb.push(p4, ms(110));
+        assert_eq!(jb.pop_frame(&mut out, ms(110)), PopOutcome::Decoded);
+        assert_eq!(jb.pop_frame(&mut out, ms(120)), PopOutcome::Decoded);
+        assert_eq!(jb.stats(ms(120)).gap_frames, 0);
+
+        for i in 0..MAX_CONSECUTIVE_PLC {
+            assert_eq!(
+                jb.pop_frame(&mut out, ms(130 + u64::from(i) * 10)),
+                PopOutcome::Plc
+            );
+        }
+        for i in 0..4 {
+            assert_eq!(
+                jb.pop_frame(&mut out, ms(190 + i * 10)),
+                PopOutcome::Silence
+            );
+        }
+        // First returning packet arrives while re-prefilling (still silent -> counted as gap).
+        let mut p_ret = pkts[12].clone();
+        p_ret.timestamp_ms = 190;
+        jb.push(p_ret, ms(230));
+        assert_eq!(jb.pop_frame(&mut out, ms(230)), PopOutcome::Silence);
+        let st = jb.stats(ms(230));
+        assert_eq!(st.plc_frames, u64::from(MAX_CONSECUTIVE_PLC));
+        assert_eq!(st.gap_frames, u64::from(MAX_CONSECUTIVE_PLC) + 5);
+
+        // Once enough packets arrive to resume, gap_frames stops growing.
+        for i in 1..4 {
+            let mut p = pkts[12 + i].clone();
+            p.timestamp_ms = 190 + (i as u32) * 10;
+            jb.push(p, ms(230 + i as u64 * 10));
+        }
+        assert_eq!(jb.pop_frame(&mut out, ms(260)), PopOutcome::Decoded);
+        assert_eq!(jb.stats(ms(260)).gap_frames, st.gap_frames);
     }
 }

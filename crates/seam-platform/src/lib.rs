@@ -266,6 +266,17 @@ pub trait Inject: Send + Sync {
 
     fn retry_pending_releases(&self) {}
 
+    /// Arm or disarm the pointer overlay for a computer without a pointing device.
+    ///
+    /// The engine arms it while this computer holds the Space cursor and a peer could drive it,
+    /// and disarms it when the cursor leaves, input is blocked, the last peer goes or the engine
+    /// stops. While armed, a backend whose OS does not draw the pointer without a local pointing
+    /// device (Windows) draws it itself; on a computer that has one nothing visible changes.
+    ///
+    /// Called on state changes only, never per motion event. Must not block, must not change any
+    /// system setting, and whatever it shows must disappear when the process ends.
+    fn set_pointer_overlay_armed(&self, _armed: bool) {}
+
     /// Move the cursor by a relative delta `(dx, dy)` in logical units (`+x` right, `+y` down),
     /// respecting the host's display bounds and avoiding double OS pointer acceleration.
     fn move_rel(&self, dx: f64, dy: f64);

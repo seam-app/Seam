@@ -45,7 +45,9 @@ use crate::datagram::{DatagramHandler, DatagramLane, MAX_DATAGRAM_PAYLOAD};
 use crate::membership::IpBackoffTracker;
 use crate::priority::UdpThreadPriority;
 use crate::qos::{set_socket_dscp, DSCP_AF41, DSCP_EF};
-use crate::stats::{MotionJitterTracker, MotionStatsSnapshot, PacketLossTracker, RingRecorder};
+use crate::stats::{
+    MotionJitterTracker, MotionStatsSnapshot, PacketLossTracker, PeerLinkMetrics, RingRecorder,
+};
 use crate::NetError;
 
 /// Sliding replay-protection window size (1024 datagram sequence numbers).
@@ -131,7 +133,9 @@ pub struct UdpFaultConfig {
 /// `max_seq`.
 #[derive(Debug, Clone)]
 pub struct ReplayWindow {
+    first_seq: u64,
     max_seq: u64,
+    accepted_count: u64,
     bitmap: [u64; 16], // 16 * 64 = 1024 bits
 }
 
@@ -144,8 +148,22 @@ impl Default for ReplayWindow {
 impl ReplayWindow {
     pub fn new() -> Self {
         Self {
+            first_seq: 0,
             max_seq: 0,
+            accepted_count: 0,
             bitmap: [0u64; 16],
+        }
+    }
+
+    /// Cumulative missing sequence numbers observed between the earliest and highest accepted
+    /// datagrams on this lane.
+    #[inline]
+    pub fn lost_packets(&self) -> u64 {
+        if self.accepted_count == 0 {
+            0
+        } else {
+            let expected = self.max_seq.saturating_sub(self.first_seq).saturating_add(1);
+            expected.saturating_sub(self.accepted_count)
         }
     }
 
@@ -194,6 +212,10 @@ impl ReplayWindow {
             let bit = 1u64 << (seq & 63);
             self.bitmap[word] |= bit;
         }
+        if self.first_seq == 0 || seq < self.first_seq {
+            self.first_seq = seq;
+        }
+        self.accepted_count = self.accepted_count.saturating_add(1);
         true
     }
 }
@@ -663,6 +685,12 @@ pub struct BenchPongSample {
     pub rx_at: Instant,
 }
 
+struct PendingAudioFrame {
+    enqueued_at: Instant,
+    deadline: Option<Instant>,
+    payload: Vec<u8>,
+}
+
 /// Per-peer outgoing UDP handle (supports adaptive-rate motion coalescing, idle-only keepalives,
 /// and a separate lower-priority [`DatagramLane::Audio`] queue).
 pub struct UdpPeerTx {
@@ -677,7 +705,7 @@ pub struct UdpPeerTx {
     /// Oldest enqueue time and newest cumulative motion covered by the next datagram.
     pending_motion: Mutex<Option<(Instant, Motion)>>,
     pending_control: Mutex<Vec<UdpPacket>>,
-    pending_audio: Mutex<VecDeque<(Option<Instant>, Vec<u8>)>>,
+    pending_audio: Mutex<VecDeque<PendingAudioFrame>>,
     /// The local AF41 TX socket was opened at channel startup.
     pub(crate) audio_available: bool,
     /// Last time `enqueue_motion` was called (for adaptive source-rate estimation).
@@ -691,6 +719,9 @@ pub struct UdpPeerTx {
     /// Cumulative outgoing UDP packets / wire payload bytes for bandwidth telemetry.
     tx_packets: AtomicU64,
     tx_bytes: AtomicU64,
+    input_tx_bytes: AtomicU64,
+    audio_tx_bytes: AtomicU64,
+    metrics: Arc<PeerLinkMetrics>,
     /// Last authenticated input-lane arrival in milliseconds relative to connection start.
     /// u64::MAX means the peer has never reached this socket.
     last_input_rx_ms: AtomicU64,
@@ -800,8 +831,13 @@ impl UdpPeerTx {
             let mut q = self.pending_audio.lock().unwrap_or_else(|e| e.into_inner());
             if q.len() >= MAX_PENDING_AUDIO_PER_PEER {
                 q.pop_front();
+                self.metrics.record_tx_drop();
             }
-            q.push_back((deadline, payload.to_vec()));
+            q.push_back(PendingAudioFrame {
+                enqueued_at: Instant::now(),
+                deadline,
+                payload: payload.to_vec(),
+            });
         }
         self.signal_tx();
         Ok(())
@@ -813,6 +849,15 @@ impl UdpPeerTx {
         (
             self.tx_packets.load(Ordering::Relaxed),
             self.tx_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Cumulative outgoing UDP `(input_bytes, audio_bytes)` transmitted to this peer.
+    #[inline]
+    pub fn tx_channel_bytes(&self) -> (u64, u64) {
+        (
+            self.input_tx_bytes.load(Ordering::Relaxed),
+            self.audio_tx_bytes.load(Ordering::Relaxed),
         )
     }
 
@@ -889,6 +934,7 @@ impl UdpPeerTx {
     fn record_tx(&self, len: usize, now: Instant) {
         self.tx_packets.fetch_add(1, Ordering::Relaxed);
         self.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        self.input_tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
         let mut last = self.last_udp_tx.lock().unwrap_or_else(|e| e.into_inner());
         *last = (*last).max(now);
     }
@@ -916,6 +962,8 @@ impl UdpPeerTx {
         let len = encrypt_udp_packet(&self.tx_cipher, self.tx_session_id, seq, pkt, &mut buf);
         if socket.send_to(&buf[..len], addr).is_ok() {
             self.record_tx(len, Instant::now());
+        } else {
+            self.metrics.record_tx_drop();
         }
     }
 
@@ -947,12 +995,17 @@ impl UdpPeerTx {
         ) else {
             return;
         };
-        if deadline.is_none_or(|d| Instant::now() < d)
-            && audio_socket.send_to(&buf[..len], addr).is_ok()
-        {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            self.metrics.record_tx_drop();
+            return;
+        }
+        if audio_socket.send_to(&buf[..len], addr).is_ok() {
             // Audio uses a different socket. Keep probing the input lane during playback.
             self.tx_packets.fetch_add(1, Ordering::Relaxed);
             self.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+            self.audio_tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        } else {
+            self.metrics.record_tx_drop();
         }
     }
 }
@@ -1025,6 +1078,9 @@ pub struct UdpPeerRx {
     udp_rtt: Mutex<RingRecorder>,
     rx_packets: AtomicU64,
     rx_bytes: AtomicU64,
+    input_lost_total: AtomicU64,
+    audio_lost_total: AtomicU64,
+    metrics: Arc<PeerLinkMetrics>,
     bench_tx: Mutex<Option<flume::Sender<BenchPongSample>>>,
     bench_ping_rl: Mutex<BenchPingLimiter>,
     tx_peer: Arc<UdpPeerTx>,
@@ -1055,6 +1111,14 @@ impl UdpPeerRx {
             self.rx_packets.load(Ordering::Relaxed),
             self.rx_bytes.load(Ordering::Relaxed),
         )
+    }
+
+    /// Cumulative lost UDP packets across input and audio lanes (sequence-number gaps).
+    #[inline]
+    pub fn udp_lost_packets(&self) -> u64 {
+        self.input_lost_total
+            .load(Ordering::Relaxed)
+            .saturating_add(self.audio_lost_total.load(Ordering::Relaxed))
     }
 
     pub fn set_bench_sink(&self, sink: Option<flume::Sender<BenchPongSample>>) {
@@ -1117,6 +1181,8 @@ pub struct UdpChannel {
     datagram_handler: Arc<RwLock<Option<DatagramHandler>>>,
     default_datagram_handler: Option<DatagramHandler>,
     audio_available: bool,
+    tx_late_max_us: Arc<AtomicU64>,
+    rx_busy_max_us: Arc<AtomicU64>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     tx_thread: Mutex<Option<JoinHandle<()>>>,
@@ -1155,6 +1221,8 @@ impl UdpChannel {
             Arc::new(RwLock::new(default_datagram_handler.clone()));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let tx_late_max_us = Arc::new(AtomicU64::new(0));
+        let rx_busy_max_us = Arc::new(AtomicU64::new(0));
 
         // Spawn dedicated high-priority UDP TX thread (adaptive coalesced motion + idle-only
         // keepalives + lower-priority audio lane).
@@ -1162,6 +1230,7 @@ impl UdpChannel {
         let tx_peers_gen_c = Arc::clone(&tx_peers_gen);
         let tx_wake_c = Arc::clone(&wake);
         let tx_shutdown_c = Arc::clone(&shutdown);
+        let tx_late_c = Arc::clone(&tx_late_max_us);
         let tx_thread = std::thread::Builder::new()
             .name("seam-udp-tx".into())
             .spawn(move || {
@@ -1173,6 +1242,7 @@ impl UdpChannel {
                     tx_peers_gen_c,
                     tx_wake_c,
                     tx_shutdown_c,
+                    tx_late_c,
                     keepalive_interval,
                     fault,
                 );
@@ -1183,6 +1253,7 @@ impl UdpChannel {
         let rx_table_c = Arc::clone(&rx_table);
         let rx_shutdown_c = Arc::clone(&shutdown);
         let rx_dg_handler = Arc::clone(&datagram_handler);
+        let rx_busy_c = Arc::clone(&rx_busy_max_us);
         let rx_thread = std::thread::Builder::new()
             .name("seam-udp-rx".into())
             .spawn(move || {
@@ -1194,6 +1265,7 @@ impl UdpChannel {
                     fault.block_udp,
                     on_motion,
                     rx_dg_handler,
+                    rx_busy_c,
                 );
             })
             .map_err(NetError::Io)?;
@@ -1206,6 +1278,8 @@ impl UdpChannel {
             datagram_handler,
             default_datagram_handler,
             audio_available,
+            tx_late_max_us,
+            rx_busy_max_us,
             wake,
             shutdown,
             tx_thread: Mutex::new(Some(tx_thread)),
@@ -1230,6 +1304,16 @@ impl UdpChannel {
         self.local_addr.port()
     }
 
+    /// Longest overshoot of a timed `seam-udp-tx` sleep and longest `seam-udp-rx` handling time
+    /// of one datagram, in microseconds, since the previous call. Resets both peaks.
+    #[inline]
+    pub fn take_loop_peaks_us(&self) -> (u64, u64) {
+        (
+            self.tx_late_max_us.swap(0, Ordering::Relaxed),
+            self.rx_busy_max_us.swap(0, Ordering::Relaxed),
+        )
+    }
+
     /// Install or replace the live callback for non-input lane datagrams (e.g. [`DatagramLane::Audio`]).
     pub fn set_datagram_handler(&self, handler: Option<DatagramHandler>) {
         *self
@@ -1241,7 +1325,7 @@ impl UdpChannel {
     /// Register a newly authenticated peer link on the UDP channel and trigger an immediate
     /// initial keepalive so UDP reachability confirms within ~1 ms on LAN.
     #[allow(clippy::too_many_arguments)]
-    pub fn register_peer(
+    pub(crate) fn register_peer(
         &self,
         peer_id: HostId,
         conn_id: u64,
@@ -1251,6 +1335,7 @@ impl UdpChannel {
         conn_start: Instant,
         last_rx_ms: Arc<AtomicU64>,
         alive: Arc<Mutex<bool>>,
+        metrics: Arc<PeerLinkMetrics>,
     ) -> Result<(Arc<UdpPeerTx>, Arc<UdpPeerRx>), NetError> {
         let expected_peer_ip = IpBackoffTracker::normalize_ip(expected_peer_ip);
         let local_udp_rx_notify = Arc::new(Notify::new());
@@ -1283,6 +1368,9 @@ impl UdpChannel {
             last_udp_tx: Mutex::new(initial_ka),
             tx_packets: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
+            input_tx_bytes: AtomicU64::new(0),
+            audio_tx_bytes: AtomicU64::new(0),
+            metrics: Arc::clone(&metrics),
             last_input_rx_ms: AtomicU64::new(u64::MAX),
             local_udp_rx_notify,
             report_udp_recovery: AtomicBool::new(true),
@@ -1304,6 +1392,9 @@ impl UdpChannel {
             udp_rtt: Mutex::new(RingRecorder::default()),
             rx_packets: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
+            input_lost_total: AtomicU64::new(0),
+            audio_lost_total: AtomicU64::new(0),
+            metrics,
             bench_tx: Mutex::new(None),
             bench_ping_rl: Mutex::new(BenchPingLimiter::new(Instant::now())),
             tx_peer: Arc::clone(&peer_tx),
@@ -1415,6 +1506,7 @@ fn udp_tx_loop(
     tx_peers_gen: Arc<AtomicU64>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     shutdown: Arc<AtomicBool>,
+    tx_late_max_us: Arc<AtomicU64>,
     keepalive_interval: Duration,
     fault: UdpFaultConfig,
 ) {
@@ -1487,7 +1579,9 @@ fn udp_tx_loop(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .take();
-                    if let Some((_, m)) = motion {
+                    if let Some((enqueued_at, m)) = motion {
+                        let wait_us = now.saturating_duration_since(enqueued_at).as_micros() as u64;
+                        peer.metrics.record_udp_queue_wait_us(wait_us);
                         *peer.last_motion_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
                         if !fault.block_udp {
                             let target = *peer.target_addr.read().unwrap_or_else(|e| e.into_inner());
@@ -1521,6 +1615,8 @@ fn udp_tx_loop(
                                     }
                                 } else if socket.send_to(&buf[..len], addr).is_ok() {
                                     peer.record_tx(len, now);
+                                } else {
+                                    peer.metrics.record_tx_drop();
                                 }
                             }
                         }
@@ -1549,12 +1645,21 @@ fn udp_tx_loop(
             for peer in &peers {
                 for _ in 0..MAX_AUDIO_BURST_PER_TICK {
                     let mut queue = peer.pending_audio.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some((deadline, frame)) = queue.pop_front() else {
+                    let Some(frame) = queue.pop_front() else {
                         break;
                     };
                     more_audio_pending |= !queue.is_empty();
                     drop(queue);
-                    peer.send_audio_immediate(socket, &frame, fault.block_udp, deadline);
+                    let wait_us = Instant::now()
+                        .saturating_duration_since(frame.enqueued_at)
+                        .as_micros() as u64;
+                    peer.metrics.record_udp_queue_wait_us(wait_us);
+                    peer.send_audio_immediate(
+                        socket,
+                        &frame.payload,
+                        fault.block_udp,
+                        frame.deadline,
+                    );
                 }
             }
         }
@@ -1598,24 +1703,35 @@ fn udp_tx_loop(
         if next_wait <= MOTION_PACE_HIGH_RATE {
             drop(dirty);
             let requested = next_wait.min(Duration::from_millis(1));
-            #[cfg(feature = "input-bench")]
             let before = Instant::now();
             std::thread::sleep(requested);
+            record_wake_late(&tx_late_max_us, before, requested);
             #[cfg(all(test, feature = "input-bench"))]
             input_trace::TIMER_WAKES[1].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "input-bench")]
             input_trace::pacer_sleep(requested, before.elapsed());
             continue;
         }
-        let (mut guard, _result) = cv
-            .wait_timeout(dirty, next_wait.max(Duration::from_millis(1)))
+        let requested = next_wait.max(Duration::from_millis(1));
+        let before = Instant::now();
+        let (mut guard, result) = cv
+            .wait_timeout(dirty, requested)
             .unwrap_or_else(|e| e.into_inner());
-        #[cfg(all(test, feature = "input-bench"))]
-        if _result.timed_out() {
+        // A signalled wake-up has no deadline to be late for; queue waits cover that case.
+        if result.timed_out() {
+            record_wake_late(&tx_late_max_us, before, requested);
+            #[cfg(all(test, feature = "input-bench"))]
             input_trace::TIMER_WAKES[1].fetch_add(1, Ordering::Relaxed);
         }
         *guard = false;
     }
+}
+
+/// Record how much later than `requested` a timed sleep that began at `before` returned.
+#[inline]
+fn record_wake_late(peak_us: &AtomicU64, before: Instant, requested: Duration) {
+    let late = before.elapsed().saturating_sub(requested);
+    peak_us.fetch_max(late.as_micros() as u64, Ordering::Relaxed);
 }
 
 fn is_transient_udp_error(err: &io::Error) -> bool {
@@ -1635,6 +1751,7 @@ fn udp_rx_loop(
     block_udp: bool,
     on_motion: UdpMotionCallback,
     datagram_handler: Arc<RwLock<Option<DatagramHandler>>>,
+    rx_busy_max_us: Arc<AtomicU64>,
 ) {
     let mut buf = [0u8; 2048];
     loop {
@@ -1663,7 +1780,6 @@ fn udp_rx_loop(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        #[cfg(feature = "input-bench")]
         let received_at = Instant::now();
         if !(UDP_HEADER_LEN + 1 + UDP_TAG_LEN..=MAX_UDP_PACKET).contains(&len) {
             continue;
@@ -1688,7 +1804,13 @@ fn udp_rx_loop(
         if lane_byte == WIRE_LANE_INPUT {
             let decrypted = {
                 let mut replay = peer_rx.replay.lock().unwrap_or_else(|e| e.into_inner());
-                decrypt_udp_packet(&peer_rx.rx_cipher, &mut replay, &buf[..len])
+                let res = decrypt_udp_packet(&peer_rx.rx_cipher, &mut replay, &buf[..len]);
+                if res.is_some() {
+                    peer_rx
+                        .input_lost_total
+                        .store(replay.lost_packets(), Ordering::Relaxed);
+                }
+                res
             };
             let Some((seq, packet)) = decrypted else {
                 continue;
@@ -1743,17 +1865,24 @@ fn udp_rx_loop(
 
             match packet {
                 UdpPacket::Motion(motion) => {
-                    {
+                    let gap_us = {
                         let mut jitter = peer_rx.jitter.lock().unwrap_or_else(|e| e.into_inner());
-                        jitter.record(now, peer_rx.peer_id);
+                        jitter.record_and_gap(now, peer_rx.peer_id)
+                    };
+                    if let Some(gap_us) = gap_us {
+                        peer_rx.metrics.record_motion_gap_us(gap_us);
                     }
                     let alive_guard = peer_rx.alive.lock().unwrap_or_else(|e| e.into_inner());
                     if *alive_guard {
                         on_motion(peer_rx.peer_id, motion);
                     }
                 }
-                UdpPacket::Keepalive { .. } => {
+                UdpPacket::Keepalive { t_us } => {
                     // Already updated `udp_rx_seen`, `last_rx_ms`, and loss tracker.
+                    // Both ends count from their own connection start, so the difference is the
+                    // one-way delay plus a constant: its changes show delay in this direction.
+                    let offset_us = (elapsed.as_micros() as i64).saturating_sub(t_us as i64);
+                    peer_rx.metrics.record_keepalive_offset_us(offset_us);
                 }
                 UdpPacket::BenchPing { seq, sent_us } => {
                     let allowed = peer_rx
@@ -1784,13 +1913,20 @@ fn udp_rx_loop(
                     }
                 }
             }
+            rx_busy_max_us.fetch_max(received_at.elapsed().as_micros() as u64, Ordering::Relaxed);
         } else if let Some(lane) = DatagramLane::from_u8(lane_byte) {
             let decrypted = {
                 let mut replay = peer_rx
                     .audio_replay
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                decrypt_lane_datagram(&peer_rx.rx_cipher, lane, &mut replay, &buf[..len])
+                let res = decrypt_lane_datagram(&peer_rx.rx_cipher, lane, &mut replay, &buf[..len]);
+                if res.is_some() {
+                    peer_rx
+                        .audio_lost_total
+                        .store(replay.lost_packets(), Ordering::Relaxed);
+                }
+                res
             };
             let Some((_seq, payload)) = decrypted else {
                 continue;
@@ -1810,6 +1946,8 @@ fn udp_rx_loop(
                     handler(peer_rx.peer_id, lane, payload);
                 }
             }
+            drop(alive);
+            rx_busy_max_us.fetch_max(received_at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 }
@@ -1852,6 +1990,7 @@ mod tests {
                 Instant::now(),
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(Mutex::new(true)),
+                Arc::new(PeerLinkMetrics::new()),
             )
         };
         let (first, _) = register(1).unwrap();
@@ -2164,6 +2303,9 @@ mod tests {
             last_udp_tx: Mutex::new(Instant::now()),
             tx_packets: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
+            input_tx_bytes: AtomicU64::new(0),
+            audio_tx_bytes: AtomicU64::new(0),
+            metrics: Arc::new(PeerLinkMetrics::new()),
             last_input_rx_ms: AtomicU64::new(u64::MAX),
             local_udp_rx_notify: Arc::new(Notify::new()),
             report_udp_recovery: AtomicBool::new(true),
@@ -2177,5 +2319,43 @@ mod tests {
         assert_eq!(peer_tx.next_seq(), None);
         assert_eq!(peer_tx.next_audio_seq(), Some(MAX_UDP_SEQ - 1));
         assert_eq!(peer_tx.next_audio_seq(), None);
+    }
+
+    #[test]
+    fn wake_late_records_only_the_overshoot() {
+        let peak = AtomicU64::new(0);
+        let before = Instant::now() - Duration::from_millis(30);
+        // Asked for 10 ms, came back 30 ms later: at least 20 ms late.
+        record_wake_late(&peak, before, Duration::from_millis(10));
+        let late = peak.load(Ordering::Relaxed);
+        assert!((20_000..1_000_000).contains(&late), "late_us={late}");
+        // A wake-up before the deadline is not late and never lowers the peak.
+        record_wake_late(&peak, Instant::now(), Duration::from_secs(60));
+        assert_eq!(peak.load(Ordering::Relaxed), late);
+    }
+
+    #[test]
+    fn replay_window_lost_packets_tracks_gaps_and_reorders() {
+        let mut rw = ReplayWindow::new();
+        assert_eq!(rw.lost_packets(), 0);
+
+        // Starting mid-stream (e.g. seq 5) does not count pre-session packets as lost.
+        assert!(rw.accept(5));
+        assert_eq!(rw.lost_packets(), 0);
+
+        assert!(rw.accept(6));
+        assert_eq!(rw.lost_packets(), 0);
+
+        // Skip seq 7 and 8 -> 2 missing.
+        assert!(rw.accept(9));
+        assert_eq!(rw.lost_packets(), 2);
+
+        // Out-of-order arrival of seq 7 fills one gap.
+        assert!(rw.accept(7));
+        assert_eq!(rw.lost_packets(), 1);
+
+        // Duplicate replay does not change accepted count.
+        assert!(!rw.accept(7));
+        assert_eq!(rw.lost_packets(), 1);
     }
 }

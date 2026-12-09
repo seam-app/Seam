@@ -54,8 +54,8 @@ pub use secret::{
     compute_code_tag_hex, generate_join_code, normalize_join_code, SpaceSecret, JOIN_CODE_CHARS,
 };
 pub use stats::{
-    BenchReport, LatencySummary, MotionJitterTracker, MotionStatsSnapshot,
-    PeerLinkQuality, PeerNetDiagnostics, RingRecorder,
+    BenchReport, LatencySummary, LinkTelemetry, MotionJitterTracker, MotionStatsSnapshot,
+    PeerLinkQuality, PeerLinkTelemetrySnapshot, PeerNetDiagnostics, RingRecorder,
 };
 pub use transport::{
     CONN_MODE_JOIN, CONN_MODE_MEMBER, DEFAULT_PORT, HANDSHAKE_TIMEOUT, MAX_NOISE_MESSAGE,

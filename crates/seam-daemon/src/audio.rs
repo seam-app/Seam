@@ -906,6 +906,7 @@ impl AudioManager {
                             fifo: (1000.0 * report.fifo_ms) as u64,
                             stale: st.expired_blocks,
                             expired_pairs: report.expired_pairs,
+                            gap_frames: st.gap_frames,
                             ..Sample::default()
                         });
                         max_latency = Some(total_lat);

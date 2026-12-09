@@ -117,7 +117,7 @@ function receive(next) {
   win.dataset.view = next.space ? 'arrange' : sameSpace && win.dataset.view === 'join' ? 'join' : 'welcome';
   if (!sameSpace) {
     setTab('arrange'); hideJoinError(); hideToast(); resetJoin(); closeModal(false);
-    delete win.dataset.ip; confirmMember = null;
+    delete win.dataset.ip; confirmMember = null; setLeaveConfirm(false);
     clearTimeout(completionTimer); completedFiles = [];
   }
   win.dataset.empty = next.space && hosts.size === 1 ? '1' : '';
@@ -305,7 +305,7 @@ function reportChanges(previous, next) {
   }
 }
 
-const fmtSize = b => b < 1e6 ? Math.max(1, Math.round(b / 1e3))+' KB' : (b / 1e6).toFixed(b < 1e7 ? 1 : 0)+' MB';
+const fmtSize = b => b < 1e6 ? (b ? Math.max(1, Math.round(b / 1e3)) : 0)+' KB' : (b / 1e6).toFixed(b < 1e7 ? 1 : 0)+' MB';
 function renderTransfers() {
   const transfers = snapshot.transfers || [];
   const labels = {offered:'Waiting for paste', queued:'—', done:'Done', failed:'Failed', cancelled:'Cancelled', sourceOffline:'Source offline'};
@@ -563,7 +563,7 @@ $('#ip-form').onsubmit = async e => {
   try { await invoke('connect_manual',{addr:manualIP.value.trim()}); delete win.dataset.ip; await refresh(); }
   catch (e) {
     if (String(e).startsWith('versionMismatch')) delete win.dataset.ip;
-    else win.dataset.ip = 'error';
+    else { $('.ip .err .msg').textContent = String(e) || "Can't reach address"; win.dataset.ip = 'error'; }
   }
   finally {
     connectButton.querySelector('.spinner')?.remove();
@@ -579,7 +579,23 @@ async function command(button, name, args) {
   catch (e) { toast(String(e)); }
   finally { button.disabled = false; }
 }
-$('#leave').onclick = e => command(e.currentTarget,'leave_space');
+// Leaving takes two clicks, like Remove. The second one must follow within a few seconds.
+let leaveConfirm = false, leaveTimer;
+function setLeaveConfirm(on) {
+  const button = $('#leave');
+  leaveConfirm = on; clearTimeout(leaveTimer);
+  button.classList.toggle('btn-primary', on);
+  button.classList.toggle('btn-ghost', !on);
+  button.lastChild.textContent = on ? ' Confirm leave' : ' Leave space';
+  if (on) leaveTimer = setTimeout(() => setLeaveConfirm(false), 6000);
+}
+$('#leave').onclick = e => {
+  if (leaveConfirm) { setLeaveConfirm(false); return command(e.currentTarget,'leave_space'); }
+  setLeaveConfirm(true);
+  if (snapshot?.space?.isOwner) toast('Close this space for everyone?', 'Click again to confirm');
+  else toast('Leave this space?', 'Click again to confirm');
+};
+$('#leave').onblur = () => setLeaveConfirm(false);
 $('#cancel-transfers').onclick = e => command(e.currentTarget,'cancel_transfer',{id:null});
 $('#perm-ax').onclick = e => {
   permGrantClicked = true;
@@ -644,7 +660,9 @@ document.addEventListener('keydown',e => {
     if (e.key === 'Escape') $('#ob-back').click();
     if (e.key === 'Enter' && [input,passwordInput,addressInput].includes(e.target)) { e.preventDefault(); join(); }
   }
-  if (win.dataset.view === 'arrange' && win.dataset.tab === 'arrange' && (e.ctrlKey || e.metaKey)) {
+  // In a text field Ctrl+Z and Ctrl+S belong to the field, for example "Connect by IP".
+  const typing = ['INPUT','TEXTAREA'].includes(e.target.tagName);
+  if (win.dataset.view === 'arrange' && win.dataset.tab === 'arrange' && (e.ctrlKey || e.metaKey) && !typing) {
     if (e.key.toLowerCase() === 's') { e.preventDefault(); apply(); }
     if (e.key.toLowerCase() === 'z') { e.preventDefault(); revert(); }
   }

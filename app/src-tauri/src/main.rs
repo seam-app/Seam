@@ -171,6 +171,46 @@ fn make_tray_dot_icon(base: &Image<'static>) -> Image<'static> {
     Image::new_owned(rgba, w, h)
 }
 
+/// Show a blocking native error dialog for a failure that stops the app from starting.
+#[cfg(target_os = "windows")]
+fn show_fatal_error(message: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut std::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            kind: u32,
+        ) -> i32;
+    }
+    const MB_ICONERROR: u32 = 0x10;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (text, caption) = (wide(message), wide("Seam"));
+    // SAFETY: both pointers are NUL-terminated UTF-16 buffers that outlive the call.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_ICONERROR) };
+}
+
+#[cfg(target_os = "macos")]
+fn show_fatal_error(message: &str) {
+    // The text is passed as an argument, so nothing in it is read as AppleScript.
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display alert \"Seam\" message (item 1 of argv) as critical",
+            "-e",
+            "end run",
+            message,
+        ])
+        .status();
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn show_fatal_error(message: &str) {
+    eprintln!("{message}");
+}
+
 fn show_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(target_os = "macos")]
@@ -265,7 +305,11 @@ fn main() {
                 })
                 .build(app)?;
             app.manage(TrayController::new(menu, active, base_icon));
-            bridge::attach(app.handle(), startup_effect.show_updated_notice)?;
+            if let Err(message) = bridge::attach(app.handle(), startup_effect.show_updated_notice) {
+                // A release build has no console, so without this the app would just vanish.
+                show_fatal_error(&message);
+                std::process::exit(1);
+            }
             let start_hidden = startup_effect.start_hidden
                 || std::env::args_os().any(|arg| arg == "--background");
             if start_hidden {

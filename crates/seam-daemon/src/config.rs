@@ -305,6 +305,44 @@ pub struct Config {
     pub joins_closed_by_removal: bool,
 }
 
+/// `config.json` exists but is not valid. Returned by [`Config::load_or_create`], which never
+/// deletes or rewrites such a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigDamaged {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+}
+
+impl ConfigDamaged {
+    /// Text for the error dialog the app shows before it exits.
+    pub fn user_message(&self) -> String {
+        format!(
+            "Seam can't start because its settings file is damaged.\n\n{}\n\n\
+             Seam has not changed this file. Rename or delete it and start Seam again: \
+             Seam will create new settings, and this computer will have to join its Space again.\n\n\
+             The problem is at line {}, column {}.",
+            self.path.display(),
+            self.line,
+            self.column
+        )
+    }
+}
+
+impl std::fmt::Display for ConfigDamaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "failed to parse config {} (line {}, column {})",
+            self.path.display(),
+            self.line,
+            self.column
+        )
+    }
+}
+
+impl std::error::Error for ConfigDamaged {}
+
 impl Config {
     /// Path to `config.json` inside `config_dir`.
     pub fn file_path(config_dir: &Path) -> PathBuf {
@@ -321,8 +359,17 @@ impl Config {
         if path.exists() {
             let mut raw = fs::read_to_string(&path)
                 .with_context(|| format!("failed to read config {}", path.display()))?;
+            // The file is left exactly as it is: it may still hold the Space, and only the user
+            // can decide to discard it. The parser's own message can quote values from the
+            // file, so only the position is kept.
             let parse_res: Result<Self> = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-                .with_context(|| format!("failed to parse config {}", path.display()));
+                .map_err(|e| {
+                    anyhow::Error::new(ConfigDamaged {
+                        path: path.clone(),
+                        line: e.line(),
+                        column: e.column(),
+                    })
+                });
             // Configs written before 0.8 kept this computer's arrangement lock only inside the
             // shared layout. Carry that choice over once instead of silently re-locking.
             let has_local_lock =
@@ -597,5 +644,31 @@ mod tests {
         let profiles = cfg.layout_profiles.as_ref().unwrap();
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].last_used, 7);
+    }
+
+    #[test]
+    fn damaged_config_is_reported_with_its_path_and_left_untouched() {
+        let dir = std::env::temp_dir().join(format!("seam-config-damaged-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = Config::file_path(&dir);
+        let damaged = "{\n  \"hostId\": \"secret-value\n";
+        fs::write(&path, damaged).unwrap();
+
+        let err = Config::load_or_create(&dir, None, None).unwrap_err();
+        let info = err
+            .downcast_ref::<ConfigDamaged>()
+            .expect("a damaged file must be a typed error");
+        assert_eq!(info.path, path);
+        assert_eq!(info.line, 3);
+        let message = info.user_message();
+        assert!(message.contains("settings file is damaged"));
+        assert!(message.contains(&path.display().to_string()));
+        assert!(!message.contains("secret-value"));
+        assert!(!err.to_string().contains("secret-value"));
+
+        // Never repaired, replaced or removed automatically.
+        assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

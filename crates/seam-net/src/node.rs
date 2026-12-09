@@ -26,8 +26,8 @@ use crate::membership::{
     MAX_SPACE_MEMBERS,
 };
 use crate::stats::{
-    BenchReport, LatencySummary, PeerLinkQuality, PeerNetDiagnostics, RingRecorder,
-    RttJitterTracker,
+    BenchReport, LatencySummary, LinkTelemetry, PeerLinkMetrics, PeerLinkQuality,
+    PeerLinkTelemetrySnapshot, PeerNetDiagnostics, RingRecorder, RttJitterTracker,
 };
 use crate::transport::{
     bind_listener, noise_handshake_initiator, noise_handshake_responder, HandshakeResult,
@@ -249,14 +249,15 @@ pub struct PeerHandle {
     host_id: HostId,
     conn_id: u64,
     os: Os,
-    hi_tx: mpsc::Sender<Message>,
-    lo_tx: mpsc::Sender<Message>,
+    hi_tx: mpsc::Sender<(Instant, Message)>,
+    lo_tx: mpsc::Sender<(Instant, Message)>,
     udp_tx: Arc<UdpPeerTx>,
     udp_rx: Arc<UdpPeerRx>,
-    tcp_motion_pending: Arc<Mutex<Option<Motion>>>,
+    tcp_motion_pending: Arc<Mutex<Option<(Instant, Motion)>>>,
     tcp_motion_notify: Arc<Notify>,
     ewma_us: Arc<AtomicU64>,
     rtt_jitter: Arc<Mutex<RttJitterTracker>>,
+    metrics: Arc<PeerLinkMetrics>,
 }
 
 impl std::fmt::Debug for PeerHandle {
@@ -280,18 +281,22 @@ impl PeerHandle {
         input_trace::message(Stage::Enqueue, &msg);
         #[cfg(all(test, feature = "input-bench"))]
         connection_bench::control_mark(&msg, connection_bench::ControlStage::Enqueue, Instant::now);
-        let res = if is_high_priority(&msg) {
-            self.hi_tx.try_send(msg)
+        let queued = (Instant::now(), msg);
+        let res = if is_high_priority(&queued.1) {
+            self.hi_tx.try_send(queued)
         } else {
-            self.lo_tx.try_send(msg)
+            self.lo_tx.try_send(queued)
         };
         match res {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(NetError::NotConnected(self.host_id)),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(NetError::Io(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "peer outbound TCP queue full",
-            ))),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.metrics.record_tx_drop();
+                Err(NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "peer outbound TCP queue full",
+                )))
+            }
         }
     }
 
@@ -311,7 +316,10 @@ impl PeerHandle {
                     .tcp_motion_pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                *slot = Some(motion);
+                match slot.as_mut() {
+                    Some((_, existing)) => *existing = motion,
+                    None => *slot = Some((Instant::now(), motion)),
+                }
             }
             self.tcp_motion_notify.notify_one();
         } else {
@@ -468,6 +476,9 @@ pub enum NetEvent {
         /// Set for a version mismatch when the signed membership verifies the peer's identity.
         host_id: Option<HostId>,
         error: String,
+        /// The address did not answer a background reconnect attempt, which is normal while that
+        /// computer is off or asleep. The dial loop keeps retrying, so this is not worth showing.
+        unreachable: bool,
     },
 }
 
@@ -481,6 +492,7 @@ impl NetEvent {
             addr,
             host_id,
             error: err.to_string(),
+            unreachable: false,
         }
     }
 }
@@ -499,6 +511,7 @@ struct ActivePeer {
     udp_rx: Arc<UdpPeerRx>,
     rtt_recorder: Arc<Mutex<RingRecorder>>,
     rtt_jitter: Arc<Mutex<RttJitterTracker>>,
+    metrics: Arc<PeerLinkMetrics>,
     connected_at: Instant,
     last_rx_ms: Arc<AtomicU64>,
     ewma_us: Arc<AtomicU64>,
@@ -990,6 +1003,7 @@ impl NetNode {
                                                         host_id: None,
                                                         error: "Someone tried to join with a wrong code or password"
                                                             .to_string(),
+                                                        unreachable: false,
                                                     });
                                                 }
                                             }
@@ -1398,6 +1412,68 @@ impl NetNode {
                     .jitter_ms(),
             })
             .collect()
+    }
+
+    /// Drain the numeric link telemetry gathered since the previous call: process-wide UDP loop
+    /// health plus one snapshot per connected peer, ordered by connection ID. Meant to be called
+    /// once a second by a single consumer, off the network threads.
+    pub fn take_link_telemetry(&self) -> LinkTelemetry {
+        let (udp_tx_late_max_us, udp_rx_busy_max_us) = self.shared.udp.take_loop_peaks_us();
+        let guard = self
+            .shared
+            .peers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut peers: Vec<PeerLinkTelemetrySnapshot> = guard
+            .values()
+            .map(|p| {
+                let transport = if p.udp_tx.is_udp_active() {
+                    1
+                } else if p.udp_tx.is_fallback_active() {
+                    2
+                } else {
+                    0
+                };
+                let (rtt_samples, rtt_min_us, rtt_sum_us, rtt_max_us) = p.metrics.take_rtt_window();
+                let (udp_tx_pkts, _) = p.udp_tx.tx_counters();
+                let (udp_rx_pkts, rx_udp_bytes_total) = p.udp_rx.rx_counters();
+                let (tx_input_bytes_total, tx_audio_bytes_total) = p.udp_tx.tx_channel_bytes();
+                let (tcp_tx_pkts, tcp_rx_pkts, tx_ctrl_bytes_total) = p.metrics.tcp_counters();
+                let peaks = p.metrics.take_peaks();
+                PeerLinkTelemetrySnapshot {
+                    host_id: p.host.id,
+                    conn_id: p.conn_id,
+                    transport,
+                    rtt_samples,
+                    rtt_min_us,
+                    rtt_sum_us,
+                    rtt_max_us,
+                    tx_packets_total: udp_tx_pkts.saturating_add(tcp_tx_pkts),
+                    rx_packets_total: udp_rx_pkts.saturating_add(tcp_rx_pkts),
+                    udp_lost_packets_total: p.udp_rx.udp_lost_packets(),
+                    tx_drops_total: p.metrics.tx_drops_total(),
+                    motion_gap_max_us: peaks.motion_gap_max_us,
+                    keepalive_samples: peaks.keepalive_samples,
+                    keepalive_offset_min_us: peaks.keepalive_offset_min_us,
+                    keepalive_offset_max_us: peaks.keepalive_offset_max_us,
+                    net_wake_late_max_us: peaks.net_wake_late_max_us,
+                    udp_queue_max_us: peaks.udp_queue_max_us,
+                    tcp_queue_max_us: peaks.tcp_queue_max_us,
+                    tcp_write_max_us: peaks.tcp_write_max_us,
+                    tx_input_bytes_total,
+                    tx_audio_bytes_total,
+                    tx_ctrl_bytes_total,
+                    rx_udp_bytes_total,
+                }
+            })
+            .collect();
+        drop(guard);
+        peers.sort_unstable_by_key(|p| p.conn_id);
+        LinkTelemetry {
+            udp_tx_late_max_us,
+            udp_rx_busy_max_us,
+            peers,
+        }
     }
 
     /// Snapshot of currently connected peers' [`HostInfo`].
@@ -2084,6 +2160,7 @@ async fn manual_dial_loop(
                     addr,
                     host_id: None,
                     error: format!("connect to {addr} failed: {err}"),
+                    unreachable: true,
                 });
             }
             Err(_) => {
@@ -2092,6 +2169,7 @@ async fn manual_dial_loop(
                     addr,
                     host_id: None,
                     error: format!("connect to {addr} timed out"),
+                    unreachable: true,
                 });
             }
         }
@@ -2755,14 +2833,15 @@ async fn complete_member_connection(
     }
 
     let conn_start = Instant::now();
-    let (hi_tx, hi_rx) = mpsc::channel::<Message>(PEER_HI_QUEUE_CAP);
-    let (lo_tx, lo_rx) = mpsc::channel::<Message>(PEER_LO_QUEUE_CAP);
+    let (hi_tx, hi_rx) = mpsc::channel::<(Instant, Message)>(PEER_HI_QUEUE_CAP);
+    let (lo_tx, lo_rx) = mpsc::channel::<(Instant, Message)>(PEER_LO_QUEUE_CAP);
     let tcp_motion_pending = Arc::new(Mutex::new(None));
     let tcp_motion_notify = Arc::new(Notify::new());
     let ewma_us = Arc::new(AtomicU64::new(LATENCY_UNSET));
     let last_rx_ms = Arc::new(AtomicU64::new(0));
     let rtt_recorder = Arc::new(Mutex::new(RingRecorder::default()));
     let rtt_jitter = Arc::new(Mutex::new(RttJitterTracker::default()));
+    let metrics = Arc::new(PeerLinkMetrics::new());
     let alive = Arc::new(Mutex::new(true));
     let cancel = Arc::new(Notify::new());
     let evict_msg = Arc::new(Mutex::new(None));
@@ -2780,6 +2859,7 @@ async fn complete_member_connection(
         conn_start,
         Arc::clone(&last_rx_ms),
         Arc::clone(&alive),
+        Arc::clone(&metrics),
     )?;
 
     let sender = PeerHandle {
@@ -2794,6 +2874,7 @@ async fn complete_member_connection(
         tcp_motion_notify: Arc::clone(&tcp_motion_notify),
         ewma_us: Arc::clone(&ewma_us),
         rtt_jitter: Arc::clone(&rtt_jitter),
+        metrics: Arc::clone(&metrics),
     };
 
     // Notify fast-path input handler synchronously BEFORE spawning reader_task so `peer_routes`
@@ -2815,6 +2896,7 @@ async fn complete_member_connection(
     let writer_evict_notify = Arc::clone(&evict_notify);
     let writer_motion = Arc::clone(&tcp_motion_pending);
     let writer_motion_notify = Arc::clone(&tcp_motion_notify);
+    let writer_metrics = Arc::clone(&metrics);
     let writer_task = tokio::spawn(async move {
         peer_writer_loop(
             writer_shared,
@@ -2825,6 +2907,7 @@ async fn complete_member_connection(
             lo_rx,
             writer_motion,
             writer_motion_notify,
+            writer_metrics,
             writer_cancel,
             writer_evict_msg,
             writer_evict_notify,
@@ -2840,9 +2923,11 @@ async fn complete_member_connection(
     let ping_ewma = Arc::clone(&ewma_us);
     let ping_udp_tx = Arc::clone(&udp_tx);
     let ping_pending = Arc::clone(&pending_pings);
+    let ping_metrics = Arc::clone(&metrics);
     let ping_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(ping_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_tick: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = ping_cancel.notified() => break,
@@ -2850,6 +2935,7 @@ async fn complete_member_connection(
                     // Immediately inform peer over TCP that we received its UDP datagram and reset
                     // the periodic timer to avoid sending a redundant back-to-back Ping.
                     interval.reset();
+                    last_tick = Some(Instant::now());
                     let t = ping_pending
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2865,6 +2951,15 @@ async fn complete_member_connection(
                     }
                 }
                 _ = interval.tick() => {
+                    let now = Instant::now();
+                    if let Some(prev) = last_tick {
+                        let late_us = now
+                            .saturating_duration_since(prev)
+                            .saturating_sub(ping_interval)
+                            .as_micros() as u64;
+                        ping_metrics.record_net_wake_late_us(late_us);
+                    }
+                    last_tick = Some(now);
                     #[cfg(all(test, feature = "input-bench"))]
                     input_trace::TIMER_WAKES[2].fetch_add(1, Ordering::Relaxed);
                     // Asymmetric UDP firewall detection: fall back to TCP motion whenever the PEER
@@ -2909,6 +3004,7 @@ async fn complete_member_connection(
     let reader_ewma = Arc::clone(&ewma_us);
     let reader_rtt = Arc::clone(&rtt_recorder);
     let reader_jitter = Arc::clone(&rtt_jitter);
+    let reader_metrics = Arc::clone(&metrics);
     let reader_last_rx = Arc::clone(&last_rx_ms);
     let reader_alive = Arc::clone(&alive);
     let reader_pending_pings = Arc::clone(&pending_pings);
@@ -2924,6 +3020,7 @@ async fn complete_member_connection(
             reader_ewma,
             reader_rtt,
             reader_jitter,
+            reader_metrics,
             reader_last_rx,
             reader_alive,
             reader_pending_pings,
@@ -2946,6 +3043,7 @@ async fn complete_member_connection(
         udp_rx,
         rtt_recorder,
         rtt_jitter,
+        metrics,
         connected_at: conn_start,
         last_rx_ms,
         ewma_us,
@@ -2991,10 +3089,11 @@ async fn peer_writer_loop(
     peer_id: HostId,
     conn_id: u64,
     mut writer: NoiseWriter,
-    mut hi_rx: mpsc::Receiver<Message>,
-    mut lo_rx: mpsc::Receiver<Message>,
-    tcp_motion_pending: Arc<Mutex<Option<Motion>>>,
+    mut hi_rx: mpsc::Receiver<(Instant, Message)>,
+    mut lo_rx: mpsc::Receiver<(Instant, Message)>,
+    tcp_motion_pending: Arc<Mutex<Option<(Instant, Motion)>>>,
     tcp_motion_notify: Arc<Notify>,
+    metrics: Arc<PeerLinkMetrics>,
     cancel: Arc<Notify>,
     evict_msg: Arc<Mutex<Option<Message>>>,
     evict_notify: Arc<Notify>,
@@ -3020,7 +3119,7 @@ async fn peer_writer_loop(
                 .unwrap_or_else(|e| e.into_inner());
             slot.take()
         };
-        let msg = if let Ok(m) = hi_rx.try_recv() {
+        let (enqueued_at, msg) = if let Ok(m) = hi_rx.try_recv() {
             if let Some(m_pending) = pending_motion {
                 let mut slot = tcp_motion_pending
                     .lock()
@@ -3030,8 +3129,8 @@ async fn peer_writer_loop(
                 }
             }
             m
-        } else if let Some(motion) = pending_motion {
-            Message::Motion(motion)
+        } else if let Some((ts, motion)) = pending_motion {
+            (ts, Message::Motion(motion))
         } else {
             tokio::select! {
                 biased;
@@ -3058,7 +3157,7 @@ async fn peer_writer_loop(
                         slot.take()
                     };
                     match taken {
-                        Some(m) => Message::Motion(m),
+                        Some((ts, m)) => (ts, Message::Motion(m)),
                         None => continue,
                     }
                 }
@@ -3069,11 +3168,18 @@ async fn peer_writer_loop(
             }
         };
 
+        let write_started = Instant::now();
+        metrics.record_tcp_queue_wait_us(
+            write_started.saturating_duration_since(enqueued_at).as_micros() as u64,
+        );
         #[cfg(feature = "input-bench")]
         input_trace::writer_queue(&msg, hi_rx.len());
+        let bytes_before = writer.bytes_written();
         if let Err(err) = writer.write_message(&msg).await {
             break Some(format!("write failed: {err}"));
         }
+        metrics.record_tcp_write_us(write_started.elapsed().as_micros() as u64);
+        metrics.record_tcp_tx(writer.bytes_written().saturating_sub(bytes_before));
     };
 
     writer.shutdown().await;
@@ -3094,6 +3200,7 @@ async fn peer_reader_loop(
     ewma_us: Arc<AtomicU64>,
     rtt_recorder: Arc<Mutex<RingRecorder>>,
     rtt_jitter: Arc<Mutex<RttJitterTracker>>,
+    metrics: Arc<PeerLinkMetrics>,
     last_rx_ms: Arc<AtomicU64>,
     alive: Arc<Mutex<bool>>,
     pending_pings: Arc<Mutex<PendingPings>>,
@@ -3104,6 +3211,7 @@ async fn peer_reader_loop(
     let watchdog = tokio::time::sleep(peer_timeout);
     tokio::pin!(watchdog);
     let mut last_pong_sent: Option<Instant> = None;
+    let mut last_tcp_motion: Option<Instant> = None;
 
     enum ReadStep {
         Cancelled,
@@ -3141,6 +3249,7 @@ async fn peer_reader_loop(
         };
 
         if matches!(step, ReadStep::Message(_)) {
+            metrics.record_tcp_rx();
             udp_tx.record_inbound(&last_rx_ms, conn_start.elapsed());
         }
         match step {
@@ -3170,6 +3279,7 @@ async fn peer_reader_loop(
                     udp_tx.set_peer_udp_rx_seen(udp_rx_seen);
                     let rtt_us = sent_at.elapsed().as_micros() as u64;
                     update_ewma(&ewma_us, rtt_us);
+                    metrics.record_rtt_us(rtt_us);
                     rtt_recorder
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -3197,6 +3307,16 @@ async fn peer_reader_loop(
                     // Ignore unexpected handshake/join messages on an active member link.
                 }
                 message => {
+                    if matches!(message, Message::Motion(_)) {
+                        let now = Instant::now();
+                        if let Some(prev) = last_tcp_motion {
+                            let dt = now.saturating_duration_since(prev);
+                            if dt < Duration::from_millis(100) {
+                                metrics.record_motion_gap_us(dt.as_micros() as u64);
+                            }
+                        }
+                        last_tcp_motion = Some(now);
+                    }
                     if is_input_message(&message) {
                         if let Some(ref handler) = shared.input_handler {
                             let alive_guard = alive.lock().unwrap_or_else(|e| e.into_inner());

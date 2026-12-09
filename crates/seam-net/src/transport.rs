@@ -718,6 +718,7 @@ pub struct NoiseWriter {
     stream: OwnedWriteHalf,
     transport: Arc<StatelessTransportState>,
     tx_nonce: u64,
+    bytes_written: u64,
     plain_buf: Vec<u8>,
     wire_buf: Vec<u8>,
 }
@@ -728,9 +729,16 @@ impl NoiseWriter {
             stream,
             transport,
             tx_nonce: 0,
+            bytes_written: 0,
             plain_buf: vec![0u8; 1 + MAX_FRAME_SIZE],
             wire_buf: vec![0u8; 2 + MAX_NOISE_MESSAGE],
         }
+    }
+
+    /// Cumulative encrypted wire bytes flushed on this stream.
+    #[inline]
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
     }
 
     /// Serialize, encrypt, write, and immediately flush a [`Message`].
@@ -817,6 +825,8 @@ impl NoiseWriter {
             ))
         })??;
 
+        self.bytes_written = self.bytes_written.saturating_add((2 + ct_len) as u64);
+
         #[cfg(all(test, feature = "input-bench"))]
         control_mark(msg, ControlStage::Flushed, std::time::Instant::now);
         Ok(())
@@ -849,6 +859,8 @@ impl NoiseWriter {
                 "TCP write timed out",
             ))
         })??;
+
+        self.bytes_written = self.bytes_written.saturating_add((2 + ct_len) as u64);
 
         Ok(())
     }

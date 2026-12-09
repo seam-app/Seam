@@ -13,12 +13,15 @@
 //!   ([`capture`], [`cursor`]).
 //! - `SendInput`-based mouse/keyboard/scroll injection with multi-monitor union clamping,
 //!   `move_rel_checked`, and `SEAM_MAGIC` tagging ([`inject`]).
+//! - A click-through overlay that draws the pointer on a computer without a pointing device while
+//!   another computer drives it ([`overlay`]).
 //! - Process elevation inspection and optional UAC relaunch ([`permissions`]).
 
 mod capture;
 mod cursor;
 mod displays;
 mod inject;
+mod overlay;
 mod permissions;
 mod raw_input;
 

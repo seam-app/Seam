@@ -1,5 +1,7 @@
 //! Rolling latency, inter-arrival jitter, gap counters, and benchmark report types.
 
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use seam_proto::HostId;
@@ -131,11 +133,19 @@ impl MotionJitterTracker {
 
     /// Record the arrival time of a validated `Motion` datagram from `peer_id`.
     pub fn record(&mut self, now: Instant, peer_id: HostId) {
+        let _ = self.record_and_gap(now, peer_id);
+    }
+
+    /// Record the arrival time of a validated `Motion` datagram from `peer_id` and return the
+    /// within-burst inter-arrival gap in microseconds (`< 100 ms`), if any.
+    pub fn record_and_gap(&mut self, now: Instant, peer_id: HostId) -> Option<u64> {
         self.packets_rx += 1;
+        let mut gap_us = None;
         if let Some(prev) = self.last_rx {
             let dt = now.saturating_duration_since(prev);
             if dt < BURST_IDLE_CUTOFF {
                 let dt_us = dt.as_micros() as u64;
+                gap_us = Some(dt_us);
                 if let Some(prev_dt) = self.last_dt_us {
                     let jitter_us = dt_us.abs_diff(prev_dt);
                     self.jitter.record_us(jitter_us);
@@ -172,6 +182,7 @@ impl MotionJitterTracker {
             }
         }
         self.last_rx = Some(now);
+        gap_us
     }
 
     pub fn snapshot(&self) -> MotionStatsSnapshot {
@@ -329,6 +340,258 @@ pub struct BenchReport {
     pub rx_packets_per_sec: f64,
     #[serde(default)]
     pub rx_bytes_per_sec: f64,
+}
+
+/// Process-wide loop health plus one numeric snapshot per connected peer, drained once a second
+/// for the always-on link diagnostics log. Contains no names, addresses or keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkTelemetry {
+    /// Longest overshoot of a timed `seam-udp-tx` sleep since the previous drain: how much later
+    /// than requested the send loop woke. A stalled or throttled process shows up here.
+    pub udp_tx_late_max_us: u64,
+    /// Longest time `seam-udp-rx` spent handling one datagram (decrypt, callbacks, locks) since
+    /// the previous drain. While it is busy, later datagrams wait in the socket buffer.
+    pub udp_rx_busy_max_us: u64,
+    pub peers: Vec<PeerLinkTelemetrySnapshot>,
+}
+
+/// Per-peer numeric link telemetry drained once per second for always-on diagnostics.
+/// `*_total` fields are cumulative for the connection; the others cover the time since the
+/// previous drain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerLinkTelemetrySnapshot {
+    pub host_id: HostId,
+    pub conn_id: u64,
+    /// Motion transport: `0` = not confirmed yet, `1` = UDP, `2` = TCP fallback.
+    pub transport: u8,
+    /// Number of TCP `Pong` round-trip samples.
+    pub rtt_samples: u64,
+    /// Minimum round trip in microseconds (`0` when `rtt_samples == 0`).
+    pub rtt_min_us: u64,
+    pub rtt_sum_us: u64,
+    /// Maximum round trip in microseconds (`0` when `rtt_samples == 0`).
+    pub rtt_max_us: u64,
+    /// Packets sent (UDP datagrams + TCP control messages).
+    pub tx_packets_total: u64,
+    /// Packets received (UDP datagrams + TCP control messages).
+    pub rx_packets_total: u64,
+    /// UDP datagrams missing on receive (sequence gaps, input + audio lanes).
+    pub udp_lost_packets_total: u64,
+    /// Local outbound drops: audio past its deadline or queue limit, socket send errors, full
+    /// TCP queues.
+    pub tx_drops_total: u64,
+    /// Longest gap between received motion packets inside one burst (`< 100 ms`).
+    pub motion_gap_max_us: u64,
+    /// Number of UDP keepalives used for the one-way delay offsets below.
+    pub keepalive_samples: u64,
+    /// Smallest and largest `local receive time - sender send time` of UDP keepalives, both
+    /// measured from each side's connection start. The two clocks start a few milliseconds apart
+    /// and drift slowly, so only changes of this offset are meaningful (`0` without samples).
+    pub keepalive_offset_min_us: i64,
+    pub keepalive_offset_max_us: i64,
+    /// Longest overshoot of the `seam-net-io` heartbeat timer.
+    pub net_wake_late_max_us: u64,
+    /// Longest wait of a motion sample or audio frame in the UDP send queue (motion includes its
+    /// deliberate pacing hold of up to 3 ms).
+    pub udp_queue_max_us: u64,
+    /// Longest wait of a message in the outgoing TCP control queues.
+    pub tcp_queue_max_us: u64,
+    /// Longest TCP control write (encrypt + socket write + flush). Grows when the socket buffer
+    /// is full, that is when the network or the peer is not taking data.
+    pub tcp_write_max_us: u64,
+    /// UDP input-lane wire bytes sent.
+    pub tx_input_bytes_total: u64,
+    /// UDP audio-lane wire bytes sent.
+    pub tx_audio_bytes_total: u64,
+    /// TCP control wire bytes sent.
+    pub tx_ctrl_bytes_total: u64,
+    /// UDP wire bytes received (input + audio lanes).
+    pub rx_udp_bytes_total: u64,
+}
+
+#[derive(Debug, Default)]
+struct RttWindow {
+    samples: u64,
+    min_us: u64,
+    sum_us: u64,
+    max_us: u64,
+}
+
+impl RttWindow {
+    fn record(&mut self, rtt_us: u64) {
+        if self.samples == 0 {
+            self.min_us = rtt_us;
+            self.max_us = rtt_us;
+        } else {
+            self.min_us = self.min_us.min(rtt_us);
+            self.max_us = self.max_us.max(rtt_us);
+        }
+        self.samples += 1;
+        self.sum_us = self.sum_us.saturating_add(rtt_us);
+    }
+
+    fn take(&mut self) -> (u64, u64, u64, u64) {
+        let out = (self.samples, self.min_us, self.sum_us, self.max_us);
+        *self = Self::default();
+        out
+    }
+}
+
+/// Peaks drained from [`PeerLinkMetrics`] once a second.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PeerLinkPeaks {
+    pub motion_gap_max_us: u64,
+    pub keepalive_samples: u64,
+    pub keepalive_offset_min_us: i64,
+    pub keepalive_offset_max_us: i64,
+    pub net_wake_late_max_us: u64,
+    pub udp_queue_max_us: u64,
+    pub tcp_queue_max_us: u64,
+    pub tcp_write_max_us: u64,
+}
+
+/// Counters of one peer link. Hot paths only touch relaxed atomics; the RTT window lock is taken
+/// four times a second by the heartbeat reader and once a second by the drain.
+#[derive(Debug)]
+pub(crate) struct PeerLinkMetrics {
+    rtt_window: Mutex<RttWindow>,
+    tcp_tx_packets: AtomicU64,
+    tcp_rx_packets: AtomicU64,
+    tcp_tx_bytes: AtomicU64,
+    tx_drops: AtomicU64,
+    motion_gap_max_us: AtomicU64,
+    keepalive_samples: AtomicU64,
+    keepalive_offset_min_us: AtomicI64,
+    keepalive_offset_max_us: AtomicI64,
+    net_wake_late_max_us: AtomicU64,
+    udp_queue_max_us: AtomicU64,
+    tcp_queue_max_us: AtomicU64,
+    tcp_write_max_us: AtomicU64,
+}
+
+impl Default for PeerLinkMetrics {
+    fn default() -> Self {
+        Self {
+            rtt_window: Mutex::default(),
+            tcp_tx_packets: AtomicU64::new(0),
+            tcp_rx_packets: AtomicU64::new(0),
+            tcp_tx_bytes: AtomicU64::new(0),
+            tx_drops: AtomicU64::new(0),
+            motion_gap_max_us: AtomicU64::new(0),
+            keepalive_samples: AtomicU64::new(0),
+            keepalive_offset_min_us: AtomicI64::new(i64::MAX),
+            keepalive_offset_max_us: AtomicI64::new(i64::MIN),
+            net_wake_late_max_us: AtomicU64::new(0),
+            udp_queue_max_us: AtomicU64::new(0),
+            tcp_queue_max_us: AtomicU64::new(0),
+            tcp_write_max_us: AtomicU64::new(0),
+        }
+    }
+}
+
+impl PeerLinkMetrics {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn record_rtt_us(&self, rtt_us: u64) {
+        self.rtt_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(rtt_us);
+    }
+
+    pub(crate) fn take_rtt_window(&self) -> (u64, u64, u64, u64) {
+        self.rtt_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    #[inline]
+    pub(crate) fn record_tcp_tx(&self, wire_bytes: u64) {
+        self.tcp_tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.tcp_tx_bytes.fetch_add(wire_bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_tcp_rx(&self) {
+        self.tcp_rx_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_tx_drop(&self) {
+        self.tx_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_motion_gap_us(&self, gap_us: u64) {
+        self.motion_gap_max_us.fetch_max(gap_us, Ordering::Relaxed);
+    }
+
+    /// `offset_us` is the receiver's connection clock minus the sender's at send time.
+    #[inline]
+    pub(crate) fn record_keepalive_offset_us(&self, offset_us: i64) {
+        self.keepalive_samples.fetch_add(1, Ordering::Relaxed);
+        self.keepalive_offset_min_us
+            .fetch_min(offset_us, Ordering::Relaxed);
+        self.keepalive_offset_max_us
+            .fetch_max(offset_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_net_wake_late_us(&self, late_us: u64) {
+        self.net_wake_late_max_us
+            .fetch_max(late_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_udp_queue_wait_us(&self, wait_us: u64) {
+        self.udp_queue_max_us.fetch_max(wait_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_tcp_queue_wait_us(&self, wait_us: u64) {
+        self.tcp_queue_max_us.fetch_max(wait_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_tcp_write_us(&self, write_us: u64) {
+        self.tcp_write_max_us.fetch_max(write_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn tcp_counters(&self) -> (u64, u64, u64) {
+        (
+            self.tcp_tx_packets.load(Ordering::Relaxed),
+            self.tcp_rx_packets.load(Ordering::Relaxed),
+            self.tcp_tx_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn tx_drops_total(&self) -> u64 {
+        self.tx_drops.load(Ordering::Relaxed)
+    }
+
+    /// Read and reset every per-interval peak. A sample recorded while this runs lands in this
+    /// interval or the next one; the keepalive columns can then be off by one sample.
+    pub(crate) fn take_peaks(&self) -> PeerLinkPeaks {
+        let keepalive_samples = self.keepalive_samples.swap(0, Ordering::Relaxed);
+        let offset_min = self.keepalive_offset_min_us.swap(i64::MAX, Ordering::Relaxed);
+        let offset_max = self.keepalive_offset_max_us.swap(i64::MIN, Ordering::Relaxed);
+        let has_offsets = offset_min <= offset_max;
+        PeerLinkPeaks {
+            motion_gap_max_us: self.motion_gap_max_us.swap(0, Ordering::Relaxed),
+            keepalive_samples: if has_offsets { keepalive_samples } else { 0 },
+            keepalive_offset_min_us: if has_offsets { offset_min } else { 0 },
+            keepalive_offset_max_us: if has_offsets { offset_max } else { 0 },
+            net_wake_late_max_us: self.net_wake_late_max_us.swap(0, Ordering::Relaxed),
+            udp_queue_max_us: self.udp_queue_max_us.swap(0, Ordering::Relaxed),
+            tcp_queue_max_us: self.tcp_queue_max_us.swap(0, Ordering::Relaxed),
+            tcp_write_max_us: self.tcp_write_max_us.swap(0, Ordering::Relaxed),
+        }
+    }
 }
 
 #[cfg(test)]

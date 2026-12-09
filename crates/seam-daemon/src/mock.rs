@@ -49,6 +49,7 @@ struct MockInner {
     capture_start_attempts: AtomicU64,
     grab_true_calls: AtomicU64,
     heal_cursor_calls: AtomicU64,
+    pointer_overlay_calls: Mutex<Vec<bool>>,
     permissions: Mutex<PermissionStatus>,
     cursor: Mutex<(u32, f64, f64)>,
     injected: Mutex<Vec<InjectedEvent>>,
@@ -163,6 +164,20 @@ impl MockHandle {
     /// Number of times `heal_cursor` was invoked by the engine.
     pub fn heal_cursor_calls(&self) -> u64 {
         self.inner.heal_cursor_calls.load(Ordering::Acquire)
+    }
+
+    /// Every value the engine passed to `Inject::set_pointer_overlay_armed`, in order.
+    pub fn pointer_overlay_calls(&self) -> Vec<bool> {
+        self.inner
+            .pointer_overlay_calls
+            .lock()
+            .expect("mock pointer overlay")
+            .clone()
+    }
+
+    /// `true` while the engine has the pointer overlay armed on this mock host.
+    pub fn pointer_overlay_armed(&self) -> bool {
+        self.pointer_overlay_calls().last().copied().unwrap_or(false)
     }
 
     /// Replace the mock host's attached displays and invoke the registered watcher callback.
@@ -571,6 +586,14 @@ fn find_same_host_neighbor_display<'a>(
 }
 
 impl Inject for MockInject {
+    fn set_pointer_overlay_armed(&self, armed: bool) {
+        self.inner
+            .pointer_overlay_calls
+            .lock()
+            .expect("mock pointer overlay")
+            .push(armed);
+    }
+
     fn move_rel(&self, dx: f64, dy: f64) {
         let _ = self.move_rel_checked(dx, dy);
     }
@@ -713,6 +736,7 @@ impl MockPlatform {
             capture_start_attempts: AtomicU64::new(0),
             grab_true_calls: AtomicU64::new(0),
             heal_cursor_calls: AtomicU64::new(0),
+            pointer_overlay_calls: Mutex::new(Vec::new()),
             permissions: Mutex::new(initial_permissions),
             cursor: Mutex::new((primary_id, 100.0, 100.0)),
             injected: Mutex::new(Vec::new()),

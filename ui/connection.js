@@ -122,6 +122,17 @@ function openPop(id) {
 }
 function renderBanners() {
   const el=$('#banners');
+  // A saved Space whose network did not start: nothing can connect until Seam is restarted.
+  const netError=snapshot.space && snapshot.networkError;
+  if (netError) {
+    if (el.dataset.host==='network-error' && el.dataset.prefix===netError) return;
+    el.dataset.host='network-error'; el.dataset.prefix=netError;
+    const banner=node('div','network-banner'), copy=node('div','btxt');
+    banner.setAttribute('role','alert');
+    copy.append(node('span','ttl','Seam could not start its network'),node('span','sub',netError+'. Restart Seam to try again.'));
+    banner.append(icon('wifi'),copy); el.replaceChildren(banner);
+    return;
+  }
   // The current engine reports local AWDL. A host-qualified hint can use the same UI.
   const hints=snapshot.hints || [];
   const affected=Array.isArray(hints) ? (hints.includes('awdl')?[snapshot.local.id]:[]) : hints.awdl || [];

@@ -64,6 +64,9 @@ use seam_proto::InputAvailability;
 /// Trailing debounce duration for background `config.json` persistence off the receive hot path.
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
 
+/// Period of the always-on link diagnostics rows (`link-quality.tsv`).
+const LINK_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Threshold above which an OS `Inject` call logs a latency warning (8 ms).
 const SLOW_INJECT_WARN_US: u64 = 8_000;
 
@@ -358,6 +361,9 @@ struct EngineState {
     arrangement_notice: Option<ArrangementNotice>,
     /// Peer that remotely redirected `audio_output_host` causing this host to start sending audio.
     audio_redirected_by: Option<HostId>,
+    /// Why the saved Space could not start its network at launch. Kept for the snapshot,
+    /// because the error event fires before anything can subscribe.
+    network_error: Option<String>,
     /// Awaiting the updated display inventory of any host whose OS origins changed on Apply.
     pending_profile: Option<seam_proto::LayoutProfile>,
     space_options: SpaceOptions,
@@ -507,6 +513,7 @@ impl ResolvedEffects {
     /// OS `Inject` work (`warp_local` / `replays`) is dispatched to the dedicated `seam-inject`
     /// thread via `shared.inject_tx`.
     fn execute(self, shared: &SharedEngine) {
+        let focus_moved = self.changes_cursor_ownership();
         if let Some(grab) = self.grab_before_send {
             set_capture_grab(shared, grab);
         }
@@ -535,11 +542,25 @@ impl ResolvedEffects {
             let _ = shared.events_tx.send(EngineEvent::ActiveHostChanged);
             let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
         }
+        if focus_moved {
+            sync_pointer_overlay(shared);
+        }
+    }
+
+    /// `true` only for effects of a focus transition, never for plain forwarded motion or keys,
+    /// so the pointer overlay is re-evaluated off the motion path.
+    #[inline]
+    fn changes_cursor_ownership(&self) -> bool {
+        self.grab_before_send.is_some()
+            || self.grab_after_send.is_some()
+            || self.warp_local.is_some()
+            || self.active_host_changed.is_some()
     }
 
     /// Execute resolved effects directly inline on the dedicated `seam-inject` thread (zero extra
     /// queue hops for `warp_local` / `replays`).
     fn execute_on_inject_thread(self, shared: &SharedEngine) -> bool {
+        let focus_moved = self.changes_cursor_ownership();
         if let Some(grab) = self.grab_before_send {
             set_capture_grab(shared, grab);
         }
@@ -570,7 +591,37 @@ impl ResolvedEffects {
             let _ = shared.events_tx.send(EngineEvent::ActiveHostChanged);
             let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
         }
+        if focus_moved {
+            sync_pointer_overlay(shared);
+        }
         placed
+    }
+}
+
+/// The pointer overlay is wanted while this computer holds the Space cursor and a connected peer
+/// could drive it. The platform then draws only if the OS itself shows no pointer because this
+/// computer has no pointing device; with a local mouse nothing visible changes.
+fn pointer_overlay_wanted(hot: &HotState) -> bool {
+    !hot.shutting_down
+        && !hot.input.blocked()
+        && hot.session.is_focus()
+        && !hot.session.is_grabbed()
+        && !hot.peer_routes.is_empty()
+}
+
+/// Bring the platform's pointer overlay in line with the current focus state.
+///
+/// Called on focus transitions, from the periodic safety loop (peers coming and going, input
+/// blocks) and on shutdown. Never called per motion event. Callers must not hold `hot`.
+fn sync_pointer_overlay(shared: &SharedEngine) {
+    let mut armed = shared
+        .pointer_overlay_armed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let wanted = pointer_overlay_wanted(&shared.hot.lock().unwrap_or_else(|e| e.into_inner()));
+    if *armed != wanted {
+        *armed = wanted;
+        shared.inject.set_pointer_overlay_armed(wanted);
     }
 }
 
@@ -687,6 +738,8 @@ struct SharedEngine {
     displays: Arc<dyn Displays>,
     inject: Arc<dyn Inject>,
     grab_effect: Mutex<()>,
+    /// Last value passed to `Inject::set_pointer_overlay_armed`. Lock order: before `hot`.
+    pointer_overlay_armed: Mutex<bool>,
     capture: SharedCapture,
     permissions_fn: Arc<dyn Fn() -> PermissionStatus + Send + Sync>,
     request_permissions_fn: Arc<dyn Fn() + Send + Sync>,
@@ -694,6 +747,7 @@ struct SharedEngine {
     heal_cursor_fn: Arc<dyn Fn() + Send + Sync>,
     clipboard: Arc<ClipboardManager>,
     audio: Arc<AudioManager>,
+    link_log: crate::link_diagnostics::LinkLog,
     state: Mutex<EngineState>,
     hot: Mutex<HotState>,
     inject_tx: flume::Sender<InjectJob>,
@@ -931,6 +985,7 @@ impl Engine {
             events_tx.clone(),
             persister.config_dir.clone(),
         );
+        let link_log = crate::link_diagnostics::LinkLog::new(persister.config_dir.clone());
 
         let shared = Arc::new(SharedEngine {
             started_at: Instant::now(),
@@ -940,12 +995,14 @@ impl Engine {
             inject,
             capture,
             grab_effect: Mutex::new(()),
+            pointer_overlay_armed: Mutex::new(false),
             permissions_fn: backend.permissions,
             request_permissions_fn: backend.request_permissions,
             request_permission_fn: backend.request_permission,
             heal_cursor_fn: backend.heal_cursor,
             clipboard,
             audio,
+            link_log,
             state: Mutex::new(EngineState {
                 config,
                 config_gen: 0,
@@ -954,6 +1011,7 @@ impl Engine {
                 layout,
                 arrangement_notice: None,
                 audio_redirected_by: None,
+                network_error: None,
                 pending_profile: None,
                 space_options,
                 net: None,
@@ -1045,10 +1103,10 @@ impl Engine {
                 Ok(membership) => {
                     if let Err(err) = engine.start_networking(membership) {
                         tracing::error!(error = %err, "failed to restore saved Space networking");
-                        let _ = engine
-                            .shared
-                            .events_tx
-                            .send(EngineEvent::Error(format!("Failed to start network: {err}")));
+                        let message = format!("Failed to start network: {err}");
+                        engine.shared.state.lock().expect("state lock").network_error =
+                            Some(message.clone());
+                        let _ = engine.shared.events_tx.send(EngineEvent::Error(message));
                     }
                 }
                 Err(err) => {
@@ -1135,7 +1193,8 @@ impl Engine {
             .map_err(|e| JoinError::Other(e.to_string()))
     }
 
-    /// Owner-only: enable or disable admitting new computers to this Space.
+    /// Owner-only: enable or disable admitting new computers to this Space. Enabling also clears
+    /// the denylist of removed computers, so they may join again with the join code.
     /// Existing members keep connecting normally when `allow == false`.
     pub fn set_allow_joins(&self, allow: bool) -> Result<()> {
         let (cfg_gen, cfg_snap, net, new_state) = {
@@ -1147,12 +1206,20 @@ impl Engine {
                 .ok_or_else(|| anyhow!("Not in a Space"))?;
             let next_state = apply_set_allow_joins(space, allow, &self.shared.identity)?;
             state.config.joins_closed_by_removal = false;
+            if allow {
+                // Reopening joins is the owner's decision to admit computers again, removed ones
+                // included. While joins are closed the denylist stays as it is.
+                state.config.revoked_static_pubs.clear();
+            }
             let net = state.net.clone();
             let save_snap = state.next_config_snapshot();
             (save_snap.0, save_snap.1, net, next_state)
         };
         self.shared.persister.save_now(cfg_gen, cfg_snap)?;
         if let Some(net) = net {
+            if allow {
+                net.set_revoked_static_pubs(std::iter::empty());
+            }
             net.update_space_state(new_state);
         }
         let _ = self.shared.events_tx.send(EngineEvent::SnapshotChanged);
@@ -1397,6 +1464,7 @@ impl Engine {
         let (cfg_gen, cfg_snap, effects) = {
             let mut state = self.shared.state.lock().expect("state lock");
             state.peers.clear();
+            state.network_error = None;
             state.manual_addrs.clear();
             if let Some(addr) = initial_peer_addr {
                 state.manual_addrs.push(addr);
@@ -1456,7 +1524,12 @@ impl Engine {
             effects.execute(&self.shared);
         }
 
-        self.start_networking(membership)?;
+        if let Err(err) = self.start_networking(membership) {
+            // Without a network the Space is useless. Do not keep it in the config, or the
+            // app would show a Space whose computers are all offline.
+            self.leave_space_with_notice(None);
+            return Err(err);
+        }
         let _ = self.shared.events_tx.send(EngineEvent::SnapshotChanged);
         Ok(())
     }
@@ -1474,6 +1547,7 @@ impl Engine {
             let mut state = self.shared.state.lock().expect("state lock");
             state.peers.clear();
             state.manual_addrs.clear();
+            state.network_error = None;
             let mut fresh_layout =
                 auto_layout(std::slice::from_ref(&state.local_host), state.local_host.id);
             fresh_layout.version = 0;
@@ -1581,7 +1655,7 @@ impl Engine {
     ///
     /// `Snapshot::active_host` reflects the Space-wide focus host on every member.
     pub fn snapshot(&self) -> Snapshot {
-        let (local, space, mut peers, layout, arrangement_notice, options, active_host, notice, joins_closed_by_removal, audio_redirected_by) = {
+        let (local, space, mut peers, layout, arrangement_notice, options, active_host, notice, joins_closed_by_removal, audio_redirected_by, network_error) = {
             let state = self.shared.state.lock().expect("state lock");
             // Only focus belongs to HotState. Release it before building the member list
             // and taking the per-peer telemetry locks so capture can keep forwarding.
@@ -1629,6 +1703,7 @@ impl Engine {
             let joins_closed_by_removal = state.config.joins_closed_by_removal
                 && space.as_ref().is_some_and(|s| !s.allow_joins);
             let audio_redirected_by = state.audio_redirected_by;
+            let network_error = state.network_error.clone();
             (
                 local,
                 space,
@@ -1640,6 +1715,7 @@ impl Engine {
                 notice,
                 joins_closed_by_removal,
                 audio_redirected_by,
+                network_error,
             )
         };
 
@@ -1698,6 +1774,7 @@ impl Engine {
             hints: seam_net::detect_network_hints(),
             joins_closed_by_removal,
             audio_redirected_by,
+            network_error,
         }
     }
 
@@ -2165,6 +2242,8 @@ impl Engine {
             cap.stop();
         }
         (self.shared.heal_cursor_fn)();
+        // `shutting_down` is set, so this always disarms the pointer overlay.
+        sync_pointer_overlay(&self.shared);
 
         // 3. Shut down primary networking FIRST so remote peers immediately observe TCP FIN and
         //    converge focus without waiting on clipboard/bulk cleanup or disk flushes.
@@ -2205,9 +2284,10 @@ impl Engine {
         }
         self.net_io.shutdown();
 
-        // 4. Stop OS clipboard watcher/bulk listener and audio capture/playback threads.
+        // 4. Stop OS clipboard watcher/bulk listener, audio threads, and link diagnostics writer.
         self.shared.audio.shutdown();
         self.shared.clipboard.shutdown();
+        self.shared.link_log.shutdown();
 
         // 4. Signal `seam-inject` to release all locally-held remote inputs and exit synchronously.
         seam_platform::set_high_timer_resolution(false);
@@ -2349,9 +2429,17 @@ impl Engine {
         // Control events (Layout, Displays, SpaceOptions, PeerConnected, PeerDisconnected) run on
         // the normal-priority control runtime so disk/layout work never competes with input I/O.
         let net_shared = Arc::clone(&self.shared);
+        let link_node = Arc::clone(&node);
         let net_task = control_rt.spawn(async move {
             let mut audio_tick = tokio::time::interval(Duration::from_millis(250));
             audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut link_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + LINK_LOG_INTERVAL,
+                LINK_LOG_INTERVAL,
+            );
+            link_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut link_sampler = crate::link_diagnostics::LinkSampler::default();
+            let mut last_link_tick: Option<Instant> = None;
             loop {
                 tokio::select! {
                     event = net_rx.recv() => match event {
@@ -2359,6 +2447,22 @@ impl Engine {
                         None => break,
                     },
                     _ = audio_tick.tick() => net_shared.audio.check_transport(),
+                    _ = link_tick.tick() => {
+                        // Link diagnostics: drain counters, never wait on a lock or the disk.
+                        let now = Instant::now();
+                        let late_us = last_link_tick.map_or(0, |prev| {
+                            now.saturating_duration_since(prev)
+                                .saturating_sub(LINK_LOG_INTERVAL)
+                                .as_micros() as u64
+                        });
+                        last_link_tick = Some(now);
+                        link_sampler.sample(
+                            &link_node.take_link_telemetry(),
+                            late_us,
+                            |peer_id| net_shared.clipboard.try_peer_bulk_tx_bytes(peer_id),
+                            |sample| net_shared.link_log.record(sample),
+                        );
+                    }
                 }
             }
         });
@@ -2642,6 +2746,7 @@ async fn permission_and_safety_loop(
         availability::set_block(&shared, InputBlock::Permission, !perms.accessibility);
         availability::set_block(&shared, InputBlock::Injection, !shared.inject.input_ready());
         availability::tick(&shared);
+        sync_pointer_overlay(&shared);
         if shared.capture_active.load(Ordering::Acquire) {
             let cap_healthy = shared
                 .capture
@@ -3589,6 +3694,9 @@ fn handle_net_event(shared: &Arc<SharedEngine>, event: NetEvent) {
         NetEvent::PeerLinkReplaced { host_id } => handle_peer_link_replaced(shared, host_id),
         NetEvent::SpaceStateUpdated(new_state) => handle_space_state_updated(shared, new_state),
         NetEvent::RemovedFromSpace(_) => handle_removed_from_space(shared),
+        // A saved address that does not answer is retried quietly: the peer list already shows
+        // that computer as offline. "Connect by IP" reports its own failure as the call's result.
+        NetEvent::DialError { unreachable: true, .. } => {}
         NetEvent::DialError { host_id, error, .. } => {
             if let Some((local, remote)) = parse_version_mismatch(&error) {
                 report_version_mismatch(shared, local, remote, host_id);
@@ -4516,6 +4624,7 @@ pub fn snapshot_from_config(config_dir: &Path) -> Result<Snapshot> {
         hints: seam_net::detect_network_hints(),
         joins_closed_by_removal,
         audio_redirected_by: None,
+        network_error: None,
         audio: AudioSnapshot {
             output_host: audio_output_host,
             send_enabled: audio_send_enabled,

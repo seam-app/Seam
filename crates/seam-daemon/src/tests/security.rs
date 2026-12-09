@@ -3,7 +3,7 @@ use crate::config::Config;
 use seam_net::JoinError;
 
 #[test]
-fn removed_member_closes_joins_and_cannot_rejoin_until_explicitly_readmitted() {
+fn removed_member_closes_joins_and_cannot_rejoin_until_joins_are_reopened() {
     let owner_id = Uuid::from_u128(701);
     let member_id = Uuid::from_u128(702);
     let owner_dir = temp_config_dir("sec01-owner");
@@ -46,22 +46,18 @@ fn removed_member_closes_joins_and_cannot_rejoin_until_explicitly_readmitted() {
     let err = member.join_space_at(&code, None, &[owner_addr]).unwrap_err();
     assert_eq!(err, JoinError::JoinsClosed);
 
-    // 2. Even after owner re-opens joins, removed member's static key is still refused.
-    owner.set_allow_joins(true).unwrap();
-    assert!(!owner.snapshot().joins_closed_by_removal);
-    let err2 = member.join_space_at(&code, None, &[owner_addr]).unwrap_err();
-    assert_eq!(
-        err2,
-        JoinError::JoinsClosed,
-        "revoked static key must be refused even when joins are reopened"
-    );
-
-    // 3. Owner explicitly re-admits the removed static key -> member can join again.
+    // 2. The removed key stays on the owner's denylist for as long as joins are closed.
     let cfg = Config::load_or_create(&owner_dir, None, None).unwrap();
     assert_eq!(cfg.revoked_static_pubs.len(), 1);
-    owner
-        .allow_removed_static_key(&cfg.revoked_static_pubs[0])
-        .unwrap();
+    let err2 = member.join_space_at(&code, None, &[owner_addr]).unwrap_err();
+    assert_eq!(err2, JoinError::JoinsClosed);
+
+    // 3. Turning "Allow new computers" on again is the owner's re-admission: the denylist is
+    //    cleared and the removed computer can join with the join code.
+    owner.set_allow_joins(true).unwrap();
+    assert!(!owner.snapshot().joins_closed_by_removal);
+    let cfg = Config::load_or_create(&owner_dir, None, None).unwrap();
+    assert!(cfg.revoked_static_pubs.is_empty());
     member.join_space_at(&code, None, &[owner_addr]).unwrap();
     assert!(wait_until(wait, || {
         owner.snapshot().peers.iter().any(|p| p.id == member_id && p.online)

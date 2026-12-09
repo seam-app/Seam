@@ -159,3 +159,55 @@ fn weak_link_reporting_profiles() {
         }
     }
 }
+
+#[test]
+fn peer_link_metrics_tracks_rtt_window_and_resets_peaks() {
+    use super::PeerLinkPeaks;
+
+    let metrics = super::PeerLinkMetrics::new();
+    assert_eq!(metrics.take_rtt_window(), (0, 0, 0, 0));
+    assert_eq!(metrics.take_peaks(), PeerLinkPeaks::default());
+
+    metrics.record_rtt_us(2_000);
+    metrics.record_rtt_us(500);
+    metrics.record_rtt_us(4_500);
+    assert_eq!(metrics.take_rtt_window(), (3, 500, 7_000, 4_500));
+    assert_eq!(metrics.take_rtt_window(), (0, 0, 0, 0));
+
+    metrics.record_tcp_tx(120);
+    metrics.record_tcp_tx(80);
+    metrics.record_tcp_rx();
+    metrics.record_tx_drop();
+    metrics.record_motion_gap_us(3_000);
+    metrics.record_motion_gap_us(9_500);
+    metrics.record_motion_gap_us(4_000);
+    // The peer's connection clock may be ahead of ours, so offsets can be negative.
+    metrics.record_keepalive_offset_us(-1_200);
+    metrics.record_keepalive_offset_us(85_000);
+    metrics.record_keepalive_offset_us(300);
+    metrics.record_net_wake_late_us(15_600);
+    metrics.record_udp_queue_wait_us(750);
+    metrics.record_udp_queue_wait_us(12_400);
+    metrics.record_tcp_queue_wait_us(40);
+    metrics.record_tcp_write_us(3_100);
+    metrics.record_tcp_write_us(90);
+
+    assert_eq!(metrics.tcp_counters(), (2, 1, 200));
+    assert_eq!(metrics.tx_drops_total(), 1);
+    assert_eq!(
+        metrics.take_peaks(),
+        PeerLinkPeaks {
+            motion_gap_max_us: 9_500,
+            keepalive_samples: 3,
+            keepalive_offset_min_us: -1_200,
+            keepalive_offset_max_us: 85_000,
+            net_wake_late_max_us: 15_600,
+            udp_queue_max_us: 12_400,
+            tcp_queue_max_us: 40,
+            tcp_write_max_us: 3_100,
+        }
+    );
+    // Peaks cover one interval only; totals stay.
+    assert_eq!(metrics.take_peaks(), PeerLinkPeaks::default());
+    assert_eq!(metrics.tx_drops_total(), 1);
+}

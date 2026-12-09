@@ -1129,3 +1129,58 @@ fn unavailable_native_promises_fetch_real_paths_and_replaced_sources_fail() {
     assert!(rig.mock_b.clipboard().wait_for_writes(Duration::from_secs(5), |w| !w.is_empty()));
     assert_eq!(fs::read(rig.dl_b.join("fallback.bin")).unwrap(), b"fallback contents");
 }
+
+#[test]
+fn copying_files_over_the_local_limit_reports_one_error_without_names() {
+    let _guard = FILE_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // A's own Max file size is 1 MB.
+    let rig = TwoEngineRig::start("cap-send", true, true, 1, 2048);
+    let src_root = temp_dir("oversized-local");
+    let big = src_root.join("secret-report.bin");
+    fs::write(&big, vec![0x55u8; 2 * 1024 * 1024]).unwrap();
+
+    let mut events = rig.engine_a.subscribe();
+    let errors = |events: &mut tokio::sync::broadcast::Receiver<seam_daemon::EngineEvent>| {
+        let mut found = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let seam_daemon::EngineEvent::Error(message) = event {
+                found.push(message);
+            }
+        }
+        found
+    };
+
+    rig.mock_a.clipboard().set_external(ClipboardContent::Files {
+        paths: vec![big.clone()],
+    });
+    // The OS often reports one copy several times.
+    rig.mock_a.clipboard().trigger_spurious_change();
+    rig.mock_a.clipboard().trigger_spurious_change();
+
+    let found = errors(&mut events);
+    assert_eq!(found.len(), 1, "one copy must raise one error, got {found:?}");
+    assert!(found[0].contains("Max file size"), "{found:?}");
+    assert!(found[0].contains("1 MB"), "{found:?}");
+    assert!(!found[0].contains("secret-report"), "{found:?}");
+    assert!(rig.engine_a.snapshot().transfers.is_empty());
+
+    // Copying the same files again is a new attempt and is reported again.
+    rig.mock_a.clipboard().set_external(ClipboardContent::Text {
+        plain: "between".into(),
+        html: None,
+    });
+    rig.mock_a.clipboard().set_external(ClipboardContent::Files {
+        paths: vec![big],
+    });
+    assert_eq!(errors(&mut events).len(), 1);
+
+    // A file that cannot be read is reported too, again without its name.
+    rig.mock_a.clipboard().set_external(ClipboardContent::Files {
+        paths: vec![src_root.join("secret-missing.bin")],
+    });
+    let found = errors(&mut events);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(!found[0].contains("secret-missing"), "{found:?}");
+
+    let _ = fs::remove_dir_all(&src_root);
+}

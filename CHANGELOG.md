@@ -2,6 +2,20 @@
 
 All computers in a Space should run the same version. A different protocol number means they must.
 
+## 0.8.1 (2026-12-09, protocol 8)
+Works together with 0.8.0: computers can update one at a time.
+- Audio: when the connection stalls again and again, playback keeps a larger reserve so the sound breaks up less. The reserve is released as soon as the connection is steady, and nothing changes on a healthy network.
+- Windows: the pointer is now visible on a computer that has no mouse of its own while another computer controls it.
+- Link diagnostics in `link-quality.tsv`: numbers only, to find out whether a stall came from the network or from one of the computers.
+- Clipboard: what you copy on a computer after Seam was restarted there arrives on the others again. Before, it was ignored until another computer copied something.
+- A removed computer can join the Space again once the owner turns "Allow new computers" back on. While it is off, removed computers stay blocked.
+- No more repeated "connect failed" messages while another computer is off or asleep.
+- "Leave space" asks for a second click, with a clearer warning for the owner.
+- Copying files that are larger than "Max file size", too many, or unreadable now shows a message instead of doing nothing.
+- If Seam cannot start its network, the window says so. A Space that could not be created or joined is no longer kept.
+- A damaged settings file now gives an error message with the file's location instead of Seam closing silently. Seam does not change the file.
+- "Connect by IP" shows why it failed. Ctrl+Z and Ctrl+S no longer act on the layout while you type in a text field. An empty file is shown as 0 KB.
+
 ## 0.8.0 (2026-12-08, protocol 8)
 Every computer in the Space must update to 0.8.0: it does not connect to older versions.
 

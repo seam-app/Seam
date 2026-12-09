@@ -6,6 +6,7 @@ pub mod audio;
 pub mod clipboard;
 pub mod config;
 pub mod engine;
+pub(crate) mod link_diagnostics;
 pub mod mock;
 pub mod space;
 pub mod types;
@@ -15,7 +16,8 @@ pub use clipboard::{
     ClipboardManager, TransferTracker, FINISHED_TRANSFER_RETENTION, PROGRESS_EVENT_MIN_INTERVAL,
 };
 pub use config::{
-    current_os, default_config_dir, default_host_name, Config, KnownPeer, Options, SpaceConfig,
+    current_os, default_config_dir, default_host_name, Config, ConfigDamaged, KnownPeer, Options,
+    SpaceConfig,
     DEFAULT_CORNER_DEADZONE, DEFAULT_EMERGENCY_HOTKEY,
 };
 pub use engine::{snapshot_from_config, Engine, EngineStartOptions, PlatformBackend};
@@ -3149,9 +3151,111 @@ mod tests {
         assert_eq!(msg, protocol_version_mismatch_message(PROTOCOL_VERSION, 5));
     }
 
+    #[test]
+    fn connected_engines_write_numeric_link_quality_log() {
+        let dir_a = temp_config_dir("link-log-a");
+        let dir_b = temp_config_dir("link-log-b");
+
+        let id_a = Uuid::from_u128(0xAA01);
+        let id_b = Uuid::from_u128(0xBB02);
+
+        let (_mock_a, backend_a) = MockPlatform::with_os(Os::Windows, vec![display(1, 1920, 1080)]);
+        let (_mock_b, backend_b) = MockPlatform::with_os(Os::MacOs, vec![display(2, 1440, 900)]);
+
+        let engine_a = Engine::start_with_backend(
+            dir_a.clone(),
+            backend_a,
+            loopback_start_opts(id_a, "SecretHostAlpha"),
+        )
+        .unwrap();
+        let engine_b = Engine::start_with_backend(
+            dir_b.clone(),
+            backend_b,
+            loopback_start_opts(id_b, "SecretHostBeta"),
+        )
+        .unwrap();
+
+        let log_a = dir_a.join(crate::link_diagnostics::FILE_NAME);
+        let log_b = dir_b.join(crate::link_diagnostics::FILE_NAME);
+        assert!(!log_a.exists());
+        assert!(!log_b.exists());
+
+        let code = engine_a.create_space("Desk", None).unwrap();
+        engine_b
+            .join_space_at(&code, None, &[engine_a.listen_addr().unwrap()])
+            .unwrap();
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            engine_a.snapshot().peers.iter().any(|p| p.id == id_b && p.online)
+                && engine_b.snapshot().peers.iter().any(|p| p.id == id_a && p.online)
+        }));
+
+        // Wait for a row of a link that is confirmed on UDP and measured in both directions.
+        let header = crate::link_diagnostics::header();
+        let expected_header = header.trim_end();
+        let expected_cols = crate::link_diagnostics::COLUMNS.len();
+        let col = |name: &str| {
+            crate::link_diagnostics::COLUMNS
+                .iter()
+                .position(|c| *c == name)
+                .unwrap()
+        };
+        for log in [&log_a, &log_b] {
+            assert!(
+                wait_until(Duration::from_secs(8), || {
+                    let Ok(content) = std::fs::read_to_string(log) else {
+                        return false;
+                    };
+                    content.lines().skip(1).any(|line| {
+                        let cols: Vec<i64> =
+                            line.split('\t').filter_map(|f| f.parse().ok()).collect();
+                        cols.len() == expected_cols
+                            && cols[col("transport")] == 1
+                            && cols[col("rtt_n")] > 0
+                            && cols[col("rtt_min_us")] > 0
+                            && cols[col("rtt_min_us")] <= cols[col("rtt_avg_us")]
+                            && cols[col("rtt_avg_us")] <= cols[col("rtt_max_us")]
+                            && cols[col("ka_n")] > 0
+                            && cols[col("ka_off_min_us")] <= cols[col("ka_off_max_us")]
+                            && cols[col("tx_pkts")] > 0
+                            && cols[col("rx_pkts")] > 0
+                            && cols[col("tx_input_bytes")] > 0
+                            && cols[col("tx_ctrl_bytes")] > 0
+                            && cols[col("rx_udp_bytes")] > 0
+                    })
+                }),
+                "no complete link-quality row: {:?}",
+                std::fs::read_to_string(log)
+            );
+        }
+
+        engine_b.shutdown();
+        engine_a.shutdown();
+
+        let content = std::fs::read_to_string(&log_a).unwrap();
+        assert!(!content.contains("SecretHost"));
+        assert!(!content.contains("127.0.0.1"));
+        assert!(!content.contains(&id_a.to_string()));
+        assert!(!content.contains(&id_b.to_string()));
+        let mut lines = content.lines();
+        assert_eq!(lines.next(), Some(expected_header));
+        for row in lines {
+            let cols: Vec<&str> = row.split('\t').collect();
+            assert_eq!(cols.len(), expected_cols);
+            for field in cols {
+                assert!(field.parse::<i64>().is_ok(), "non-numeric field: {field:?}");
+            }
+        }
+
+        std::fs::remove_dir_all(&dir_a).unwrap();
+        std::fs::remove_dir_all(&dir_b).unwrap();
+    }
+
     mod combine_focus;
     mod layout_profiles;
+    mod pointer_overlay;
     mod reliable_input;
+    mod review_fixes;
     mod security;
     mod sleep;
 }

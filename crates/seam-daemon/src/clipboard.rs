@@ -166,6 +166,11 @@ impl TransferTracker {
         }
     }
 
+    /// Show a clipboard problem to the user that has no transfer row to carry it.
+    fn report_error(&self, message: String) {
+        let _ = self.events_tx.send(EngineEvent::Error(message));
+    }
+
     /// Record a new transfer starting in `state` (`Queued` or `Active`) and immediately notify
     /// subscribers.
     pub fn insert(
@@ -427,6 +432,9 @@ struct ClipboardState {
     /// Fingerprint of the most recently accepted local clipboard change (prevents spurious OS
     /// change events from bumping `lamport_seq` or re-broadcasting identical content).
     last_local_content_id: Option<ContentId>,
+    /// Paths of the last local file copy that could not be offered, so repeated change
+    /// notifications for the same copy raise one error.
+    rejected_file_paths: Option<Vec<PathBuf>>,
     /// Per-peer last content ID successfully delivered to or received from that peer.
     /// Persists across brief disconnects so identical content is never re-pushed.
     peer_delivered: HashMap<HostId, ContentId>,
@@ -557,6 +565,7 @@ impl ClipboardManager {
                 local_content: None,
                 suppressed_content_ids: HashSet::new(),
                 last_local_content_id: None,
+                rejected_file_paths: None,
                 peer_delivered: HashMap::new(),
                 peer_failures: HashMap::new(),
                 active_outbound: HashMap::new(),
@@ -587,6 +596,17 @@ impl ClipboardManager {
                 bulk.notify_input_activity();
             }
         }
+    }
+
+    /// Cumulative outbound bulk wire bytes sent to `peer_id`, for the link diagnostics log.
+    /// Never waits: `None` when the clipboard state is busy, so the caller keeps its last value.
+    pub(crate) fn try_peer_bulk_tx_bytes(&self, peer_id: HostId) -> Option<u64> {
+        let st = match self.state.try_lock() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(st.bulk.as_ref().map_or(0, |b| b.peer_tx_bytes(peer_id)))
     }
 
     /// Start the OS clipboard watcher (best-effort; errors are logged and non-fatal).
@@ -806,13 +826,20 @@ impl ClipboardManager {
                     &DaemonBulkHandler::inbound_ui_id(peer_id, remote.transfer_id),
                     TransferState::SourceOffline,
                 );
-                if st
-                    .latest_offer
-                    .as_ref()
-                    .is_some_and(|m| m.origin == peer_id)
-                {
-                    st.latest_offer = None;
-                }
+            }
+            // The peer may come back restarted, with its sequence counter at zero again. Its last
+            // offer is gone with it, so it must not outrank what the peer copies next. With no
+            // current offer left there is no order to protect either. Our own counter keeps its
+            // height, and a connected origin re-announces its offer to the returning peer.
+            if st
+                .latest_offer
+                .as_ref()
+                .is_some_and(|m| m.origin == peer_id)
+            {
+                st.latest_offer = None;
+            }
+            if st.latest_offer.is_none() {
+                st.last_applied_seq = 0;
             }
             st.cancelled_inbound.remove(&peer_id);
             st.bulk.clone()
@@ -1398,6 +1425,10 @@ impl ClipboardManager {
             Ok(Some(c)) => c,
             Ok(None) => {
                 self.withdraw_local_files();
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .rejected_file_paths = None;
                 return;
             }
             Err(err) => {
@@ -1410,14 +1441,31 @@ impl ClipboardManager {
             match LocalFiles::snapshot(paths, max_file_bytes) {
                 Ok(files) => Some(files),
                 Err(reason) => {
-                    tracing::debug!(%reason, "skipping clipboard file offer");
+                    // `reason` can contain file paths. Only the classified message is logged
+                    // and shown.
+                    let message = file_offer_error_message(&reason, max_file_bytes);
+                    tracing::debug!(%message, "skipping clipboard file offer");
                     self.withdraw_local_files();
+                    // The OS can report one copy several times: tell the user once per copy.
+                    let first = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let first = st.rejected_file_paths.as_ref() != Some(paths);
+                        st.rejected_file_paths = Some(paths.clone());
+                        first
+                    };
+                    if first {
+                        self.transfers.report_error(message);
+                    }
                     return;
                 }
             }
         } else {
             None
         };
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rejected_file_paths = None;
         let Some((kind, summary_name, total_bytes, file_count, content_id)) =
             summarize_and_fingerprint(&content, files.as_ref())
         else {
@@ -1732,6 +1780,26 @@ fn summarize_and_fingerprint(
     }
 }
 
+/// Turn a [`collect_outbound_files`] failure into a short message for the user. The raw reason
+/// may name files, so it is never shown or logged.
+fn file_offer_error_message(reason: &str, max_file_bytes: u64) -> String {
+    if reason.contains("exceeds max") || reason.contains("size overflow") {
+        let mb = max_file_bytes / (1024 * 1024);
+        let limit = if mb >= 1024 && mb.is_multiple_of(1024) {
+            format!("{} GB", mb / 1024)
+        } else {
+            format!("{mb} MB")
+        };
+        format!("Copied files are larger than Max file size ({limit})")
+    } else if reason.contains("file count exceeds") {
+        format!("Too many files copied to share (limit {MAX_BULK_FILES_PER_TRANSFER})")
+    } else if reason.contains("no regular files") {
+        "Nothing in the copied files can be shared".to_string()
+    } else {
+        "Copied files can't be read, so they are not shared".to_string()
+    }
+}
+
 /// Walk `paths` (regular files and directories, ignoring symlinks) into relative [`OutboundFileSpec`]
 /// entries while enforcing `max_file_bytes` and [`MAX_BULK_FILES_PER_TRANSFER`].
 pub fn collect_outbound_files(
@@ -1746,7 +1814,7 @@ pub fn collect_outbound_files(
         let meta = fs::symlink_metadata(path)
             .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
-            tracing::debug!(path = %path.display(), "skipping symlink in clipboard files");
+            tracing::debug!("skipping symlink in clipboard files");
             continue;
         }
         let raw_name = path
@@ -3368,6 +3436,103 @@ mod tests {
         assert_eq!(
             mgr.state.lock().unwrap().lamport_seq,
             MAX_OFFERS_PER_WINDOW as u64 + 1
+        );
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&downloads);
+    }
+    #[test]
+    fn restarted_peer_with_reset_seq_is_accepted_after_disconnect() {
+        use seam_clipboard::MockClipboard;
+        let local_id = Uuid::from_u128(0xE1);
+        let peer_b = Uuid::from_u128(0xE2);
+        let peer_c = Uuid::from_u128(0xE3);
+        let mock = Arc::new(MockClipboard::new());
+        let (events_tx, _) = broadcast::channel(64);
+        let downloads = std::env::temp_dir().join(format!("seam-cb-restart-{}", Uuid::new_v4()));
+        let mgr = ClipboardManager::new(
+            local_id,
+            mock.clone(),
+            Some(downloads.clone()),
+            true,
+            100,
+            events_tx,
+        );
+        let handler = DaemonBulkHandler {
+            backend: Arc::clone(&mgr.backend),
+            state: Arc::clone(&mgr.state),
+            transfers: Arc::clone(&mgr.transfers),
+            active_inbound_bytes: Arc::clone(&mgr.active_inbound_bytes),
+            has_pending_local_offer: Arc::clone(&mgr.has_pending_local_offer),
+        };
+        let offer = |from: HostId, seq: u64| {
+            Message::ClipboardOffer(ClipboardMeta {
+                seq,
+                origin: from,
+                kind: ClipboardKind::Text,
+                summary_name: "text".into(),
+                total_bytes: 4,
+                file_count: 1,
+            })
+        };
+        let text = |s: &str| ClipboardContent::Text {
+            plain: s.into(),
+            html: None,
+        };
+
+        // B copies and the content arrives here.
+        mgr.on_message(peer_b, offer(peer_b, 5));
+        handler.on_inline_text(peer_b, 1, 5, "old".into(), None);
+        assert_eq!(mock.current(), Some(text("old")));
+
+        // B restarts: its counter starts again from zero.
+        mgr.on_peer_disconnected(peer_b);
+        mgr.on_message(peer_b, offer(peer_b, 1));
+        assert_eq!(
+            mgr.state.lock().unwrap().latest_offer.as_ref().map(|m| (m.seq, m.origin)),
+            Some((1, peer_b)),
+            "the first offer of a restarted peer must replace its stale one"
+        );
+        handler.on_inline_text(peer_b, 1, 1, "new".into(), None);
+        assert_eq!(mock.current(), Some(text("new")));
+        // Our own counter keeps its height, so the next local copy still wins everywhere.
+        assert_eq!(mgr.state.lock().unwrap().lamport_seq, 5);
+
+        // A restarted peer's file offer is accepted too.
+        mgr.on_peer_disconnected(peer_b);
+        mgr.on_message(
+            peer_b,
+            Message::ClipboardFileOffer {
+                meta: ClipboardMeta {
+                    seq: 1,
+                    origin: peer_b,
+                    kind: ClipboardKind::Files,
+                    summary_name: "a.txt".into(),
+                    total_bytes: 3,
+                    file_count: 1,
+                },
+                content_id: [7u8; 32],
+                transfer_id: 1,
+                offset: 0,
+                last: true,
+                entries: vec![seam_proto::PromisedEntry {
+                    rel_path: "a.txt".into(),
+                    is_dir: false,
+                    size: 3,
+                    modified_ms: 0,
+                }],
+            },
+        );
+        assert!(mgr.state.lock().unwrap().remote_files.is_some());
+
+        // Three computers: C's newer offer stays current when B goes away, and B's low counter
+        // does not displace it (C re-announces its offer to B, which lifts B's counter).
+        mgr.on_message(peer_c, offer(peer_c, 9));
+        mgr.on_peer_disconnected(peer_b);
+        mgr.on_message(peer_b, offer(peer_b, 2));
+        assert_eq!(
+            mgr.state.lock().unwrap().latest_offer.as_ref().map(|m| (m.seq, m.origin)),
+            Some((9, peer_c))
         );
 
         mgr.shutdown();

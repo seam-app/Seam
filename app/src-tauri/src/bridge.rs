@@ -481,7 +481,12 @@ mod backend {
             let dir = std::env::var_os("SEAM_DEBUG_CONFIG_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or(dir);
-            Engine::start(dir).map(Self).map_err(|e| e.to_string())
+            Engine::start(dir).map(Self).map_err(|e| {
+                match e.downcast_ref::<seam_daemon::ConfigDamaged>() {
+                    Some(damaged) => damaged.user_message(),
+                    None => format!("Seam could not start.\n\n{e:#}"),
+                }
+            })
         }
 
         pub fn listen(&self, app: AppHandle, mut changed: impl FnMut(Option<String>) + Send + 'static) {

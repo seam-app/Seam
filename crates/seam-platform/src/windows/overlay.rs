@@ -1,0 +1,860 @@
+//! Pointer overlay: draws the cursor on a Windows computer that has no pointing device.
+//!
+//! Windows does not draw the pointer when no mouse is attached, and injected `SendInput` motion
+//! does not bring it back: the cursor moves, hover and clicks work, but nothing is painted. While
+//! this computer holds the Space cursor ([`crate::Inject::set_pointer_overlay_armed`]) a dedicated
+//! `seam-pointer-overlay` thread watches the OS cursor state and, only when the OS itself is not
+//! drawing the pointer for that reason, paints the current cursor image in a small topmost
+//! layered window that follows the cursor.
+//!
+//! Safety properties:
+//! - No system setting is touched (no Mouse Keys, no `ShowCursor`, no system cursor change). The
+//!   window belongs to this process, so Windows removes it when the process ends for any reason.
+//! - The window is `WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE`: hit-testing passes
+//!   through it, so it cannot take clicks, focus or `WM_SETCURSOR`.
+//! - Nothing runs on the hook or inject threads. Arming is one atomic store and one posted
+//!   message; the thread sleeps without a timeout while disarmed.
+//!
+//! The decision logic ([`OverlayLogic`]) and the image conversion ([`compose_premultiplied`]) are
+//! pure and unit-tested. The Win32 window and drawing code below them is only type-checked and
+//! needs a hardware check on a computer without a mouse.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetObjectW,
+    SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, GetCursorInfo,
+    GetIconInfo, GetSystemMetrics, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    PostThreadMessageW, RegisterClassW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CURSORINFO,
+    CURSOR_SHOWING, CURSOR_SUPPRESSED, DI_NORMAL, HCURSOR, HICON, HTTRANSPARENT, HWND_TOPMOST,
+    ICONINFO, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_MOUSEPRESENT,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP,
+    WM_NCHITTEST, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+// ---------------------------------------------------------------------------
+// Pure decision logic
+// ---------------------------------------------------------------------------
+
+/// How long the fallback arrow stays after the last motion when the OS reports no cursor image
+/// (an application may have hidden the pointer on purpose, for example a video player).
+const NO_IMAGE_LINGER: Duration = Duration::from_secs(3);
+/// Poll period while the overlay is drawn and the pointer moved recently.
+const WAIT_DRAWING: Duration = Duration::from_millis(4);
+/// Poll period while the overlay is drawn but the pointer has been still.
+const WAIT_DRAWING_IDLE: Duration = Duration::from_millis(33);
+/// The pointer counts as moving for this long after the last position change.
+const MOVING_WINDOW: Duration = Duration::from_millis(500);
+/// Poll period while armed but the OS draws its own pointer (watching for an unplugged mouse).
+const WAIT_ARMED: Duration = Duration::from_millis(500);
+/// Largest cursor edge (physical pixels) the overlay will draw.
+const MAX_CURSOR_EDGE: i32 = 256;
+
+/// `SEAM_CURSOR_OVERLAY` override for diagnosing hardware that reports its state differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlayMode {
+    /// Draw only when the OS hides the pointer because no pointing device is present.
+    Auto,
+    /// Never draw (`SEAM_CURSOR_OVERLAY=off`).
+    Off,
+    /// Draw whenever the OS is not drawing the pointer (`SEAM_CURSOR_OVERLAY=force`).
+    Force,
+}
+
+impl OverlayMode {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("off" | "0") => Self::Off,
+            Some("force") => Self::Force,
+            _ => Self::Auto,
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(std::env::var("SEAM_CURSOR_OVERLAY").ok().as_deref())
+    }
+}
+
+/// One reading of the OS cursor state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CursorSample {
+    /// `CURSOR_SHOWING`: the OS is drawing the pointer itself.
+    pub showing: bool,
+    /// `CURSOR_SUPPRESSED`: the OS withholds the pointer because of the input device in use.
+    pub suppressed: bool,
+    /// `GetSystemMetrics(SM_MOUSEPRESENT) != 0`.
+    pub mouse_present: bool,
+    /// Raw `HCURSOR` of the current cursor image, `0` when the OS reports none.
+    pub cursor: isize,
+    /// Cursor position in physical virtual-desktop pixels.
+    pub x: i32,
+    pub y: i32,
+}
+
+/// What the overlay window should do after a reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Draw {
+    Hidden,
+    /// Draw `cursor` (`0` = fallback arrow) with its hot spot at `(x, y)`.
+    At { x: i32, y: i32, cursor: isize },
+}
+
+/// `true` when the OS is not drawing the pointer for a reason Seam should compensate for.
+///
+/// A pointer hidden by an application on a computer that has a mouse (`showing == false`, not
+/// mouse present, suppressed after touch or pen input or not) is left alone.
+pub(crate) fn os_withholds_pointer(mode: OverlayMode, s: &CursorSample) -> bool {
+    match mode {
+        OverlayMode::Off => false,
+        OverlayMode::Force => !s.showing,
+        // `CURSOR_SUPPRESSED` is Windows hiding the pointer on purpose after touch or pen
+        // input on a computer that has a mouse, so it is never a reason to draw.
+        OverlayMode::Auto => !s.showing && !s.mouse_present,
+    }
+}
+
+/// Decides when the overlay is drawn. No OS calls: fed with readings and a clock.
+#[derive(Debug)]
+pub(crate) struct OverlayLogic {
+    mode: OverlayMode,
+    last_pos: Option<(i32, i32)>,
+    last_move: Option<Instant>,
+}
+
+impl OverlayLogic {
+    pub(crate) fn new(mode: OverlayMode) -> Self {
+        Self {
+            mode,
+            last_pos: None,
+            last_move: None,
+        }
+    }
+
+    /// `sample` is `None` when disarmed or when the OS refused the reading (secure desktop).
+    pub(crate) fn step(&mut self, armed: bool, sample: Option<CursorSample>, now: Instant) -> Draw {
+        let Some(s) = sample.filter(|s| armed && os_withholds_pointer(self.mode, s)) else {
+            self.last_pos = None;
+            self.last_move = None;
+            return Draw::Hidden;
+        };
+        if self.last_pos != Some((s.x, s.y)) {
+            // The first reading after the pointer became invisible counts as motion.
+            self.last_pos = Some((s.x, s.y));
+            self.last_move = Some(now);
+        }
+        let still_for = self
+            .last_move
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        if s.cursor == 0 && still_for > NO_IMAGE_LINGER {
+            return Draw::Hidden;
+        }
+        Draw::At {
+            x: s.x,
+            y: s.y,
+            cursor: s.cursor,
+        }
+    }
+
+    /// How long the thread may sleep before the next reading. `None`: until the next message.
+    pub(crate) fn next_wait(&self, armed: bool, draw: Draw, now: Instant) -> Option<Duration> {
+        if !armed {
+            return None;
+        }
+        // `last_pos` is set exactly while the OS withholds the pointer.
+        if self.last_pos.is_none() {
+            return Some(WAIT_ARMED);
+        }
+        let moving = self
+            .last_move
+            .is_some_and(|t| now.saturating_duration_since(t) < MOVING_WINDOW);
+        Some(match draw {
+            Draw::At { .. } if moving => WAIT_DRAWING,
+            _ => WAIT_DRAWING_IDLE,
+        })
+    }
+}
+
+/// Build premultiplied BGRA pixels from the same cursor drawn on black and on white.
+///
+/// This recovers per-pixel alpha for every kind of cursor: 32-bit cursors with an alpha channel,
+/// colour cursors with an AND mask, and monochrome cursors. Pixels that invert the screen (drawn
+/// lighter on black than on white, like the classic text I-beam) cannot be reproduced in a layered
+/// window and become opaque mid-grey, which stays visible on light and dark backgrounds.
+pub(crate) fn compose_premultiplied(on_black: &[u32], on_white: &[u32]) -> Vec<u32> {
+    on_black
+        .iter()
+        .zip(on_white)
+        .map(|(&b, &w)| {
+            let ch = |v: u32, shift: u32| ((v >> shift) & 0xFF) as i32;
+            let mut alpha = 0i32;
+            let mut inverting = false;
+            for shift in [0, 8, 16] {
+                let diff = ch(w, shift) - ch(b, shift);
+                if diff < -8 {
+                    inverting = true;
+                }
+                alpha = alpha.max(255 - diff.clamp(0, 255));
+            }
+            if inverting {
+                return 0xFF80_8080;
+            }
+            let a = alpha.clamp(0, 255) as u32;
+            let px = |shift: u32| (((b >> shift) & 0xFF).min(a)) << shift;
+            (a << 24) | px(16) | px(8) | px(0)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Handle used by `WindowsInject`
+// ---------------------------------------------------------------------------
+
+/// Wakes the overlay thread so it re-reads its shared flags.
+const WM_OVERLAY_WAKE: u32 = WM_APP + 21;
+const OVERLAY_CLASS_NAME: PCWSTR = w!("SeamPointerOverlayWindow");
+static REGISTER_OVERLAY_CLASS: Once = Once::new();
+
+struct OverlayShared {
+    armed: AtomicBool,
+    quit: AtomicBool,
+    /// Win32 thread id of the overlay thread once its message queue exists, else `0`.
+    thread_id: AtomicU32,
+}
+
+impl OverlayShared {
+    fn wake(&self, msg: u32) {
+        let tid = self.thread_id.load(Ordering::SeqCst);
+        if tid != 0 {
+            // SAFETY: `PostThreadMessageW` is thread-safe; a stale id only yields an error.
+            let _ = unsafe { PostThreadMessageW(tid, msg, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+/// Owner of the lazily started `seam-pointer-overlay` thread.
+///
+/// The thread and its window are created on the first `set_armed(true)`, so a process that is
+/// never armed (unit tests, a computer that never holds a shared cursor) creates nothing.
+pub(crate) struct PointerOverlay {
+    shared: Arc<OverlayShared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PointerOverlay {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new(OverlayShared {
+                armed: AtomicBool::new(false),
+                quit: AtomicBool::new(false),
+                thread_id: AtomicU32::new(0),
+            }),
+            thread: Mutex::new(None),
+        }
+    }
+
+    /// Non-blocking. Never called per motion event: only when focus, peers or blocks change.
+    pub(crate) fn set_armed(&self, armed: bool) {
+        self.shared.armed.store(armed, Ordering::Release);
+        if armed {
+            let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+            if thread.is_none() {
+                let shared = Arc::clone(&self.shared);
+                *thread = thread::Builder::new()
+                    .name("seam-pointer-overlay".into())
+                    .spawn(move || run_overlay_thread(shared))
+                    .map_err(|err| {
+                        tracing::warn!(error = %err, "failed to start pointer overlay thread");
+                    })
+                    .ok();
+            }
+        }
+        self.shared.wake(WM_OVERLAY_WAKE);
+    }
+}
+
+impl Drop for PointerOverlay {
+    fn drop(&mut self) {
+        self.shared.armed.store(false, Ordering::Release);
+        self.shared.quit.store(true, Ordering::SeqCst);
+        self.shared.wake(WM_QUIT);
+        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win32 window and drawing (type-checked only; needs a hardware check)
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        // Belt and braces next to `WS_EX_TRANSPARENT`: never be the hit-test target.
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    // SAFETY: Standard Win32 default message processing.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn read_cursor_sample() -> Option<CursorSample> {
+    let mut info = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a valid `CURSORINFO` with `cbSize` set.
+    unsafe { GetCursorInfo(&mut info) }.ok()?;
+    Some(CursorSample {
+        showing: info.flags.0 & CURSOR_SHOWING.0 != 0,
+        suppressed: info.flags.0 & CURSOR_SUPPRESSED.0 != 0,
+        // SAFETY: `GetSystemMetrics` takes a plain metric id.
+        mouse_present: unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0,
+        cursor: info.hCursor.0 as isize,
+        x: info.ptScreenPos.x,
+        y: info.ptScreenPos.y,
+    })
+}
+
+/// A 32-bit top-down DIB section selected into its own memory DC.
+struct Canvas {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u32,
+    width: i32,
+    height: i32,
+}
+
+impl Canvas {
+    fn new(width: i32, height: i32) -> Option<Self> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: A memory DC compatible with the screen; released in `Drop`.
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            return None;
+        }
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `info` describes a 32-bit DIB; `bits` receives the pixel pointer owned by the
+        // returned bitmap.
+        let bitmap = unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) };
+        let bitmap = match bitmap {
+            Ok(b) if !bits.is_null() => b,
+            _ => {
+                // SAFETY: `dc` was created above and is not used again.
+                let _ = unsafe { DeleteDC(dc) };
+                return None;
+            }
+        };
+        // SAFETY: Both handles are valid and owned by this canvas.
+        let previous = unsafe { SelectObject(dc, bitmap.into()) };
+        Some(Self {
+            dc,
+            bitmap,
+            previous,
+            bits: bits.cast(),
+            width,
+            height,
+        })
+    }
+
+    fn pixels(&mut self) -> &mut [u32] {
+        // SAFETY: The DIB section holds exactly `width * height` 32-bit pixels and lives as long
+        // as `self.bitmap`.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize) }
+    }
+
+    fn draw_on(&mut self, background: u32, cursor: HCURSOR) -> Option<Vec<u32>> {
+        self.pixels().fill(background);
+        // SAFETY: `self.dc` holds our DIB; `cursor` is a cursor handle reported by the OS. A stale
+        // handle makes the call fail, which we report as `None`.
+        unsafe {
+            DrawIconEx(
+                self.dc,
+                0,
+                0,
+                HICON(cursor.0),
+                self.width,
+                self.height,
+                0,
+                None,
+                DI_NORMAL,
+            )
+        }
+        .ok()?;
+        // SAFETY: Plain flush of this thread's batched GDI calls before the DIB bits are read.
+        let _ = unsafe { GdiFlush() };
+        Some(self.pixels().to_vec())
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        // SAFETY: Restores the DC's original bitmap, then frees the objects this canvas created.
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Size and hot spot of a cursor, in physical pixels.
+fn cursor_metrics(cursor: HCURSOR) -> Option<(i32, i32, i32, i32)> {
+    let mut info = ICONINFO::default();
+    // SAFETY: `info` is a valid out structure; the two bitmaps it returns are freed below.
+    unsafe { GetIconInfo(HICON(cursor.0), &mut info) }.ok()?;
+    let mut mask = BITMAP::default();
+    // SAFETY: `mask` is a valid `BITMAP` buffer of the size passed.
+    let got = unsafe {
+        GetObjectW(
+            info.hbmMask.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&mut mask as *mut BITMAP).cast()),
+        )
+    };
+    let monochrome = info.hbmColor.is_invalid();
+    // SAFETY: `GetIconInfo` transfers ownership of both bitmaps to the caller.
+    unsafe {
+        let _ = DeleteObject(info.hbmMask.into());
+        if !monochrome {
+            let _ = DeleteObject(info.hbmColor.into());
+        }
+    }
+    if got == 0 {
+        return None;
+    }
+    // A monochrome cursor stores its AND and XOR masks stacked in one bitmap.
+    let height = if monochrome { mask.bmHeight / 2 } else { mask.bmHeight };
+    let (w, h) = (mask.bmWidth, height);
+    if w <= 0 || h <= 0 || w > MAX_CURSOR_EDGE || h > MAX_CURSOR_EDGE {
+        return None;
+    }
+    Some((w, h, info.xHotspot as i32, info.yHotspot as i32))
+}
+
+struct OverlayWindow {
+    hwnd: HWND,
+    arrow: HCURSOR,
+    visible: bool,
+    /// Cursor handle the window currently shows and its hot spot.
+    shown_cursor: Option<(isize, i32, i32)>,
+    last_origin: Option<(i32, i32)>,
+}
+
+impl OverlayWindow {
+    fn create() -> Option<Self> {
+        // SAFETY: `GetModuleHandleW(None)` returns the current executable module handle.
+        let hinstance = unsafe { GetModuleHandleW(None) }.ok();
+        REGISTER_OVERLAY_CLASS.call_once(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(overlay_wnd_proc),
+                hInstance: hinstance.map(Into::into).unwrap_or_default(),
+                lpszClassName: OVERLAY_CLASS_NAME,
+                ..Default::default()
+            };
+            // SAFETY: `wc` uses a static class name and a valid window procedure.
+            unsafe {
+                RegisterClassW(&wc);
+            }
+        });
+        // SAFETY: Registered class, valid styles; the window starts hidden (no `WS_VISIBLE`).
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOPMOST,
+                OVERLAY_CLASS_NAME,
+                w!("SeamPointerOverlay"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                hinstance.map(Into::into),
+                None,
+            )
+        }
+        .map_err(|err| tracing::warn!(error = %err, "failed to create pointer overlay window"))
+        .ok()?;
+        // SAFETY: Loads the shared system arrow; shared cursors are never destroyed.
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        Some(Self {
+            hwnd,
+            arrow,
+            visible: false,
+            shown_cursor: None,
+            last_origin: None,
+        })
+    }
+
+    fn hide(&mut self) {
+        if self.visible {
+            // SAFETY: `self.hwnd` is our window, owned by this thread.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            self.visible = false;
+            self.last_origin = None;
+        }
+    }
+
+    /// Paint `cursor` into the layered window. Returns its hot spot.
+    fn paint(&mut self, cursor: HCURSOR) -> Option<(i32, i32)> {
+        let (w, h, hot_x, hot_y) = cursor_metrics(cursor)?;
+        let mut canvas = Canvas::new(w, h)?;
+        let on_black = canvas.draw_on(0x0000_0000, cursor)?;
+        let on_white = canvas.draw_on(0x00FF_FFFF, cursor)?;
+        let composed = compose_premultiplied(&on_black, &on_white);
+        if composed.iter().all(|px| px >> 24 == 0) {
+            return None; // Fully transparent image: nothing worth showing.
+        }
+        canvas.pixels().copy_from_slice(&composed);
+
+        let size = SIZE { cx: w, cy: h };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: `self.hwnd` is our layered window; `canvas.dc` holds a premultiplied 32-bit DIB
+        // of `size`; all pointers reference live stack values.
+        unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                None,
+                Some(&size),
+                Some(canvas.dc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+        .ok()?;
+        Some((hot_x, hot_y))
+    }
+
+    fn show_at(&mut self, x: i32, y: i32, cursor: isize) {
+        if self.shown_cursor.map(|(c, _, _)| c) != Some(cursor) {
+            let handle = if cursor == 0 {
+                self.arrow
+            } else {
+                HCURSOR(cursor as *mut c_void)
+            };
+            let hot = self.paint(handle).or_else(|| {
+                // An image the OS would not let us draw: fall back to the arrow.
+                (handle != self.arrow).then(|| self.paint(self.arrow)).flatten()
+            });
+            let Some((hot_x, hot_y)) = hot else {
+                self.shown_cursor = None;
+                self.hide();
+                return;
+            };
+            self.shown_cursor = Some((cursor, hot_x, hot_y));
+        }
+        let Some((_, hot_x, hot_y)) = self.shown_cursor else {
+            return;
+        };
+        let origin = (x.saturating_sub(hot_x), y.saturating_sub(hot_y));
+        if self.visible && self.last_origin == Some(origin) {
+            return;
+        }
+        // SAFETY: `self.hwnd` is our window, owned by this thread. No activation, no resize.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                origin.0,
+                origin.1,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            if !self.visible {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        self.visible = true;
+        self.last_origin = Some(origin);
+    }
+}
+
+impl Drop for OverlayWindow {
+    fn drop(&mut self) {
+        // SAFETY: `self.hwnd` is our window, destroyed on its owning thread.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+fn run_overlay_thread(shared: Arc<OverlayShared>) {
+    let mut msg = MSG::default();
+    // SAFETY: The first message call creates this thread's queue so that `PostThreadMessageW`
+    // can reach it.
+    let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
+    // SAFETY: Plain query of the calling thread's id.
+    // SeqCst with `quit`: either this thread sees the quit flag or `Drop` sees the thread id.
+    shared.thread_id.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+
+    let mut logic = OverlayLogic::new(OverlayMode::from_env());
+    // Created on first need, so an armed computer with a mouse never owns the window.
+    let mut window: Option<OverlayWindow> = None;
+    // One attempt only: a failing create would otherwise retry and log on every pass.
+    let mut window_failed = false;
+    let mut drawing = false;
+
+    'run: loop {
+        // SAFETY: Standard message pump for this thread's queue and window.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                break 'run;
+            }
+            // SAFETY: `msg` was filled by `PeekMessageW`.
+            unsafe {
+                DispatchMessageW(&msg);
+            }
+        }
+        if shared.quit.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let armed = shared.armed.load(Ordering::Acquire);
+        let sample = if armed { read_cursor_sample() } else { None };
+        let now = Instant::now();
+        let draw = logic.step(armed, sample, now);
+
+        let now_drawing = matches!(draw, Draw::At { .. });
+        if now_drawing != drawing {
+            drawing = now_drawing;
+            // Numbers only: no device names or window titles.
+            tracing::info!(
+                drawing,
+                armed,
+                showing = sample.map(|s| s.showing),
+                suppressed = sample.map(|s| s.suppressed),
+                mouse_present = sample.map(|s| s.mouse_present),
+                has_image = sample.map(|s| s.cursor != 0),
+                "pointer overlay state changed"
+            );
+        }
+
+        match draw {
+            Draw::Hidden => {
+                if let Some(win) = window.as_mut() {
+                    win.hide();
+                }
+            }
+            Draw::At { x, y, cursor } => {
+                if window.is_none() && !window_failed {
+                    window = OverlayWindow::create();
+                    window_failed = window.is_none();
+                }
+                if let Some(win) = window.as_mut() {
+                    win.show_at(x, y, cursor);
+                }
+            }
+        }
+
+        let timeout = logic
+            .next_wait(armed, draw, now)
+            .map_or(u32::MAX, |d| d.as_millis() as u32);
+        // SAFETY: No handles; returns on the timeout or as soon as any message is queued.
+        let _ = unsafe { MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    }
+
+    shared.thread_id.store(0, Ordering::Release);
+    drop(window);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(showing: bool, suppressed: bool, mouse_present: bool) -> CursorSample {
+        CursorSample {
+            showing,
+            suppressed,
+            mouse_present,
+            cursor: 0x1234,
+            x: 100,
+            y: 200,
+        }
+    }
+
+    #[test]
+    fn overlay_mode_parses_env_values() {
+        assert_eq!(OverlayMode::parse(None), OverlayMode::Auto);
+        assert_eq!(OverlayMode::parse(Some("")), OverlayMode::Auto);
+        assert_eq!(OverlayMode::parse(Some("auto")), OverlayMode::Auto);
+        assert_eq!(OverlayMode::parse(Some(" off ")), OverlayMode::Off);
+        assert_eq!(OverlayMode::parse(Some("0")), OverlayMode::Off);
+        assert_eq!(OverlayMode::parse(Some("force")), OverlayMode::Force);
+    }
+
+    #[test]
+    fn computer_with_a_mouse_is_never_drawn_over() {
+        let auto = OverlayMode::Auto;
+        // The OS draws the pointer: nothing to do, with or without a mouse.
+        assert!(!os_withholds_pointer(auto, &sample(true, false, true)));
+        assert!(!os_withholds_pointer(auto, &sample(true, false, false)));
+        // An application hid the pointer on a computer that has a mouse: leave it hidden.
+        assert!(!os_withholds_pointer(auto, &sample(false, false, true)));
+    }
+
+    #[test]
+    fn pointer_is_drawn_only_without_a_mouse() {
+        let auto = OverlayMode::Auto;
+        assert!(os_withholds_pointer(auto, &sample(false, false, false)));
+        assert!(os_withholds_pointer(auto, &sample(false, true, false)));
+        // Touch or pen input on a computer with a mouse: Windows hides the pointer on purpose.
+        assert!(!os_withholds_pointer(auto, &sample(false, true, true)));
+        assert_eq!(OverlayMode::parse(Some(" Force ")), OverlayMode::Force);
+        assert_eq!(OverlayMode::parse(Some("Off")), OverlayMode::Off);
+    }
+
+    #[test]
+    fn overrides_force_and_disable() {
+        let hidden_with_mouse = sample(false, false, true);
+        assert!(os_withholds_pointer(OverlayMode::Force, &hidden_with_mouse));
+        assert!(!os_withholds_pointer(OverlayMode::Force, &sample(true, false, false)));
+        assert!(!os_withholds_pointer(OverlayMode::Off, &sample(false, true, false)));
+    }
+
+    #[test]
+    fn draws_only_while_armed_and_hides_on_every_exit() {
+        let mut logic = OverlayLogic::new(OverlayMode::Auto);
+        let t0 = Instant::now();
+        let no_mouse = sample(false, false, false);
+
+        // Disarmed: never drawn, whatever the OS reports; the thread sleeps until a message.
+        assert_eq!(logic.step(false, Some(no_mouse), t0), Draw::Hidden);
+        assert_eq!(logic.next_wait(false, Draw::Hidden, t0), None);
+
+        // Armed on a computer without a mouse: drawn at the cursor with its image.
+        let draw = logic.step(true, Some(no_mouse), t0);
+        assert_eq!(draw, Draw::At { x: 100, y: 200, cursor: 0x1234 });
+        assert_eq!(logic.next_wait(true, draw, t0), Some(WAIT_DRAWING));
+
+        // A mouse is plugged in and the OS draws its own pointer: hidden at once.
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(logic.step(true, Some(sample(true, false, true)), t1), Draw::Hidden);
+        assert_eq!(logic.next_wait(true, Draw::Hidden, t1), Some(WAIT_ARMED));
+
+        // Unplugged again, then the cursor leaves this computer (disarm): hidden.
+        assert!(matches!(logic.step(true, Some(no_mouse), t1), Draw::At { .. }));
+        assert_eq!(logic.step(false, None, t1), Draw::Hidden);
+
+        // The OS refuses the reading (secure desktop): hidden.
+        assert!(matches!(logic.step(true, Some(no_mouse), t1), Draw::At { .. }));
+        assert_eq!(logic.step(true, None, t1), Draw::Hidden);
+    }
+
+    #[test]
+    fn follows_the_cursor_and_slows_down_when_still() {
+        let mut logic = OverlayLogic::new(OverlayMode::Auto);
+        let t0 = Instant::now();
+        let mut s = sample(false, true, false);
+        assert!(matches!(logic.step(true, Some(s), t0), Draw::At { x: 100, y: 200, .. }));
+
+        s.x = 140;
+        s.y = 260;
+        let t1 = t0 + Duration::from_millis(4);
+        let draw = logic.step(true, Some(s), t1);
+        assert_eq!(draw, Draw::At { x: 140, y: 260, cursor: 0x1234 });
+        assert_eq!(logic.next_wait(true, draw, t1), Some(WAIT_DRAWING));
+
+        // Still for a while: keeps drawing (a real image is known) but polls slowly.
+        let t2 = t1 + Duration::from_secs(60);
+        let draw = logic.step(true, Some(s), t2);
+        assert_eq!(draw, Draw::At { x: 140, y: 260, cursor: 0x1234 });
+        assert_eq!(logic.next_wait(true, draw, t2), Some(WAIT_DRAWING_IDLE));
+    }
+
+    #[test]
+    fn fallback_arrow_fades_when_no_image_and_returns_on_motion() {
+        let mut logic = OverlayLogic::new(OverlayMode::Auto);
+        let t0 = Instant::now();
+        let mut s = sample(false, false, false);
+        s.cursor = 0;
+
+        assert_eq!(logic.step(true, Some(s), t0), Draw::At { x: 100, y: 200, cursor: 0 });
+        let t1 = t0 + NO_IMAGE_LINGER;
+        assert!(matches!(logic.step(true, Some(s), t1), Draw::At { .. }));
+
+        let t2 = t1 + Duration::from_millis(1);
+        assert_eq!(logic.step(true, Some(s), t2), Draw::Hidden);
+        // Still watching for motion, at the slow rate.
+        assert_eq!(logic.next_wait(true, Draw::Hidden, t2), Some(WAIT_DRAWING_IDLE));
+
+        s.x += 1;
+        let t3 = t2 + Duration::from_secs(10);
+        assert_eq!(logic.step(true, Some(s), t3), Draw::At { x: 101, y: 200, cursor: 0 });
+    }
+
+    #[test]
+    fn compose_recovers_alpha_from_black_and_white_renders() {
+        // Untouched pixel: black stays black, white stays white -> fully transparent.
+        // Opaque red: same on both backgrounds -> opaque red.
+        // Half-transparent white: 128 on black, 255 on white -> alpha 128, premultiplied 128.
+        // Screen-inverting pixel: white on black, black on white -> opaque mid-grey.
+        let on_black = [0x0000_0000, 0x00FF_0000, 0x0080_8080, 0x00FF_FFFF];
+        let on_white = [0x00FF_FFFF, 0x00FF_0000, 0x00FF_FFFF, 0x0000_0000];
+        assert_eq!(
+            compose_premultiplied(&on_black, &on_white),
+            vec![0x0000_0000, 0xFFFF_0000, 0x8080_8080, 0xFF80_8080]
+        );
+    }
+
+    #[test]
+    fn compose_ignores_alpha_bytes_written_by_gdi_and_keeps_premultiplication() {
+        // GDI may leave anything in the top byte; colour must never exceed alpha.
+        let out = compose_premultiplied(&[0xAB40_2010], &[0xCDBF_9F8F]);
+        let a = out[0] >> 24;
+        assert_eq!(a, 128);
+        for shift in [0, 8, 16] {
+            assert!((out[0] >> shift) & 0xFF <= a);
+        }
+    }
+
+    #[test]
+    fn overlay_handle_creates_nothing_until_armed() {
+        let overlay = PointerOverlay::new();
+        overlay.set_armed(false);
+        assert!(overlay.thread.lock().unwrap().is_none());
+        assert_eq!(overlay.shared.thread_id.load(Ordering::Acquire), 0);
+    }
+}

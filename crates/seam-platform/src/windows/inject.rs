@@ -416,6 +416,7 @@ fn query_os_cursor_local(snap: &DisplaySnapshot) -> (u32, f64, f64) {
 pub(crate) struct WindowsInject {
     display_cache: Arc<DisplayCache>,
     state: Mutex<InjectState>,
+    pointer_overlay: super::overlay::PointerOverlay,
 }
 
 impl WindowsInject {
@@ -481,11 +482,16 @@ impl WindowsInject {
         Self {
             display_cache,
             state: Mutex::new(InjectState::new()),
+            pointer_overlay: super::overlay::PointerOverlay::new(),
         }
     }
 }
 
 impl Inject for WindowsInject {
+    fn set_pointer_overlay_armed(&self, armed: bool) {
+        self.pointer_overlay.set_armed(armed);
+    }
+
     fn input_ready(&self) -> bool {
         let mut last = REJECTION.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = *last {

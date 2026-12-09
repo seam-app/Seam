@@ -211,6 +211,10 @@ pub struct Snapshot {
     /// sending system audio (cleared when audio stops sending, changed locally, or dismissed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_redirected_by: Option<HostId>,
+    /// Set when the saved Space could not start its network at launch (for example the port is
+    /// taken). The Space is shown, but nothing can connect until Seam is restarted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_error: Option<String>,
 }
 
 /// Why Arrange last changed its live display topology.
