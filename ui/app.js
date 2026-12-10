@@ -417,25 +417,43 @@ const passwordInput = $('#join-pw'), addressInput = $('#join-ip');
 const joinMessages = new Map([
   ['versionMismatch', 'This space runs an older Seam. Update Seam on all computers.'],
   ['versionMismatch:remoteNewer', 'This computer runs an older Seam. Update Seam on all computers.'],
-  ['wrongCredentials', 'Wrong code or password'],
-  ['ownerOffline','Owner must be online'],
-  ['joinsClosed', "This space isn't accepting new computers"]
+  // A computer on this network advertises the typed code and rejected the join.
+  ['wrongPassword', 'Wrong password. Check it and try again.'],
+  ['wrongPassword:empty', 'This space has a password. Enter it and try again.'],
+  // Over a typed address the code does not pick the space, so the two cannot be told apart.
+  ['wrongCredentials', 'Wrong code or password.'],
+  ['spaceNotFound', 'No space found with this code. Check the code, and that the other computer is on, on this network and allows new computers.'],
+  ['joinsClosed', "This space isn't accepting new computers. Turn on “Allow new computers” on the computer that created it."],
+  ['tooManyAttempts', 'Too many wrong attempts. Wait a minute, then try again.'],
+  ['ownerOffline', 'Join through the computer that created the space. It must be on.'],
+  ['ownerOffline:address', "That computer didn't accept the join. Use the address of the computer that created the space. After wrong attempts, wait a minute."],
+  ['unreachable', "Found the space, but couldn't connect. Check the firewall on the other computer."],
+  ['unreachable:address', "Can't reach that address. Check it, and that Seam is running there."],
+  ["Can't reach address", "Can't find that address. Check it and try again."]
+]);
+// Which fields each failure points at. The first one gets the focus.
+const joinFields = new Map([
+  ['wrongPassword', [passwordInput]], ['wrongPassword:empty', [passwordInput]],
+  ['wrongCredentials', [input,passwordInput]], ['spaceNotFound', [input]],
+  ['ownerOffline:address', [addressInput]], ['unreachable:address', [addressInput]],
+  ["Can't reach address", [addressInput]]
 ]);
 function hideJoinError() {
   for (const el of [input,passwordInput,addressInput]) { el.classList.remove('error'); el.removeAttribute('aria-invalid'); }
   $('#ob-joinbox').classList.remove('has-error');
 }
-function joinError(code) {
-  const key = String(code || '').trim();
-  $('#ob-joinbox .err').classList.toggle('wrap', key.startsWith('versionMismatch'));
+// `attempt` is what was sent: the password and whether an address was typed.
+function joinError(code, attempt = {}) {
+  let key = String(code || '').trim();
+  if (key === 'wrongPassword' && !attempt.password) key = 'wrongPassword:empty';
+  if (attempt.byAddress && joinMessages.has(key+':address')) key += ':address';
   const message = joinMessages.get(key) || key || 'Could not join space';
-  if (key === 'wrongCredentials') {
-    for (const el of [input,passwordInput]) { el.classList.add('error'); el.setAttribute('aria-invalid','true'); }
-  } else if (key === "Can't reach address") {
-    addressInput.classList.add('error'); addressInput.setAttribute('aria-invalid','true');
-  }
+  $('#ob-joinbox .err').classList.toggle('wrap', message.length > 40);
+  const fields = joinFields.get(key) || [];
+  for (const el of fields) { el.classList.add('error'); el.setAttribute('aria-invalid','true'); }
   $('#join-err').textContent = message;
   $('#ob-joinbox').classList.add('has-error');
+  return fields[0];
 }
 function resetJoin() {
   input.value = passwordInput.value = addressInput.value = '';
@@ -462,27 +480,39 @@ $('#join-ip-open').onclick = () => {
   hideJoinError(); validateJoin();
   if (!addressInput.hidden) addressInput.focus();
 };
+// While a join runs, every control is off except Back, which turns into Cancel.
+let joining = false;
+const backButton = $('#ob-back');
 async function join() {
-  if (joinButton.disabled) return;
-  const controls = [...$('#ob-joinbox').querySelectorAll('input,button')];
+  if (joinButton.disabled || joining) return;
+  joining = true;
+  const controls = [...$('#ob-joinbox').querySelectorAll('input,button')].filter(el => el !== backButton);
+  const attempt = {password:passwordInput.value, byAddress:!addressInput.hidden};
   controls.forEach(el => el.disabled = true);
+  backButton.textContent = 'Cancel';
   hideJoinError(); joinButton.prepend(node('span','spinner'));
+  let focus = input;
   try {
-    await invoke('join_space',{code:input.value,password:passwordInput.value || null,
-      addr:addressInput.hidden ? null : addressInput.value.trim()});
+    await invoke('join_space',{code:input.value,password:attempt.password || null,
+      addr:attempt.byAddress ? addressInput.value.trim() : null});
     await refresh();
-  } catch (e) { joinError(String(e)); }
+  } catch (e) { if (String(e) !== 'cancelled') focus = joinError(String(e),attempt) || input; }
   finally {
+    joining = false;
+    backButton.textContent = 'Back';
     controls.forEach(el => el.disabled = false);
     joinButton.querySelector('.spinner')?.remove();
     validateJoin();
-    if (win.dataset.view === 'join') input.focus();
+    if (win.dataset.view === 'join') { focus.focus(); if (focus !== input) focus.select(); }
   }
 }
 $('#ob-join').onclick = () => {
   resetJoin(); hideJoinError(); win.dataset.view = 'join'; input.focus();
 };
-$('#ob-back').onclick = () => { resetJoin(); win.dataset.view = 'welcome'; $('#ob-join').focus(); };
+backButton.onclick = () => {
+  if (joining) { invoke('cancel_join').catch(() => {}); return; }
+  resetJoin(); win.dataset.view = 'welcome'; $('#ob-join').focus();
+};
 joinButton.onclick = join;
 
 function setPasswordVisibility(el, visible) {
@@ -656,9 +686,10 @@ document.addEventListener('keydown',e => {
     return;
   }
   if (e.key === 'Escape' && drag) { e.preventDefault(); drag.cancel(); return; }
-  if (win.dataset.view === 'join' && !input.disabled) {
-    if (e.key === 'Escape') $('#ob-back').click();
-    if (e.key === 'Enter' && [input,passwordInput,addressInput].includes(e.target)) { e.preventDefault(); join(); }
+  if (win.dataset.view === 'join') {
+    // Escape goes back, or cancels a join that is still running.
+    if (e.key === 'Escape') backButton.click();
+    if (!joining && e.key === 'Enter' && [input,passwordInput,addressInput].includes(e.target)) { e.preventDefault(); join(); }
   }
   // In a text field Ctrl+Z and Ctrl+S belong to the field, for example "Connect by IP".
   const typing = ['INPUT','TEXTAREA'].includes(e.target.tagName);

@@ -1,4 +1,4 @@
-# Architecture (0.8.1, protocol 8)
+# Architecture (0.8.2, protocol 8)
 
 How the current code works.
 
@@ -26,6 +26,7 @@ Dependencies point downwards: app → daemon → net / platform / clipboard / au
 | Pointer drawn by Seam on a computer without a mouse | `seam-platform/src/windows/overlay.rs`, `sync_pointer_overlay` in `seam-daemon/src/engine.rs` |
 | Injection | `seam-platform/src/{windows,macos}/inject.rs` |
 | Motion pacing, replay protection | `seam-net/src/udp.rs` |
+| How late or bunched motion is applied on the controlled computer | `seam-daemon/src/engine/motion_replay.rs`, `inject_thread_loop` in `engine.rs` |
 | Connecting, heartbeat, reconnect | `seam-net/src/node.rs`, `discovery.rs` |
 | Security and joining | `seam-net/src/{membership,secret,transport}.rs`, `seam-daemon/src/space.rs` |
 | Clipboard and files | `seam-daemon/src/clipboard.rs`, `clipboard/file_offer.rs`, `seam-net/src/bulk.rs` |
@@ -58,6 +59,12 @@ If the focus host sleeps, the awake side takes focus back without needing a repl
 a report makes a peer unavailable even when its socket is alive. A locked Mac with its screen on can still be driven by peers.
 A locked Windows host cannot, because its secure desktop refuses injected input.
 
+**Hand-off carry.** When the focus host gives the cursor back to the computer that drives it, the driver keeps sending motion for the old
+epoch until the grant arrives. The old focus host does not drop it: for one second (`HANDOFF_CARRY_WINDOW_MS`) it adds that travel, and the
+part of the crossing move the edge cut off (`blocked_remainder`), to its own cumulative motion for the new epoch and sends it over TCP
+(`ReceiverTracker::begin_handoff` / `carry_handoff_motion`, `FocusSession::carry_handoff_motion`, `handle_remote_motion` in `engine.rs`).
+Only with Combine devices on, where every device may move the focus host's cursor.
+
 **Placement.** The hidden cursor is parked near the centre of a display while grabbed. A late park must never overwrite the entry warp:
 on release the platform orders in-flight parks first, and grab generations invalidate stale ones. Any new code that moves the
 real cursor must respect that ordering.
@@ -68,6 +75,8 @@ real cursor must respect that ordering.
 `seam-pointer-overlay` thread polls the OS cursor state (every 500 ms while Windows draws its own pointer, every 4 ms while it draws ours and the
 cursor moves) and shows the current cursor image in a click-through, topmost layered window only when Windows shows no pointer because no mouse is
 present. It changes no system setting, so there is nothing to restore after a crash: the window dies with the process. macOS needs none of this.
+The window is excluded from Aero Peek, and a resting pointer is raised again when a visible window above it overlaps (`RaisePolicy`, with a
+back-off). Surfaces Windows keeps in a higher band (Start menu and similar) still cover it.
 
 ## Input path
 ```
@@ -75,6 +84,10 @@ OS hook thread → focus state → UDP motion (or TCP for keys, buttons, scroll)
 ```
 - Hook callbacks must return quickly. Windows silently removes slow low-level hooks.
 - Motion carries **cumulative** deltas, so a lost packet is repaired by the next one. Keys, buttons and scroll use ordered TCP and also carry the motion checkpoint.
+- **Motion replay.** A radio stall delivers all of its motion packets within a millisecond. When such a bunch (packets less than 1 ms apart)
+  follows a delivery gap of 16 ms or more, `seam-inject` releases it three times faster than it was sent, in send order, instead of at once, so
+  the pointer sweeps along the missed path. Otherwise packets pass straight through. No packet is held longer than 80 ms, and every other job
+  (click, key, scroll, focus change) flushes the queue first, so it sees the pointer where the motion left it. `SEAM_MOTION_REPLAY=off` disables it.
 - Injected events are tagged with `SEAM_MAGIC`, so capture ignores our own events.
 - Keys are USB HID usages. `ModifierLayout` converts between operating systems: positional (default), Ctrl/Cmd swap, or none.
 - `ScrollEvent` keeps the device class and gesture phases, so a mouse looks like a mouse and a trackpad like a trackpad.
@@ -88,13 +101,16 @@ OS hook thread → focus state → UDP motion (or TCP for keys, buttons, scroll)
 | Bulk | Separate TCP listener, normally 24801, own Noise session, static key pinning and per-peer token, DSCP CS1 | Clipboard payloads and files |
 
 - Discovery uses mDNS `_seam._tcp.local.` (UDP 5353). Connecting by IP is the fallback.
+- `SEAM_DSCP=off` leaves every socket unmarked (a hardware experiment switch).
 - Full mesh. Pings every 250 ms, a peer times out after 4 s without any traffic. Saved addresses are redialled in the background; an address that does not answer is reported as `DialError { unreachable: true }` and the engine stays quiet about it.
 - Bulk traffic is paced against measured delay so that it does not disturb input. The first file chunk is 32 KiB (`FIRST_CHUNK`), so that data starts early.
-- Link diagnostics: once a second, per connected peer, a row of numbers goes to `link-quality.tsv` in the config directory (round trip, one-way keepalive offset, packets, loss, drops, how late the UDP, net and control loops woke, queue waits, bytes per channel; no names or addresses). Hot paths only update atomics in `seam-net/src/stats.rs`; a tick on the control runtime drains them and the `seam-link-log` thread writes (`seam-daemon/src/link_diagnostics.rs`). One rotation at 4 MiB.
+- Link diagnostics: once a second, per connected peer, a row of numbers goes to `link-quality.tsv` in the config directory (round trip, one-way keepalive offset, packets, loss, drops, how late the UDP, net and control loops woke, queue waits, bytes per channel, motion held for replay; no names or addresses). Hot paths only update atomics in `seam-net/src/stats.rs`; a tick on the control runtime drains them and the `seam-link-log` thread writes (`seam-daemon/src/link_diagnostics.rs`). One rotation at 4 MiB, and one when a new version changes the columns.
 
 **Security.** Each install has X25519 and Ed25519 identities. Joining needs the code plus the optional password, turned into a 32-byte `join_psk` with Argon2id.
 On `CONN_MODE_JOIN` (`0x02`), the joiner and Space owner first run a 2-message asymmetric SPAKE2 (`Ed25519Group`) prelude over `join_psk` (with explicit role identities `seam-join-initiator-v8` / `seam-join-owner-v8`), then derive the Noise `XXpsk3` PSK via `SHA-256("seam-join-noise-psk-v8\0" || spake2_key)`. Non-owners and join-backed-off owners close `CONN_MODE_JOIN` immediately after the mode byte before reading or sending any PAKE bytes.
 Membership is a `SpaceState` signed by the Space owner, who can close joining and remove members. Removing a member closes joining and puts its static key on an owner-side denylist; turning joining back on clears that list. Members then use `CONN_MODE_MEMBER` (`0x01`) with a shared `member_psk` directly in Noise `XXpsk3`.
+
+**Joining and its failures.** `join_space_with_candidates` (`seam-net/src/membership.rs`) dials every candidate as soon as it is known: computers whose mDNS record carries the tag of the typed code, and addresses typed by the user. Connections to one computer's addresses race 250 ms apart and the handshake runs once. An admission, or an encrypted reply from the owner, returns at once. After any other failure the joiner listens for more candidates until 1.5 s from the start (at most the 4 s discovery window), then reports a `JoinError`. The reason is worked out on the joiner alone; the owner sends nothing beyond the 0.8 protocol: a computer advertising the code rejected the handshake (`wrongPassword`), a typed address did (`wrongCredentials`), nothing advertises the code (`spaceNotFound`), the owner closed before the handshake because its rate limit is active (`tooManyAttempts`), no connection (`unreachable`), `joinsClosed`, `versionMismatch`. `Engine::cancel_join` ends a running join.
 
 
 **Protocol history:** 2 = 0.1, 3 = 0.2, 4 = 0.3, 5 = 0.4, 6 = 0.5, 7 = 0.6 and 0.7, 8 = 0.8 (SPAKE2 join prelude). `Message` in `seam-proto/src/types.rs` is append-only.
@@ -119,6 +135,8 @@ WASAPI loopback / Core Audio process tap → 10 ms frames → Opus + FEC → UDP
 - `jitter.rs`: keeps a 40 ms software buffer target on healthy links and after isolated stalls, and temporarily retains adaptive burst headroom
   (up to 130 ms, below the 200 ms deadline) from the third network stall or delay jump in a row, each within 2 s of the previous one, draining back to 40 ms once the link settles.
   The reserve covers the largest stall of the last 2 to 4 s, and whatever it no longer needs is spliced out at once.
+- Output: `cpal` on the default device. On macOS the stream asks for 10 ms callbacks (`rate / 100` frames) so that device requests line up with
+  the 10 ms mixer frames; if the device refuses, it keeps its own size (normally 512 frames). WASAPI shared mode already uses 10 ms periods.
 - Delay statistics without any audio content are written once a second to `audio-delay.tsv` in the config directory.
 
 ## Threads that matter

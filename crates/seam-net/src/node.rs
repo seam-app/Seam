@@ -1464,6 +1464,7 @@ impl NetNode {
                     tx_audio_bytes_total,
                     tx_ctrl_bytes_total,
                     rx_udp_bytes_total,
+                    rx_audio_bytes_total: p.udp_rx.rx_audio_bytes(),
                 }
             })
             .collect();

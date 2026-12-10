@@ -8,7 +8,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+use cpal::{
+    BufferSize, Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
+    SupportedBufferSize,
+};
 
 use crate::deadlines::Deadlines;
 use crate::resample::StereoResampler;
@@ -396,7 +399,38 @@ fn build_output_stream(
             )))
         }
     };
-    build(device, supported.into(), ring, device_lost)
+    let config: StreamConfig = supported.into();
+    // Core Audio hands out 512 frames per callback unless asked. That beats against the
+    // 10 ms mixer period, so the FIFO must hold more and still runs short more often
+    // (simulated). WASAPI shared mode already works in 10 ms periods and is left alone.
+    let period = cfg!(target_os = "macos")
+        .then(|| mixer_period_frames(config.sample_rate, supported.buffer_size()))
+        .flatten();
+    if let Some(frames) = period {
+        let fixed = StreamConfig {
+            buffer_size: BufferSize::Fixed(frames),
+            ..config
+        };
+        match build(device, fixed, Arc::clone(&ring), Arc::clone(&device_lost)) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                tracing::warn!(frames, error = %err, "10 ms output buffer refused; using the device default");
+            }
+        }
+    }
+    build(device, config, ring, device_lost)
+}
+
+/// Device frames in one 10 ms mixer period, if the device can deliver exactly that.
+fn mixer_period_frames(rate: u32, supported: &SupportedBufferSize) -> Option<u32> {
+    let frames = rate / (1000 / FRAME_MS as u32);
+    let exact = rate.is_multiple_of(1000 / FRAME_MS as u32);
+    match *supported {
+        SupportedBufferSize::Range { min, max } if exact && (min..=max).contains(&frames) => {
+            Some(frames)
+        }
+        _ => None,
+    }
 }
 
 fn build_typed_output<T: SizedSample + FromSample<f32>>(

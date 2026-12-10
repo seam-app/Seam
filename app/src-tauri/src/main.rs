@@ -335,6 +335,7 @@ fn main() {
             bridge::get_snapshot,
             bridge::create_space,
             bridge::join_space,
+            bridge::cancel_join,
             bridge::leave_space,
             bridge::apply_layout,
             bridge::move_display,

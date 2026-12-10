@@ -7,11 +7,12 @@ pub mod focus;
 pub mod layout;
 
 pub use focus::{
-    focus_precedes, is_emergency_hotkey, merge_focus, next_wire_counter, wire_counter_valid,
+    blocked_remainder, focus_precedes, is_emergency_hotkey, merge_focus, next_wire_counter, wire_counter_valid,
     FocusAction, FocusSession, HeldInputs, PendingLocalEvent, ReceiverDirective, ReceiverTracker,
     ReleaseEvent, CROSSING_INWARD_CLEAR_PX, CROSSING_REVERSE_COOLDOWN_MS,
     FOCUS_TAKE_MOTION_THRESHOLD, FOCUS_TAKE_MOTION_WINDOW_MS, MAX_COUNTER_JUMP,
-    MAX_HELD_KEYS_PER_PEER, MAX_PENDING_TAKE_EVENTS, MAX_RELAY_HOPS, MAX_WIRE_EPOCH,
+    HANDOFF_CARRY_WINDOW_MS, MAX_HELD_KEYS_PER_PEER, MAX_PENDING_TAKE_EVENTS, MAX_RELAY_HOPS,
+    MAX_WIRE_EPOCH,
 };
 pub use layout::{
     auto_layout, check_local_exit, check_local_exit_with_edge, find_display_at_host_point,

@@ -27,7 +27,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXCLUDED_FROM_PEEK,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetObjectW,
     SelectObject,
@@ -38,11 +41,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, GetCursorInfo,
-    GetIconInfo, GetSystemMetrics, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostThreadMessageW, RegisterClassW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CURSORINFO,
-    CURSOR_SHOWING, CURSOR_SUPPRESSED, DI_NORMAL, HCURSOR, HICON, HTTRANSPARENT, HWND_TOPMOST,
-    ICONINFO, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_MOUSEPRESENT,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP,
+    GetIconInfo, GetSystemMetrics, GetWindow, GetWindowRect, IsWindowVisible, LoadCursorW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostThreadMessageW, RegisterClassW, SetWindowPos,
+    ShowWindow, UpdateLayeredWindow, CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED, DI_NORMAL,
+    GW_HWNDPREV, HCURSOR, HICON, HTTRANSPARENT, HWND_TOPMOST, ICONINFO, IDC_ARROW, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_MOUSEPRESENT, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP,
     WM_NCHITTEST, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -187,6 +191,55 @@ impl OverlayLogic {
             _ => WAIT_DRAWING_IDLE,
         })
     }
+}
+
+/// First wait before raising the window again when the previous raise left it covered.
+const RAISE_BACKOFF_MIN: Duration = Duration::from_millis(16);
+/// Longest wait between raises while something stays above the window (a surface Windows keeps
+/// above every ordinary window, or another program that insists on being on top).
+const RAISE_BACKOFF_MAX: Duration = Duration::from_secs(1);
+/// How many windows above ours are examined per reading.
+const MAX_WINDOWS_ABOVE: usize = 64;
+
+/// Decides when the drawn pointer is put back above a window that appeared over it.
+///
+/// A menu, tooltip or taskbar preview that opens goes above every older topmost window, the
+/// pointer included. Moving the pointer raises it again as a side effect, but a pointer that
+/// rests stays hidden underneath. So the window is raised as soon as something covers it, and if
+/// that does not help the attempts thin out instead of fighting for the top place.
+#[derive(Debug, Default)]
+pub(crate) struct RaisePolicy {
+    attempts: u32,
+    not_before: Option<Instant>,
+}
+
+impl RaisePolicy {
+    /// `covered`: a visible window above ours overlaps it. Returns `true` to raise now.
+    pub(crate) fn step(&mut self, covered: bool, now: Instant) -> bool {
+        if !covered {
+            self.reset();
+            return false;
+        }
+        if self.not_before.is_some_and(|t| now < t) {
+            return false;
+        }
+        let wait = RAISE_BACKOFF_MIN
+            .saturating_mul(1u32 << self.attempts.min(16))
+            .min(RAISE_BACKOFF_MAX);
+        self.attempts = self.attempts.saturating_add(1);
+        self.not_before = Some(now + wait);
+        true
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.attempts = 0;
+        self.not_before = None;
+    }
+}
+
+/// `true` when two rectangles `(left, top, right, bottom)` share at least one pixel.
+pub(crate) fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
 }
 
 /// Build premultiplied BGRA pixels from the same cursor drawn on black and on white.
@@ -469,6 +522,29 @@ struct OverlayWindow {
     /// Cursor handle the window currently shows and its hot spot.
     shown_cursor: Option<(isize, i32, i32)>,
     last_origin: Option<(i32, i32)>,
+    raise: RaisePolicy,
+}
+
+fn window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let mut rc = RECT::default();
+    // SAFETY: `rc` is a valid out structure; a stale handle only makes the call fail.
+    unsafe { GetWindowRect(hwnd, &mut rc) }.ok()?;
+    (rc.right > rc.left && rc.bottom > rc.top).then_some((rc.left, rc.top, rc.right, rc.bottom))
+}
+
+/// `true` for a window that is formally visible but that the compositor does not show.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` is a valid 4-byte out value of the size passed.
+    let got = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    got.is_ok() && cloaked != 0
 }
 
 impl OverlayWindow {
@@ -510,6 +586,19 @@ impl OverlayWindow {
         }
         .map_err(|err| tracing::warn!(error = %err, "failed to create pointer overlay window"))
         .ok()?;
+        // Hovering a taskbar preview makes Windows "peek" at that window and turn every other
+        // window into an empty outline. The drawn pointer must stay, like the real one does.
+        let exclude: i32 = 1;
+        // SAFETY: `hwnd` is our window; the attribute is a 4-byte BOOL read during the call. It
+        // is a property of this window only and ends with it.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_EXCLUDED_FROM_PEEK,
+                (&exclude as *const i32).cast(),
+                size_of::<i32>() as u32,
+            )
+        };
         // SAFETY: Loads the shared system arrow; shared cursors are never destroyed.
         let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
         Some(Self {
@@ -518,7 +607,34 @@ impl OverlayWindow {
             visible: false,
             shown_cursor: None,
             last_origin: None,
+            raise: RaisePolicy::default(),
         })
+    }
+
+    /// `true` when a visible window above ours in the Z order overlaps it.
+    fn is_covered(&self) -> bool {
+        let Some(own) = window_rect(self.hwnd) else {
+            return false;
+        };
+        let mut above = self.hwnd;
+        for _ in 0..MAX_WINDOWS_ABOVE {
+            // SAFETY: Plain Z-order query; fails at the top of the order or for a stale handle.
+            let Ok(next) = (unsafe { GetWindow(above, GW_HWNDPREV) }) else {
+                break;
+            };
+            if next.is_invalid() {
+                break;
+            }
+            above = next;
+            // SAFETY: Plain visibility query on a window handle.
+            if unsafe { IsWindowVisible(above) }.as_bool()
+                && window_rect(above).is_some_and(|rc| rects_overlap(own, rc))
+                && !is_cloaked(above)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn hide(&mut self) {
@@ -527,6 +643,7 @@ impl OverlayWindow {
             let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
             self.visible = false;
             self.last_origin = None;
+            self.raise.reset();
         }
     }
 
@@ -592,8 +709,24 @@ impl OverlayWindow {
         };
         let origin = (x.saturating_sub(hot_x), y.saturating_sub(hot_y));
         if self.visible && self.last_origin == Some(origin) {
+            // Resting: nothing re-raises the window, so check that nothing opened over it.
+            if self.raise.step(self.is_covered(), Instant::now()) {
+                // SAFETY: `self.hwnd` is our window. Z order only: no move, resize or activation.
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
             return;
         }
+        self.raise.reset();
         // SAFETY: `self.hwnd` is our window, owned by this thread. No activation, no resize.
         unsafe {
             let _ = SetWindowPos(
@@ -848,6 +981,68 @@ mod tests {
         for shift in [0, 8, 16] {
             assert!((out[0] >> shift) & 0xFF <= a);
         }
+    }
+
+    #[test]
+    fn resting_pointer_is_raised_at_once_when_something_opens_over_it() {
+        let mut policy = RaisePolicy::default();
+        let t0 = Instant::now();
+
+        // Nothing above the pointer: never raised.
+        assert!(!policy.step(false, t0));
+        assert!(!policy.step(false, t0 + Duration::from_secs(5)));
+
+        // A menu opens over the resting pointer: raised on that very reading.
+        let t1 = t0 + Duration::from_secs(6);
+        assert!(policy.step(true, t1));
+        // The raise worked: quiet again, and the next cover is again handled at once.
+        assert!(!policy.step(false, t1 + Duration::from_millis(4)));
+        assert!(policy.step(true, t1 + Duration::from_millis(8)));
+    }
+
+    #[test]
+    fn raising_backs_off_while_something_stays_above_the_pointer() {
+        let mut policy = RaisePolicy::default();
+        let t0 = Instant::now();
+        let mut raises = Vec::new();
+        // A surface Windows keeps above everything covers the pointer for five seconds, read
+        // every 4 ms.
+        for step in 0..1250u32 {
+            let now = t0 + Duration::from_millis(4) * step;
+            if policy.step(true, now) {
+                raises.push(now.duration_since(t0));
+            }
+        }
+        // First attempt at once, then 16, 32, 64 ... ms apart, and never more often than once a
+        // second in the long run: no fight for the top place.
+        assert_eq!(raises[0], Duration::ZERO);
+        assert_eq!(raises[1], Duration::from_millis(16));
+        assert_eq!(raises[2], Duration::from_millis(48));
+        assert!(raises.len() <= 12, "{} raises in five seconds", raises.len());
+        let last_gap = raises[raises.len() - 1] - raises[raises.len() - 2];
+        assert_eq!(last_gap, RAISE_BACKOFF_MAX);
+
+        // The surface closes and a tooltip appears later: handled at once again.
+        let later = t0 + Duration::from_secs(6);
+        assert!(!policy.step(false, later));
+        assert!(policy.step(true, later + Duration::from_millis(4)));
+
+        // Hiding or moving the pointer forgets the back-off too.
+        policy.reset();
+        assert!(policy.step(true, later + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn overlap_needs_a_shared_pixel() {
+        let pointer = (100, 100, 132, 132);
+        assert!(rects_overlap(pointer, (0, 0, 1920, 1080)));
+        assert!(rects_overlap(pointer, (131, 131, 200, 200)));
+        assert!(rects_overlap((131, 131, 200, 200), pointer));
+        // Touching edges and windows elsewhere do not cover it.
+        assert!(!rects_overlap(pointer, (132, 100, 300, 132)));
+        assert!(!rects_overlap(pointer, (100, 132, 132, 300)));
+        assert!(!rects_overlap(pointer, (0, 0, 100, 100)));
+        assert!(!rects_overlap(pointer, (500, 500, 600, 600)));
     }
 
     #[test]

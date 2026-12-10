@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use uuid::Uuid;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::discovery::JoinDiscoveryHandle;
 use crate::secret::SpaceSecret;
@@ -98,11 +98,16 @@ pub fn sanitize_name(raw: &str, max_bytes: usize, fallback: &str) -> String {
 static IDENTITY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Typed Space join errors surfaced directly to the UI as camelCase error codes
-/// (`"wrongCredentials"`, `"ownerOffline"`, `"joinsClosed"`, `"versionMismatch"`).
+/// (`"wrongCredentials"`, `"ownerOffline"`, `"joinsClosed"`, `"versionMismatch"`, ...).
+///
+/// None of these is sent over the network. The joiner works every one out from what it can
+/// already observe: which mDNS advertisements carry the tag of the typed code, whether a TCP
+/// connection opens, at which step the other side closes it, and the owner's encrypted reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "camelCase")]
 pub enum JoinError {
-    /// Join code or password was wrong (never distinguishes which).
+    /// A directly dialled address rejected the join. The code only selects a Space through mDNS,
+    /// so over a typed address a wrong code and a wrong password cannot be told apart.
     #[error("wrongCredentials")]
     WrongCredentials,
     /// Space owner is not currently online to admit this computer.
@@ -117,6 +122,24 @@ pub enum JoinError {
     /// Non-standard transport or local error message.
     #[error("{0}")]
     Other(String),
+    /// A computer advertising this join code on the local network rejected the join, so the code
+    /// is right and the password is not.
+    #[error("wrongPassword")]
+    WrongPassword,
+    /// No computer on the local network advertises this join code: the code is wrong, the Space
+    /// owner is off or on another network, or joining is turned off there.
+    #[error("spaceNotFound")]
+    SpaceNotFound,
+    /// The Space owner closed the connection before the handshake: its limit on failed join
+    /// attempts is active.
+    #[error("tooManyAttempts")]
+    TooManyAttempts,
+    /// A candidate was known (advertised or typed) but no connection to it could be made.
+    #[error("unreachable")]
+    Unreachable,
+    /// The local user cancelled the join.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl JoinError {
@@ -128,19 +151,42 @@ impl JoinError {
             Self::JoinsClosed => Some("joinsClosed"),
             Self::VersionMismatch { .. } => Some("versionMismatch"),
             Self::Other(_) => None,
+            Self::WrongPassword => Some("wrongPassword"),
+            Self::SpaceNotFound => Some("spaceNotFound"),
+            Self::TooManyAttempts => Some("tooManyAttempts"),
+            Self::Unreachable => Some("unreachable"),
+            Self::Cancelled => Some("cancelled"),
         }
     }
 
     /// Return a clear human-readable explanation suitable for displaying in the UI.
     pub fn user_message(&self) -> String {
         match self {
-            Self::WrongCredentials => "Wrong code or password".to_string(),
-            Self::OwnerOffline => "The Space owner must be online to admit new computers".to_string(),
-            Self::JoinsClosed => "The Space owner has turned off joining for new computers".to_string(),
+            Self::WrongCredentials => "Wrong code or password.".to_string(),
+            Self::OwnerOffline => {
+                "Join through the computer that created the space. It must be on.".to_string()
+            }
+            Self::JoinsClosed => {
+                "This space isn't accepting new computers. Turn on \"Allow new computers\" on the computer that created it."
+                    .to_string()
+            }
             Self::VersionMismatch { local, remote } => {
                 seam_proto::protocol_version_mismatch_message(*local, *remote)
             }
             Self::Other(msg) => msg.clone(),
+            Self::WrongPassword => "Wrong password. Check it and try again.".to_string(),
+            Self::SpaceNotFound => {
+                "No space found with this code. Check the code, and that the other computer is on, on this network and allows new computers."
+                    .to_string()
+            }
+            Self::TooManyAttempts => {
+                "Too many wrong attempts. Wait a minute, then try again.".to_string()
+            }
+            Self::Unreachable => {
+                "Found the space, but couldn't connect. Check the firewall on the other computer."
+                    .to_string()
+            }
+            Self::Cancelled => "Joining was cancelled.".to_string(),
         }
     }
 }
@@ -1027,12 +1073,28 @@ impl Drop for JoinAccepted {
     }
 }
 
-/// Default total timeout for mDNS discovery + join handshake when joining a Space.
+/// Longest time to wait for a Space with the typed code to appear in mDNS.
 pub const DEFAULT_JOIN_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Brief grace window after hearing `NotOwner` from a member over mDNS before declaring
-/// `JoinError::OwnerOffline` (gives the owner's mDNS reply time to arrive too).
-const OWNER_MDNS_GRACE: Duration = Duration::from_millis(1200);
+/// Time allowed to open a TCP connection to one candidate, over all of its addresses.
+const JOIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A candidate's next address is dialled as well once the previous one has not connected in this
+/// time, so one dead address (another adapter, a stale IPv6 route) does not hold up the join.
+const JOIN_CONNECT_STAGGER: Duration = Duration::from_millis(250);
+
+/// Time allowed for SPAKE2, Noise and the join reply once a connection is open.
+const JOIN_EXCHANGE_TIMEOUT: Duration = HANDSHAKE_TIMEOUT;
+
+/// After a candidate fails, other candidates are still accepted until the browse has run for
+/// [`JOIN_MIN_LISTEN`] and [`JOIN_SETTLE`] has passed since that failure. mDNS is not
+/// authenticated, so the first answer may come from a spoofer: the real owner answers the same
+/// query and must not be shut out by it (SEAM-08-08).
+const JOIN_MIN_LISTEN: Duration = Duration::from_millis(1500);
+const JOIN_SETTLE: Duration = Duration::from_millis(400);
+
+/// Once a candidate has answered and listening has ended, attempts still running get this long.
+const JOIN_PENDING_GRACE: Duration = Duration::from_secs(1);
 
 fn is_peer_closed_io(e: &std::io::Error) -> bool {
     matches!(
@@ -1042,6 +1104,19 @@ fn is_peer_closed_io(e: &std::io::Error) -> bool {
             | std::io::ErrorKind::ConnectionAborted
             | std::io::ErrorKind::BrokenPipe
     ) || matches!(e.raw_os_error(), Some(10053 | 10054))
+}
+
+/// Why one join attempt against one candidate failed.
+#[derive(Debug)]
+enum AttemptError {
+    /// A typed outcome: the peer rejected the handshake, or sent a reply.
+    Join(JoinError),
+    /// The peer accepted the TCP connection and closed it before sending one handshake byte. A
+    /// Space owner does that while its limit on failed joins is active; a computer that is not
+    /// the owner always does.
+    ClosedEarly,
+    /// No connection, or the exchange stalled or broke without an answer from the peer.
+    Unreachable(String),
 }
 
 /// Attempt a single Mode-Join (`0x02`) SPAKE2 + Noise `XXpsk3` admission handshake against `addr`.
@@ -1060,6 +1135,29 @@ pub async fn try_join_addr(
         Ok(Err(e)) => return Err(JoinError::Other(format!("connect to {addr} failed: {e}"))),
         Err(_) => return Err(JoinError::Other(format!("connect to {addr} timed out"))),
     };
+    join_over_stream(stream, addr, local_host, identity, join_psk)
+        .await
+        .map_err(|e| match e {
+            AttemptError::Join(e) => e,
+            // Closing before any SPAKE2 reply bytes arrive occurs BEFORE the responder runs PAKE
+            // (e.g., a non-owner rejecting CONN_MODE_JOIN, join backoff drop, or a v7 owner).
+            AttemptError::ClosedEarly => {
+                JoinError::Other("peer closed before completing join handshake".to_string())
+            }
+            AttemptError::Unreachable(msg) => JoinError::Other(msg),
+        })
+}
+
+/// Run the join handshake and read the owner's reply over an open connection to `addr`.
+async fn join_over_stream(
+    stream: TcpStream,
+    addr: SocketAddr,
+    local_host: HostInfo,
+    identity: &NodeIdentity,
+    join_psk: &[u8; 32],
+) -> Result<JoinAccepted, AttemptError> {
+    let wrong = || AttemptError::Join(JoinError::WrongCredentials);
+    let other = |msg: &str| AttemptError::Join(JoinError::Other(msg.to_string()));
 
     let mut hs = match timeout(
         HANDSHAKE_TIMEOUT,
@@ -1073,17 +1171,13 @@ pub async fn try_join_addr(
     .await
     {
         Ok(Ok(res)) => res,
-        Ok(Err(NetError::WrongSpaceCode(_))) => return Err(JoinError::WrongCredentials),
+        Ok(Err(NetError::WrongSpaceCode(_))) => return Err(wrong()),
         Ok(Err(NetError::Io(ref e))) if is_peer_closed_io(e) => {
-            // Closing before any SPAKE2 reply bytes arrive occurs BEFORE the responder runs PAKE
-            // (e.g., a non-owner rejecting CONN_MODE_JOIN, join backoff drop, or a v7 owner).
-            return Err(JoinError::Other(
-                "peer closed before completing join handshake".to_string(),
-            ));
+            return Err(AttemptError::ClosedEarly);
         }
-        Ok(Err(e)) => return Err(JoinError::Other(e.to_string())),
+        Ok(Err(e)) => return Err(AttemptError::Unreachable(e.to_string())),
         Err(_) => {
-            return Err(JoinError::Other(
+            return Err(AttemptError::Unreachable(
                 "join handshake timed out".to_string(),
             ));
         }
@@ -1095,11 +1189,9 @@ pub async fn try_join_addr(
     };
     match timeout(HANDSHAKE_TIMEOUT, hs.writer.write_message(&req)).await {
         Ok(Ok(())) => {}
-        Ok(Err(NetError::Io(ref e))) if is_peer_closed_io(e) => {
-            return Err(JoinError::WrongCredentials);
-        }
-        Ok(Err(e)) => return Err(JoinError::Other(e.to_string())),
-        Err(_) => return Err(JoinError::Other("join request timed out".to_string())),
+        Ok(Err(NetError::Io(ref e))) if is_peer_closed_io(e) => return Err(wrong()),
+        Ok(Err(e)) => return Err(AttemptError::Unreachable(e.to_string())),
+        Err(_) => return Err(AttemptError::Unreachable("join request timed out".to_string())),
     }
 
     // In Noise XXpsk3, the responder validates the PSK upon receiving Msg 3; if the PSK is wrong,
@@ -1107,31 +1199,24 @@ pub async fn try_join_addr(
     // failure when reading the first encrypted transport reply.
     let reply = match timeout(HANDSHAKE_TIMEOUT, hs.reader.read_message()).await {
         Ok(Ok(msg)) => msg,
-        Ok(Err(NetError::Io(ref e))) if is_peer_closed_io(e) => {
-            return Err(JoinError::WrongCredentials);
-        }
-        Ok(Err(NetError::Crypto(_) | NetError::WrongSpaceCode(_))) => {
-            return Err(JoinError::WrongCredentials);
-        }
-        Ok(Err(e)) => return Err(JoinError::Other(e.to_string())),
-        Err(_) => return Err(JoinError::Other("join reply timed out".to_string())),
+        Ok(Err(NetError::Io(ref e))) if is_peer_closed_io(e) => return Err(wrong()),
+        Ok(Err(NetError::Crypto(_) | NetError::WrongSpaceCode(_))) => return Err(wrong()),
+        Ok(Err(e)) => return Err(AttemptError::Unreachable(e.to_string())),
+        Err(_) => return Err(AttemptError::Unreachable("join reply timed out".to_string())),
     };
     hs.writer.shutdown().await;
 
+    // From here on the peer has proved that it knows the join secret.
     match reply {
         Message::JoinReply(JoinReply::Accepted {
             space_state,
             member_psk,
         }) => {
             if !verify_space_state_self(&space_state) {
-                return Err(JoinError::Other(
-                    "invalid SpaceState signature from owner".to_string(),
-                ));
+                return Err(other("invalid SpaceState signature from owner"));
             }
             if !space_state_has_member(&space_state, local_host.id, identity.noise_public()) {
-                return Err(JoinError::Other(
-                    "owner SpaceState does not contain our static key".to_string(),
-                ));
+                return Err(other("owner SpaceState does not contain our static key"));
             }
             // Verify that the responder's authenticated Noise static key matches the owner's
             // static key in the signed SpaceState!
@@ -1140,9 +1225,7 @@ pub async fn try_join_addr(
                 .iter()
                 .any(|m| m.host_id == space_state.owner_id && m.static_pub == hs.remote_static_pub);
             if !owner_matches {
-                return Err(JoinError::Other(
-                    "responder static key does not match SpaceState owner".to_string(),
-                ));
+                return Err(other("responder static key does not match SpaceState owner"));
             }
             Ok(JoinAccepted {
                 space_state,
@@ -1150,24 +1233,90 @@ pub async fn try_join_addr(
                 owner_addr: addr,
             })
         }
-        Message::JoinReply(JoinReply::JoinsClosed) => Err(JoinError::JoinsClosed),
-        Message::JoinReply(JoinReply::NotOwner) => Err(JoinError::OwnerOffline),
+        Message::JoinReply(JoinReply::JoinsClosed) => {
+            Err(AttemptError::Join(JoinError::JoinsClosed))
+        }
+        Message::JoinReply(JoinReply::NotOwner) => Err(AttemptError::Join(JoinError::OwnerOffline)),
         Message::JoinReply(JoinReply::VersionMismatch { local: peer_version, .. }) => {
-            Err(JoinError::VersionMismatch {
+            Err(AttemptError::Join(JoinError::VersionMismatch {
                 local: PROTOCOL_VERSION,
                 remote: peer_version,
-            })
+            }))
         }
-        Message::JoinReply(JoinReply::Rejected(msg)) => Err(JoinError::Other(msg)),
-        other => Err(JoinError::Other(format!(
-            "unexpected reply during join: {other:?}"
+        Message::JoinReply(JoinReply::Rejected(msg)) => Err(AttemptError::Join(JoinError::Other(
+            sanitize_name(&msg, 160, "The space owner rejected this computer"),
         ))),
+        _ => Err(other("unexpected reply during join")),
     }
 }
 
+/// Open a TCP connection to the first of `addrs` that answers. Addresses are tried in order; the
+/// next one starts as soon as the previous one fails, or after [`JOIN_CONNECT_STAGGER`] without
+/// an answer. Only connections race: the join handshake runs once, on the winner, so a wrong
+/// password still costs the owner's rate limit a single failure.
+async fn connect_first(addrs: &[SocketAddr]) -> Result<(TcpStream, SocketAddr), String> {
+    let mut dials = tokio::task::JoinSet::new();
+    let mut next = 0;
+    let mut last_err = "no address to connect to".to_string();
+    loop {
+        if next < addrs.len() {
+            let addr = addrs[next];
+            next += 1;
+            dials.spawn(async move { (addr, TcpStream::connect(addr).await) });
+        }
+        if dials.is_empty() {
+            return Err(last_err);
+        }
+        tokio::select! {
+            done = dials.join_next() => match done {
+                Some(Ok((addr, Ok(stream)))) => return Ok((stream, addr)),
+                Some(Ok((_, Err(e)))) => last_err = format!("connect failed: {e}"),
+                Some(Err(_)) | None => {}
+            },
+            () = tokio::time::sleep(JOIN_CONNECT_STAGGER), if next < addrs.len() => {}
+        }
+    }
+}
+
+/// How one attempt ended, and on which address its handshake ran (if a connection opened).
+struct AttemptOutcome {
+    id: usize,
+    connected: Option<SocketAddr>,
+    result: Result<JoinAccepted, AttemptError>,
+}
+
+/// One join attempt against one candidate computer, reachable at any of `addrs`. Returns the
+/// address the connection opened on, if any, with the result.
+async fn attempt_candidate(
+    addrs: Vec<SocketAddr>,
+    local_host: HostInfo,
+    identity: NodeIdentity,
+    join_psk: Zeroizing<[u8; 32]>,
+) -> (Option<SocketAddr>, Result<JoinAccepted, AttemptError>) {
+    let (stream, addr) = match timeout(JOIN_CONNECT_TIMEOUT, connect_first(&addrs)).await {
+        Ok(Ok(connected)) => connected,
+        Ok(Err(e)) => return (None, Err(AttemptError::Unreachable(e))),
+        Err(_) => {
+            return (
+                None,
+                Err(AttemptError::Unreachable("connect timed out".to_string())),
+            );
+        }
+    };
+    let result = match timeout(
+        JOIN_EXCHANGE_TIMEOUT,
+        join_over_stream(stream, addr, local_host, &identity, &join_psk),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(AttemptError::Unreachable("join timed out".to_string())),
+    };
+    (Some(addr), result)
+}
+
 /// Discover candidate Space peers (via explicit `seed_addrs` and/or mDNS `join=<code_tag>`),
-/// attempt Mode-Join `XXpsk3(join_psk)`, and return either [`JoinAccepted`] or a typed
-/// [`JoinError`] (`WrongCredentials`, `OwnerOffline`, `JoinsClosed`).
+/// attempt Mode-Join against them, and return either [`JoinAccepted`] or a typed [`JoinError`].
 pub async fn join_space_discover_and_dial(
     local_host: HostInfo,
     identity: &NodeIdentity,
@@ -1176,141 +1325,320 @@ pub async fn join_space_discover_and_dial(
     enable_mdns: bool,
     discover_timeout: Duration,
 ) -> Result<JoinAccepted, JoinError> {
-    let mut saw_wrong_creds = false;
-    let mut saw_not_owner = false;
-    let mut saw_version_mismatch: Option<(u16, u16)> = None;
-    let mut tried_addrs: HashSet<SocketAddr> = HashSet::new();
-
-    // 1. Try explicit seed addresses first (loopback tests, CLI --connect, manual join).
-    for &addr in seed_addrs {
-        if !tried_addrs.insert(addr) {
-            continue;
-        }
-        match try_join_addr(addr, local_host.clone(), identity, secret.psk()).await {
-            Ok(accepted) => return Ok(accepted),
-            Err(JoinError::JoinsClosed) => return Err(JoinError::JoinsClosed),
-            Err(JoinError::VersionMismatch { local, remote }) => {
-                saw_version_mismatch = Some((local, remote));
-            }
-            Err(JoinError::OwnerOffline) => saw_not_owner = true,
-            Err(JoinError::WrongCredentials) => saw_wrong_creds = true,
-            Err(JoinError::Other(_)) => {
-                // Connection refused / unreachable seed address; keep checking remaining seeds
-                // and mDNS if enabled.
-            }
-        }
-    }
-
-    // 2. If mDNS is enabled, browse `_seam._tcp.local.` for peers matching `join=<code_tag>`.
+    let mut discovery = None;
+    let mut disc_rx = None;
     if enable_mdns {
-        let (disc_tx, disc_rx) = mpsc::channel(64);
-        if let Ok(handle) =
-            JoinDiscoveryHandle::start(local_host.id, &secret.code_tag_hex(), disc_tx)
-        {
-            let res = join_space_from_discovery_rx(
-                local_host,
-                identity,
-                secret.psk(),
-                disc_rx,
-                discover_timeout,
-                &mut tried_addrs,
-                &mut saw_wrong_creds,
-                &mut saw_not_owner,
-                &mut saw_version_mismatch,
-            )
-            .await;
-            handle.shutdown();
-            if let Some(done) = res {
-                return done;
+        let (disc_tx, rx) = mpsc::channel(64);
+        match JoinDiscoveryHandle::start(local_host.id, &secret.code_tag_hex(), disc_tx) {
+            Ok(handle) => {
+                discovery = Some(handle);
+                disc_rx = Some(rx);
             }
+            Err(_) if seed_addrs.is_empty() => {
+                return Err(JoinError::Other(
+                    "Can't search the local network. Check this computer's connection, or use Connect by IP."
+                        .to_string(),
+                ));
+            }
+            Err(_) => {}
         }
     }
-
-    if let Some((local, remote)) = saw_version_mismatch {
-        Err(JoinError::VersionMismatch { local, remote })
-    } else if saw_not_owner {
-        Err(JoinError::OwnerOffline)
-    } else if saw_wrong_creds {
-        Err(JoinError::WrongCredentials)
-    } else if !seed_addrs.is_empty() {
-        // Explicit seed address(es) were unreachable (e.g., owner offline / stopped).
-        Err(JoinError::OwnerOffline)
-    } else {
-        // mDNS found no peer with this join code -> generic WrongCredentials (same as wrong pw).
-        Err(JoinError::WrongCredentials)
-    }
+    let res = join_space_with_candidates(
+        local_host,
+        identity,
+        secret.psk(),
+        seed_addrs,
+        disc_rx,
+        discover_timeout,
+    )
+    .await;
+    drop(discovery);
+    res
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn join_space_from_discovery_rx(
+/// The join itself, with discovery handed in as a channel of candidates whose mDNS advertisement
+/// carried the tag of the typed join code (`None` when there is no discovery).
+///
+/// Every candidate is dialled as soon as it is known, all at the same time. An admission returns
+/// at once, and so does a reply that only someone holding the join secret can send. Any other
+/// failure is remembered while more candidates are accepted for a short, bounded time, and the
+/// most telling failure is reported:
+///
+/// - a candidate advertising the code rejected the handshake: [`JoinError::WrongPassword`];
+/// - a typed address rejected it: [`JoinError::WrongCredentials`];
+/// - a candidate advertising the code closed before the handshake: [`JoinError::TooManyAttempts`];
+/// - a typed address did that, or answered "not the owner": [`JoinError::OwnerOffline`];
+/// - candidates were known but none could be connected to: [`JoinError::Unreachable`];
+/// - nothing advertised the code and no address was given: [`JoinError::SpaceNotFound`].
+#[doc(hidden)]
+pub async fn join_space_with_candidates(
     local_host: HostInfo,
     identity: &NodeIdentity,
     join_psk: &[u8; 32],
-    mut disc_rx: mpsc::Receiver<crate::discovery::DiscoveredPeer>,
+    seed_addrs: &[SocketAddr],
+    mut disc_rx: Option<mpsc::Receiver<crate::discovery::DiscoveredPeer>>,
     discover_timeout: Duration,
-    tried_addrs: &mut HashSet<SocketAddr>,
-    saw_wrong_creds: &mut bool,
-    saw_not_owner: &mut bool,
-    saw_version_mismatch: &mut Option<(u16, u16)>,
-) -> Option<Result<JoinAccepted, JoinError>> {
-    let overall_deadline = Instant::now() + discover_timeout;
-    let mut non_owner_deadline: Option<Instant> = None;
+) -> Result<JoinAccepted, JoinError> {
+    let start = Instant::now();
+    let mut attempts: tokio::task::JoinSet<AttemptOutcome> = tokio::task::JoinSet::new();
+    // Addresses of every attempt, indexed by attempt ID.
+    let mut launched: Vec<Vec<SocketAddr>> = Vec::new();
+    let mut running: HashSet<usize> = HashSet::new();
+    // Address -> the attempt that is dialling it, or that found it unreachable.
+    let mut tried: HashMap<SocketAddr, usize> = HashMap::new();
+    // Addresses on which a computer answered the join (anything but "unreachable").
+    let mut answered: HashSet<SocketAddr> = HashSet::new();
+    // Advertisements that share an address with a running attempt, kept until it ends.
+    let mut queued: HashMap<usize, Vec<Vec<SocketAddr>>> = HashMap::new();
+    // Addresses handed to attempts so far, counted against MAX_JOIN_DIAL_ATTEMPTS.
+    let mut dialled = 0usize;
+    // Typed addresses are tried one after another: they may all be the same computer.
+    let mut seeds: VecDeque<SocketAddr> = VecDeque::new();
+    let mut seed_attempts: HashSet<usize> = HashSet::new();
+    for &addr in seed_addrs {
+        if !seeds.contains(&addr) {
+            seeds.push_back(addr);
+        }
+    }
+
+    let mut advertised: HashSet<SocketAddr> = HashSet::new();
+    let mut rejected: HashSet<SocketAddr> = HashSet::new();
+    let mut closed_early: HashSet<SocketAddr> = HashSet::new();
+    let mut not_owner = false;
+    let mut unreachable = false;
+    let mut version_mismatch: Option<(u16, u16)> = None;
+    let mut first_failure: Option<Instant> = None;
+
+    // Start one attempt for the addresses of `addrs` that are neither being dialled nor known
+    // to be unreachable. Returns its ID, or `None` when nothing is left to dial.
+    let launch = |attempts: &mut tokio::task::JoinSet<AttemptOutcome>,
+                  launched: &mut Vec<Vec<SocketAddr>>,
+                  running: &mut HashSet<usize>,
+                  tried: &mut HashMap<SocketAddr, usize>,
+                  dialled: &mut usize,
+                  addrs: &[SocketAddr]| {
+        let room = MAX_JOIN_DIAL_ATTEMPTS.saturating_sub(*dialled);
+        let mut fresh: Vec<SocketAddr> = Vec::new();
+        for addr in addrs {
+            if fresh.len() < room && !tried.contains_key(addr) && !fresh.contains(addr) {
+                fresh.push(*addr);
+            }
+        }
+        if fresh.is_empty() {
+            return None;
+        }
+        let id = launched.len();
+        for addr in &fresh {
+            tried.insert(*addr, id);
+        }
+        *dialled += fresh.len();
+        launched.push(fresh.clone());
+        running.insert(id);
+        let host = local_host.clone();
+        let identity = identity.clone();
+        let psk = Zeroizing::new(*join_psk);
+        attempts.spawn(async move {
+            let (connected, result) = attempt_candidate(fresh, host, identity, psk).await;
+            AttemptOutcome {
+                id,
+                connected,
+                result,
+            }
+        });
+        Some(id)
+    };
+
+    if let Some(addr) = seeds.pop_front() {
+        if let Some(id) = launch(
+            &mut attempts,
+            &mut launched,
+            &mut running,
+            &mut tried,
+            &mut dialled,
+            &[addr],
+        ) {
+            seed_attempts.insert(id);
+        }
+    }
 
     loop {
-        if tried_addrs.len() >= MAX_JOIN_DIAL_ATTEMPTS {
+        let now = Instant::now();
+        let listen_until = match first_failure {
+            Some(failed_at) => (failed_at + JOIN_SETTLE)
+                .max(start + JOIN_MIN_LISTEN)
+                .min(start + discover_timeout),
+            None => start + discover_timeout,
+        };
+        let listening =
+            disc_rx.is_some() && now < listen_until && dialled < MAX_JOIN_DIAL_ATTEMPTS;
+        if !listening && attempts.is_empty() {
             break;
         }
-        let now = Instant::now();
-        let effective_deadline = match non_owner_deadline {
-            Some(d) => overall_deadline.min(d),
-            None => overall_deadline,
+        // Every attempt is bounded by its own timeouts. Once a candidate has answered, the others
+        // are not waited for that long, except typed addresses, which are tried in turn.
+        let give_up_at = if listening {
+            listen_until
+        } else if answered.is_empty() || running.iter().any(|id| seed_attempts.contains(id)) {
+            now + JOIN_CONNECT_TIMEOUT + JOIN_EXCHANGE_TIMEOUT
+        } else {
+            listen_until.max(first_failure.unwrap_or(now)) + JOIN_PENDING_GRACE
         };
-        let Some(rem) = effective_deadline.checked_duration_since(now) else {
+        if !listening && now >= give_up_at {
             break;
-        };
+        }
 
-        match timeout(rem, disc_rx.recv()).await {
-            Ok(Some(peer)) => {
+        tokio::select! {
+            peer = async {
+                match disc_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => None,
+                }
+            }, if listening => {
+                let Some(peer) = peer else {
+                    disc_rx = None;
+                    continue;
+                };
                 if peer.version != 0 && peer.version != PROTOCOL_VERSION {
-                    *saw_version_mismatch = Some((PROTOCOL_VERSION, peer.version));
+                    version_mismatch = Some((PROTOCOL_VERSION, peer.version));
+                    first_failure.get_or_insert_with(Instant::now);
                     continue;
                 }
-                for addr in peer.addrs {
-                    if tried_addrs.len() >= MAX_JOIN_DIAL_ATTEMPTS {
-                        break;
-                    }
-                    if !crate::discovery::is_dialable_peer_addr(addr) || !tried_addrs.insert(addr) {
-                        continue;
-                    }
-                    match try_join_addr(addr, local_host.clone(), identity, join_psk).await {
-                        Ok(accepted) => return Some(Ok(accepted)),
-                        Err(JoinError::JoinsClosed) => return Some(Err(JoinError::JoinsClosed)),
-                        Err(JoinError::VersionMismatch { local, remote }) => {
-                            *saw_version_mismatch = Some((local, remote));
-                        }
-                        Err(JoinError::OwnerOffline) => {
-                            *saw_not_owner = true;
-                            if non_owner_deadline.is_none() {
-                                non_owner_deadline = Some(Instant::now() + OWNER_MDNS_GRACE);
-                            }
-                            break;
-                        }
-                        Err(JoinError::WrongCredentials) => {
-                            // Never abort mDNS discovery on the first WrongCredentials reply:
-                            // mDNS `role=owner` is unauthenticated, so a LAN spoofer can answer
-                            // first and reject msg3. Record the failure, skip the rest of this
-                            // peer's addresses, and keep trying other candidates until timeout.
-                            *saw_wrong_creds = true;
-                            break;
-                        }
-                        Err(JoinError::Other(_)) => {}
+                let addrs: Vec<SocketAddr> = peer
+                    .addrs
+                    .into_iter()
+                    .filter(|addr| crate::discovery::is_dialable_peer_addr(*addr))
+                    .collect();
+                advertised.extend(addrs.iter().copied());
+                if addrs.iter().any(|addr| answered.contains(addr)) {
+                    // The computer at one of these addresses has already answered. A second
+                    // handshake would only spend another failure of its rate limit.
+                    continue;
+                }
+                let in_flight = addrs
+                    .iter()
+                    .filter_map(|addr| tried.get(addr).copied())
+                    .find(|id| running.contains(id));
+                match in_flight {
+                    // Probably the same computer as that attempt. Decide when it has ended.
+                    Some(id) => queued.entry(id).or_default().push(addrs),
+                    None => {
+                        launch(
+                            &mut attempts,
+                            &mut launched,
+                            &mut running,
+                            &mut tried,
+                            &mut dialled,
+                            &addrs,
+                        );
                     }
                 }
             }
-            Ok(None) | Err(_) => break,
+            done = attempts.join_next(), if !attempts.is_empty() => {
+                let Some(Ok(AttemptOutcome { id, connected, result })) = done else {
+                    continue;
+                };
+                running.remove(&id);
+                let is_seed = seed_attempts.contains(&id);
+                let mut try_next_seed = false;
+                let mut got_answer = true;
+                match result {
+                    Ok(accepted) => return Ok(accepted),
+                    Err(AttemptError::Join(JoinError::JoinsClosed)) => {
+                        return Err(JoinError::JoinsClosed);
+                    }
+                    Err(AttemptError::Join(JoinError::Other(msg))) => {
+                        return Err(JoinError::Other(msg));
+                    }
+                    Err(AttemptError::Join(JoinError::VersionMismatch { local, remote })) => {
+                        version_mismatch = Some((local, remote));
+                    }
+                    Err(AttemptError::Join(JoinError::OwnerOffline)) => {
+                        not_owner = true;
+                        try_next_seed = is_seed;
+                    }
+                    Err(AttemptError::Join(_)) => {
+                        // Never stop at the first rejection: mDNS `role=owner` is not
+                        // authenticated, so a LAN spoofer can answer first. Other candidates
+                        // stay in play until the listening window closes (SEAM-08-08).
+                        rejected.extend(connected);
+                    }
+                    Err(AttemptError::ClosedEarly) => {
+                        closed_early.extend(connected);
+                        try_next_seed = is_seed;
+                    }
+                    Err(AttemptError::Unreachable(_)) => {
+                        unreachable = true;
+                        got_answer = false;
+                        try_next_seed = is_seed;
+                    }
+                }
+                first_failure.get_or_insert_with(Instant::now);
+                if got_answer {
+                    // Only the address that answered is settled. The other addresses of this
+                    // attempt were merely listed next to it, by an advertisement nobody has
+                    // authenticated: they stay open for a candidate that lists them without it.
+                    for addr in &launched[id] {
+                        if tried.get(addr) == Some(&id) {
+                            tried.remove(addr);
+                        }
+                    }
+                    answered.extend(connected);
+                }
+                for addrs in queued.remove(&id).unwrap_or_default() {
+                    if addrs.iter().any(|addr| answered.contains(addr)) {
+                        continue;
+                    }
+                    launch(
+                        &mut attempts,
+                        &mut launched,
+                        &mut running,
+                        &mut tried,
+                        &mut dialled,
+                        &addrs,
+                    );
+                }
+                if try_next_seed {
+                    while let Some(addr) = seeds.pop_front() {
+                        if answered.contains(&addr) {
+                            continue;
+                        }
+                        if let Some(next) = launch(
+                            &mut attempts,
+                            &mut launched,
+                            &mut running,
+                            &mut tried,
+                            &mut dialled,
+                            &[addr],
+                        ) {
+                            seed_attempts.insert(next);
+                            break;
+                        }
+                    }
+                }
+            }
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(give_up_at)) => {}
         }
     }
-    None
+
+    // The mDNS tag is derived from the code alone, and anyone on the network can read it. So "a
+    // computer advertising this code rejected us" already tells the joiner that the password is
+    // the wrong part, without the owner sending anything more than it did before.
+    let seen = |set: &HashSet<SocketAddr>| set.iter().any(|addr| advertised.contains(addr));
+    Err(if let Some((local, remote)) = version_mismatch {
+        JoinError::VersionMismatch { local, remote }
+    } else if seen(&rejected) {
+        JoinError::WrongPassword
+    } else if !rejected.is_empty() {
+        JoinError::WrongCredentials
+    } else if seen(&closed_early) {
+        JoinError::TooManyAttempts
+    } else if not_owner || !closed_early.is_empty() {
+        JoinError::OwnerOffline
+    } else if unreachable {
+        JoinError::Unreachable
+    } else {
+        JoinError::SpaceNotFound
+    })
 }
 
 #[cfg(test)]
@@ -1657,7 +1985,8 @@ mod tests {
                 .unwrap();
         });
 
-        // Feed the spoofed `role=owner` candidate FIRST, followed by the real owner candidate.
+        // Feed the spoofed `role=owner` candidate FIRST. The real owner is only heard of well
+        // after the spoofer has rejected the join.
         let (disc_tx, disc_rx) = mpsc::channel(8);
         disc_tx
             .send(crate::discovery::DiscoveredPeer {
@@ -1670,49 +1999,165 @@ mod tests {
             })
             .await
             .unwrap();
-        disc_tx
-            .send(crate::discovery::DiscoveredPeer {
-                host_id: owner_host.id,
-                name: owner_host.name.clone(),
-                os: Some(Os::Windows),
-                version: PROTOCOL_VERSION,
-                is_owner: true,
-                addrs: vec![real_addr],
-            })
-            .await
-            .unwrap();
-        drop(disc_tx);
+        let real_peer = crate::discovery::DiscoveredPeer {
+            host_id: owner_host.id,
+            name: owner_host.name.clone(),
+            os: Some(Os::Windows),
+            version: PROTOCOL_VERSION,
+            is_owner: true,
+            addrs: vec![real_addr],
+        };
+        let feeder = tokio::spawn(async move {
+            let _ = fake_task.await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let _ = disc_tx.send(real_peer).await;
+            // Keep the browse open, as a live mDNS browse would be.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(disc_tx);
+        });
 
-        let mut tried = HashSet::new();
-        let mut saw_wrong = false;
-        let mut saw_not_owner = false;
-        let mut saw_ver = None;
-        let outcome = join_space_from_discovery_rx(
+        let accepted = join_space_with_candidates(
             joiner_host.clone(),
             &joiner_id,
             good_secret.psk(),
-            disc_rx,
-            Duration::from_secs(2),
-            &mut tried,
-            &mut saw_wrong,
-            &mut saw_not_owner,
-            &mut saw_ver,
+            &[],
+            Some(disc_rx),
+            DEFAULT_JOIN_DISCOVERY_TIMEOUT,
         )
-        .await;
-
-        let accepted = outcome
-            .expect("join must continue past spoofed role=owner to real owner")
-            .expect("real owner must accept join");
+        .await
+        .expect("join must continue past the spoofed role=owner to the real owner");
         assert_eq!(accepted.owner_addr, real_addr);
         assert!(space_state_has_member(
             &accepted.space_state,
             joiner_host.id,
             joiner_id.noise_public()
         ));
-        assert!(saw_wrong, "spoofed owner rejection should have been observed");
 
-        let _ = fake_task.await;
+        feeder.abort();
         real_task.await.unwrap();
+    }
+
+    fn advert(n: u128, addrs: Vec<SocketAddr>) -> crate::discovery::DiscoveredPeer {
+        crate::discovery::DiscoveredPeer {
+            host_id: Uuid::from_u128(n),
+            name: "Advertised".to_string(),
+            os: Some(Os::Windows),
+            version: PROTOCOL_VERSION,
+            is_owner: true,
+            addrs,
+        }
+    }
+
+    /// A listener that runs the owner side of the join handshake with `psk` on every connection
+    /// and counts them. It admits whoever gets through.
+    async fn spawn_owner(
+        psk: [u8; 32],
+    ) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&connections);
+        let owner_id = NodeIdentity::generate();
+        let owner_host = sample_host(900, "Owner", Os::Windows);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut hs) = crate::transport::noise_handshake_responder(
+                    stream,
+                    owner_id.noise_private(),
+                    |_| Ok(psk),
+                )
+                .await
+                else {
+                    continue;
+                };
+                let Ok(Message::JoinRequest { host, .. }) = hs.reader.read_message().await else {
+                    continue;
+                };
+                let st0 = create_initial_space_state(&owner_host, "Space".into(), true, &owner_id);
+                let st1 =
+                    space_state_admit_member(&st0, &host, hs.remote_static_pub, &owner_id).unwrap();
+                let _ = hs
+                    .writer
+                    .write_message(&Message::JoinReply(JoinReply::Accepted {
+                        space_state: st1,
+                        member_psk: [9; 32],
+                    }))
+                    .await;
+            }
+        });
+        (addr, connections)
+    }
+
+    /// SEAM-08-08: a spoofed advertisement that lists the real owner's address next to its own
+    /// must not make the joiner treat the owner's address as already answered.
+    #[tokio::test]
+    async fn spoofed_advert_listing_the_owners_address_does_not_shut_the_owner_out() {
+        let good = SpaceSecret::from_code_and_password("SP00F-L1ST5", Some("right-pass")).unwrap();
+        let (real_addr, _) = spawn_owner(*good.psk()).await;
+        let (fake_addr, _) = spawn_owner([0x5A; 32]).await;
+
+        let (disc_tx, disc_rx) = mpsc::channel(8);
+        disc_tx.send(advert(1, vec![fake_addr, real_addr])).await.unwrap();
+        let real = advert(2, vec![real_addr]);
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = disc_tx.send(real).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(disc_tx);
+        });
+
+        let accepted = join_space_with_candidates(
+            sample_host(60, "Joiner", Os::MacOs),
+            &NodeIdentity::generate(),
+            good.psk(),
+            &[],
+            Some(disc_rx),
+            DEFAULT_JOIN_DISCOVERY_TIMEOUT,
+        )
+        .await
+        .expect("the real owner must still be dialled");
+        assert_eq!(accepted.owner_addr, real_addr);
+        feeder.abort();
+    }
+
+    /// One wrong password must cost the owner's rate limit one failure, however many times and
+    /// with however many addresses mDNS reports that computer.
+    #[tokio::test]
+    async fn a_computer_advertised_twice_gets_one_handshake() {
+        let good = SpaceSecret::from_code_and_password("TW1CE-ADV3R", Some("right-pass")).unwrap();
+        let bad = SpaceSecret::from_code_and_password("TW1CE-ADV3R", Some("wrong-pass")).unwrap();
+        let (owner_addr, connections) = spawn_owner(*good.psk()).await;
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        let (disc_tx, disc_rx) = mpsc::channel(8);
+        disc_tx.send(advert(1, vec![owner_addr])).await.unwrap();
+        let again = advert(1, vec![owner_addr, dead]);
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = disc_tx.send(again).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(disc_tx);
+        });
+
+        let started = Instant::now();
+        let err = join_space_with_candidates(
+            sample_host(61, "Joiner", Os::MacOs),
+            &NodeIdentity::generate(),
+            bad.psk(),
+            &[],
+            Some(disc_rx),
+            DEFAULT_JOIN_DISCOVERY_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        feeder.abort();
+        assert_eq!(err, JoinError::WrongPassword);
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1755,28 +2200,18 @@ mod tests {
             .unwrap();
         drop(disc_tx);
 
-        let mut tried = HashSet::new();
-        let mut saw_wrong = false;
-        let mut saw_not_owner = false;
-        let mut saw_ver = None;
-        let outcome = join_space_from_discovery_rx(
+        let outcome = join_space_with_candidates(
             joiner_host,
             &joiner_id,
             bad_secret.psk(),
-            disc_rx,
+            &[],
+            Some(disc_rx),
             Duration::from_millis(300),
-            &mut tried,
-            &mut saw_wrong,
-            &mut saw_not_owner,
-            &mut saw_ver,
         )
         .await;
 
-        assert!(
-            outcome.is_none(),
-            "loop must finish without early abort so all candidates are tried"
-        );
-        assert!(saw_wrong);
+        // The candidate advertised the code and rejected the handshake: the password is wrong.
+        assert_eq!(outcome.unwrap_err(), JoinError::WrongPassword);
         let _ = owner_task.await;
     }
 
@@ -1998,6 +2433,7 @@ mod tests {
 
         // 1. mDNS discovery: v8 joiner seeing a v7 owner (`ver=7`) reports VersionMismatch(8, 7)
         //    without even dialing.
+        let old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (disc_tx, disc_rx) = mpsc::channel(4);
         disc_tx
             .send(crate::discovery::DiscoveredPeer {
@@ -2006,35 +2442,43 @@ mod tests {
                 os: Some(Os::Windows),
                 version: 7,
                 is_owner: true,
-                addrs: vec!["127.0.0.1:1".parse().unwrap()],
+                addrs: vec![old_listener.local_addr().unwrap()],
             })
             .await
             .unwrap();
-        drop(disc_tx);
 
-        let mut tried = HashSet::new();
-        let mut saw_wrong = false;
-        let mut saw_not_owner = false;
-        let mut saw_ver = None;
-        let outcome = join_space_from_discovery_rx(
+        // The browse stays open (`disc_tx` is alive), as it does in the app. The answer must not
+        // wait for the whole discovery window.
+        let mdns_started = Instant::now();
+        let ver_err = join_space_with_candidates(
             joiner_host.clone(),
             &joiner_id,
             secret.psk(),
-            disc_rx,
-            Duration::from_millis(300),
-            &mut tried,
-            &mut saw_wrong,
-            &mut saw_not_owner,
-            &mut saw_ver,
+            &[],
+            Some(disc_rx),
+            DEFAULT_JOIN_DISCOVERY_TIMEOUT,
         )
-        .await;
-        assert!(outcome.is_none());
-        assert!(tried.is_empty(), "must not dial a mismatched mDNS version");
-        assert_eq!(saw_ver, Some((PROTOCOL_VERSION, 7)));
-        let ver_err = JoinError::VersionMismatch {
-            local: PROTOCOL_VERSION,
-            remote: 7,
-        };
+        .await
+        .unwrap_err();
+        assert!(
+            mdns_started.elapsed() < Duration::from_secs(2),
+            "version mismatch took {:?}",
+            mdns_started.elapsed()
+        );
+        drop(disc_tx);
+        assert!(
+            timeout(Duration::from_millis(100), old_listener.accept())
+                .await
+                .is_err(),
+            "must not dial a mismatched mDNS version"
+        );
+        assert_eq!(
+            ver_err,
+            JoinError::VersionMismatch {
+                local: PROTOCOL_VERSION,
+                remote: 7,
+            }
+        );
         assert!(ver_err.user_message().contains("v8"));
         assert!(ver_err.user_message().contains("v7"));
 

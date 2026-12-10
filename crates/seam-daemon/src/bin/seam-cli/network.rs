@@ -10,9 +10,10 @@ use super::{
 };
 use anyhow::{ensure, Result};
 use seam_daemon::mock::InjectedEvent;
+use seam_daemon::{AudioState, Engine, MockAudioHandle};
 use serde::Serialize;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,7 @@ struct Traffic {
     drops: AtomicU64,
     tcp_bytes: AtomicU64,
     tcp_recoveries: AtomicU64,
+    audio_packets: AtomicU64,
 }
 
 struct Link {
@@ -73,6 +75,12 @@ pub(super) struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     ordered_udp_race_us: Option<LatencySummary>,
     injection_gap_us: LatencySummary,
+    /// What a 60 Hz screen shows of the pointer. Motion scenarios only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steadiness: Option<Steadiness>,
+    /// Encrypted audio datagrams that crossed the relay and non-silent frames the sink played.
+    audio_udp_packets: u64,
+    audio_frames_played: usize,
     gaps_over_16ms: usize,
     gaps_over_33ms: usize,
     latency_over_16ms: usize,
@@ -90,7 +98,163 @@ impl std::fmt::Display for Report {
         write!(f, "{:?}/{} (TCP {}): {} captures ({:.1} Hz), {} unrepaired; latency p50/p99/max {:.0}/{:.0}/{:.0} us; gaps >16/33ms {}/{}; UDP {}/{} dropped, {} bytes; TCP {} bytes; {:.2} KiB/s",
             self.profile, self.scenario, self.tcp_impairment, self.captures, self.capture_rate_hz, self.unrepaired_tail,
             self.latency_us.p50_us, self.latency_us.p99_us, self.latency_us.max_us, self.gaps_over_16ms,
-            self.gaps_over_33ms, self.udp_drops, self.udp_packets, self.udp_bytes, self.tcp_bytes, self.payload_kib_per_s)
+            self.gaps_over_33ms, self.udp_drops, self.udp_packets, self.udp_bytes, self.tcp_bytes, self.payload_kib_per_s)?;
+        if let Some(s) = &self.steadiness {
+            write!(f, "; 60 Hz frames {:.0}: frozen {:.2}, jumps {:.2}, worst {:.1} px, error rms {:.2} px, longest freeze {:.1} ms",
+                s.frames, s.frozen_frames, s.jump_frames, s.worst_frame_px, s.frame_error_rms_px, s.longest_freeze_ms)?;
+        }
+        if self.audio_udp_packets > 0 {
+            write!(f, "; audio {} packets, {} frames played", self.audio_udp_packets, self.audio_frames_played)?;
+        }
+        Ok(())
+    }
+}
+
+/// The pointer as a 60 Hz screen shows it, compared with the motion that was captured.
+/// Counts are averaged over four frame phases so that one lucky alignment cannot hide a freeze.
+#[derive(Serialize, Debug, PartialEq)]
+pub(super) struct Steadiness {
+    frames: f64,
+    /// Frames in which the pointer stood still while captured motion was still owed to it.
+    frozen_frames: f64,
+    /// Frames that moved the pointer more than twice the motion captured in a full frame.
+    jump_frames: f64,
+    worst_frame_px: f64,
+    /// RMS difference between the movement shown and the movement captured in each frame.
+    frame_error_rms_px: f64,
+    longest_freeze_ms: f64,
+}
+
+const FRAME: Duration = Duration::from_micros(16_667);
+const FRAME_PHASES: u32 = 4;
+
+/// `captures` are one unit of motion each. `injections` are `(time, units)` in order.
+fn steadiness(captures: &[Instant], injections: &[(Instant, f64)], period: Duration) -> Steadiness {
+    let nominal = FRAME.as_secs_f64() / period.as_secs_f64();
+    let end = injections.last().map_or(captures[captures.len() - 1], |i| {
+        i.0.max(captures[captures.len() - 1])
+    });
+    let (mut frames, mut frozen, mut jumps) = (0u64, 0u64, 0u64);
+    let (mut worst, mut squares, mut longest) = (0.0f64, 0.0f64, 0u64);
+    for phase in 0..FRAME_PHASES {
+        let mut edge = captures[0] + FRAME * phase / FRAME_PHASES;
+        let (mut c, mut i) = (0, 0);
+        while c < captures.len() && captures[c] <= edge {
+            c += 1;
+        }
+        let mut shown_total = 0.0;
+        while i < injections.len() && injections[i].0 <= edge {
+            shown_total += injections[i].1;
+            i += 1;
+        }
+        let mut run = 0u64;
+        while edge < end {
+            edge += FRAME;
+            let before = c;
+            while c < captures.len() && captures[c] <= edge {
+                c += 1;
+            }
+            let mut shown = 0.0;
+            while i < injections.len() && injections[i].0 <= edge {
+                shown += injections[i].1;
+                i += 1;
+            }
+            shown_total += shown;
+            let captured = (c - before) as f64;
+            let owed = c as f64 - shown_total;
+            frames += 1;
+            if shown == 0.0 && owed >= (nominal / 2.0).max(1.0) {
+                frozen += 1;
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+            jumps += u64::from(shown > 2.0 * nominal + 1.0);
+            worst = worst.max(shown);
+            squares += (shown - captured).powi(2);
+        }
+    }
+    let phases = f64::from(FRAME_PHASES);
+    Steadiness {
+        frames: frames as f64 / phases,
+        frozen_frames: frozen as f64 / phases,
+        jump_frames: jumps as f64 / phases,
+        worst_frame_px: worst,
+        frame_error_rms_px: (squares / frames.max(1) as f64).sqrt(),
+        longest_freeze_ms: longest as f64 * FRAME.as_secs_f64() * 1000.0,
+    }
+}
+
+/// A real Opus stream between the two mock hosts: 10 ms frames of a sine wave pushed into the
+/// sender's in-memory capture, encoded, sent on the audio lane and played by the mock sink.
+pub(super) struct AudioStream {
+    stop: Arc<AtomicBool>,
+    feeder: Option<std::thread::JoinHandle<()>>,
+    sink: MockAudioHandle,
+}
+
+fn loud_frames(sink: &MockAudioHandle) -> usize {
+    let mut loud = 0;
+    sink.wait_for_played(Duration::ZERO, |frames| {
+        loud = frames
+            .iter()
+            .filter(|f| f.iter().any(|s| s.abs() > 0.05))
+            .count();
+        true
+    });
+    loud
+}
+
+impl AudioStream {
+    pub fn start(
+        sender: &Engine,
+        sender_mock: &MockHandle,
+        sink: &Engine,
+        sink_mock: &MockHandle,
+    ) -> Result<Self> {
+        sender.set_audio_output_host(Some(sink.snapshot().local.id))?;
+        let (capture, playback) = (sender_mock.audio(), sink_mock.audio());
+        super::wait_for("audio stream", || {
+            sender.snapshot().audio.state == AudioState::Streaming
+                && capture.is_capture_running()
+                && playback.is_playback_running()
+        })?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let feeder = std::thread::Builder::new()
+            .name("bench-audio-feed".into())
+            .spawn(move || {
+                let mut pcm = [0.0f32; seam_audio::FRAME_FLOATS];
+                let mut sample = 0u64;
+                let mut next = Instant::now();
+                while !stopped.load(Ordering::Acquire) {
+                    for pair in pcm.as_chunks_mut::<2>().0 {
+                        let t = sample as f32 / 48_000.0;
+                        pair.fill((std::f32::consts::TAU * 440.0 * t).sin() * 0.45);
+                        sample += 1;
+                    }
+                    capture.push_capture_pcm(&pcm);
+                    next += Duration::from_millis(10);
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                }
+            })?;
+        let stream = Self {
+            stop,
+            feeder: Some(feeder),
+            sink: playback,
+        };
+        super::wait_for("audible mock playback", || loud_frames(&stream.sink) > 0)?;
+        Ok(stream)
+    }
+}
+
+impl Drop for AudioStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(feeder) = self.feeder.take() {
+            let _ = feeder.join();
+        }
     }
 }
 
@@ -103,7 +267,8 @@ fn resume_at(start: Instant, at: Instant) -> Instant {
     }
     let phase = elapsed % 1_400_000;
     if (450_000..550_000).contains(&phase) {
-        at + Duration::from_micros(550_000 - phase)
+        // One instant for the whole stall, so that the relay releases its queue in order.
+        start + Duration::from_micros(elapsed - phase + 550_000)
     } else {
         at
     }
@@ -295,26 +460,43 @@ fn active_gap(
 
 async fn udp(socket: UdpSocket, owner: SocketAddr, link: Arc<Link>) -> std::io::Result<()> {
     let mut pending = BinaryHeap::new();
+    // Datagrams released at the same instant leave in the order they came in, as a radio
+    // queue would send them. Without the counter the heap would order them by ciphertext.
+    let mut queued = 0u64;
     let mut buf = [0; 2048];
-    let mut index = [0u64; 6]; // Forward motion, keepalive, reverse UDP, TCP (3/4), forward copies (5).
+    // Forward motion, keepalive, reverse UDP, TCP (3/4), forward copies (5), audio each way (6/7).
+    let mut index = [0u64; 8];
+    // Audio leaves each host from its own socket. Its session ID names the direction.
+    let mut sessions: HashMap<[u8; 4], SocketAddr> = HashMap::new();
     let mut epoch = *link.start.lock().expect("relay clock");
     loop {
-        let due = pending.peek().map(|Reverse((at, _, _))| *at);
+        let due = pending.peek().map(|Reverse((at, _, _, _))| *at);
         tokio::select! {
             biased;
             _ = async { if let Some(at) = due { sleep_until(at).await; } }, if due.is_some() => {
-                let Reverse((_, dst, bytes)): Reverse<(_, SocketAddr, Vec<u8>)> = pending.pop().unwrap();
+                let Reverse((_, _, dst, bytes)): Reverse<(_, u64, SocketAddr, Vec<u8>)> = pending.pop().unwrap();
                 socket.send_to(&bytes, dst).await?;
             }
             result = socket.recv_from(&mut buf) => {
                 let (len, src) = result?;
                 let Some(joiner) = *link.joiner.lock().expect("relay endpoint") else { continue };
-                let dst = if src == joiner { owner } else if src == owner { joiner } else { continue };
+                if len < 5 { continue; }
+                let session: [u8; 4] = buf[..4].try_into().unwrap();
+                let known = src == joiner || src == owner;
+                let dst = if src == joiner { owner } else if src == owner { joiner }
+                    else if buf[4] != 0 {
+                        let Some(dst) = sessions.get(&session) else { continue };
+                        *dst
+                    } else { continue };
+                if known { sessions.insert(session, dst); }
                 let start = *link.start.lock().expect("relay clock");
-                if start != epoch { index = [0; 6]; epoch = start; }
+                if start != epoch { index = [0; 8]; epoch = start; }
                 let now = Instant::now();
                 // Exclusive workloads distinguish encrypted copies from equally sized motion.
-                let class = if src == owner { 2 } else if len == 36 { 1 }
+                let class = if !known {
+                        link.traffic.audio_packets.fetch_add(1, Ordering::Relaxed);
+                        if dst == owner { 6 } else { 7 }
+                    } else if src == owner { 2 } else if len == 36 { 1 }
                     else if link.reliable_workload.load(Ordering::Relaxed) {
                         link.traffic.copies.fetch_add(1, Ordering::Relaxed);
                         5
@@ -346,10 +528,11 @@ async fn udp(socket: UdpSocket, owner: SocketAddr, link: Arc<Link>) -> std::io::
                         }
                         due = resume_at(start, due).max(resume_at(start, at));
                     }
-                    if due <= Instant::now() {
+                    if due <= Instant::now() && pending.is_empty() {
                         socket.send_to(&buf[..len], dst).await?;
                     } else {
-                        pending.push(Reverse((due.into(), dst, buf[..len].to_vec())));
+                        queued += 1;
+                        pending.push(Reverse((due.into(), queued, dst, buf[..len].to_vec())));
                     }
                 }
             }
@@ -407,7 +590,12 @@ impl Relay {
         *self.link.joiner.lock().expect("relay endpoint") = Some(addr);
     }
 
-    pub fn measure(&self, source: &MockHandle, target: &MockHandle) -> Result<Vec<Report>> {
+    pub fn measure(
+        &self,
+        source: &MockHandle,
+        target: &MockHandle,
+        audio: Option<&AudioStream>,
+    ) -> Result<Vec<Report>> {
         #[cfg(windows)]
         let client = self
             .link
@@ -454,6 +642,7 @@ impl Relay {
         let only = std::env::var("SEAM_INPUT_SCENARIO").ok();
         for (name, input, count, ms) in [
             ("motion_1000hz", Input::Motion, 3200, 1),
+            ("motion_125hz", Input::Motion, 400, 8),
             ("motion_stop_start", Input::MotionBursts, 2048, 1),
             ("keys", Input::Keys, 800, 4),
             ("buttons", Input::Buttons, 800, 4),
@@ -479,8 +668,12 @@ impl Relay {
                 &traffic.tcp_bytes,
                 &traffic.tcp_recoveries,
                 &traffic.copies,
+                &traffic.audio_packets,
             ];
             let before = counters.map(|c| c.load(Ordering::Relaxed));
+            if let Some(audio) = audio {
+                audio.sink.clear_played();
+            }
             target.clear_injected();
             input_trace::start(count);
             let period = Duration::from_millis(ms);
@@ -512,8 +705,13 @@ impl Relay {
             #[cfg(windows)]
             let segments = shim.as_ref().map(|shim| shim.report()).transpose()?;
             let elapsed = start.elapsed();
-            let [udp_packets, udp_bytes, udp_drops, tcp_bytes, tcp_recoveries, udp_input_copies] =
+            let [udp_packets, udp_bytes, udp_drops, tcp_bytes, tcp_recoveries, udp_input_copies, audio_udp_packets] =
                 std::array::from_fn(|i| counters[i].load(Ordering::Relaxed) - before[i]);
+            let audio_frames_played = audio.map_or(0, |a| loud_frames(&a.sink));
+            ensure!(
+                audio.is_none() || (audio_udp_packets > 0 && audio_frames_played > 0),
+                "{name}: the audio stream did not run"
+            );
             let capture = &marks[Stage::Capture as usize];
             let inject = &marks[Stage::Inject as usize];
             let events = target.injected();
@@ -622,6 +820,13 @@ impl Relay {
                 radio_wait_us: LatencySummary::from_samples(&radio_wait),
                 ordered_udp_race_us,
                 injection_gap_us: LatencySummary::from_samples(&gaps),
+                steadiness: input.motion().then(|| {
+                    let captures: Vec<_> = capture.iter().map(|c| c.1).collect();
+                    let injections: Vec<_> = inject.iter().map(|&(delta, at)| (at, delta as f64)).collect();
+                    steadiness(&captures, &injections, period)
+                }),
+                audio_udp_packets,
+                audio_frames_played,
                 gaps_over_16ms: gaps.iter().filter(|&&v| v > 16_000).count(),
                 gaps_over_33ms: gaps.iter().filter(|&&v| v > 33_000).count(),
                 latency_over_16ms: total.iter().filter(|&&v| v > 16_000).count(),
@@ -666,6 +871,28 @@ impl Drop for Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steadiness_counts_a_freeze_and_the_jump_that_ends_it() {
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let captures: Vec<_> = (0..=200).map(ms).collect();
+        // Delivered at once every millisecond, except for 50 ms that arrive together at 100 ms.
+        let even: Vec<_> = (0..=200).map(|n| (ms(n), 1.0)).collect();
+        let smooth = steadiness(&captures, &even, Duration::from_millis(1));
+        assert_eq!((smooth.frozen_frames, smooth.jump_frames), (0.0, 0.0));
+        assert!(smooth.frame_error_rms_px < 1.0 && smooth.worst_frame_px < 18.0);
+
+        let stalled: Vec<_> = (0..=200)
+            .filter(|n| !(50..100).contains(n))
+            .map(|n| (ms(n), if n == 100 { 51.0 } else { 1.0 }))
+            .collect();
+        let rough = steadiness(&captures, &stalled, Duration::from_millis(1));
+        assert!((2.0..=3.0).contains(&rough.frozen_frames), "{rough:?}");
+        assert_eq!(rough.jump_frames, 1.0);
+        assert!(rough.worst_frame_px > 51.0 && rough.longest_freeze_ms > 33.0);
+        assert!(rough.frame_error_rms_px > 5.0);
+    }
 
     #[test]
     fn scan_includes_open_gaps_between_dwells() {

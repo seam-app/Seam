@@ -5,7 +5,7 @@ mod cold;
 #[path = "network.rs"]
 mod network;
 
-use super::NetworkProfile;
+use super::{AudioFlow, NetworkProfile};
 
 use std::fs;
 use std::path::Path;
@@ -411,6 +411,7 @@ fn loopback(
     spikes: bool,
     idle_trials: Option<u32>,
     profile: Option<NetworkProfile>,
+    audio: Option<AudioFlow>,
 ) -> Result<Output> {
     let (a, mock_a) = start(root, "owner", profile)?;
     let (b, mock_b) = start(root, "joiner", profile)?;
@@ -463,7 +464,15 @@ fn loopback(
     );
     a.set_layout_with_base(layout, None)?;
     if let Some(relay) = relay {
-        return Ok(Output::Network(relay.measure(&mock_b, &mock_a)?));
+        // Motion runs from the joiner to the owner. Real Opus frames share the relay with it.
+        let stream = audio
+            .map(|flow| match flow {
+                AudioFlow::With => network::AudioStream::start(&b, &mock_b, &a, &mock_a),
+                AudioFlow::Against => network::AudioStream::start(&a, &mock_a, &b, &mock_b),
+            })
+            .transpose()?;
+        let reports = relay.measure(&mock_b, &mock_a, stream.as_ref())?;
+        return Ok(Output::Network(reports));
     }
     if let Some(count) = idle_trials {
         return Ok(Output::Stages(vec![cold::measure(
@@ -595,12 +604,13 @@ pub fn run(
     spikes: bool,
     idle_trials: Option<u32>,
     profile: Option<NetworkProfile>,
+    audio: Option<AudioFlow>,
 ) -> Result<()> {
     seam_platform::init_process();
     let _timer = seam_net::priority::ScopedTimerResolution::acquire_1ms();
     let root = std::env::temp_dir().join(format!("seam-input-bench-{}", Uuid::new_v4()));
     fs::create_dir(&root)?;
-    let result = loopback(&root, spikes, idle_trials, profile);
+    let result = loopback(&root, spikes, idle_trials, profile, audio);
     fs::remove_dir_all(&root)?;
     let reports = result?;
     if json {

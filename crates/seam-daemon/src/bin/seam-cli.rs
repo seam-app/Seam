@@ -83,6 +83,10 @@ enum Commands {
         /// selects the cycle 1 stream model instead.
         #[arg(long, requires = "input_loopback", conflicts_with_all = ["input_spikes", "input_idle_trials"])]
         input_network: Option<NetworkProfile>,
+        /// Stream mock audio through the same relay while input is measured: `with` sends it
+        /// from the computer whose mouse is moving, `against` sends it towards that computer.
+        #[arg(long, requires = "input_network")]
+        input_audio: Option<AudioFlow>,
         /// Benchmark duration in seconds (default 10).
         #[arg(long, default_value_t = 10)]
         duration: u64,
@@ -122,6 +126,12 @@ enum NetworkProfile {
     Keepalive,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum AudioFlow {
+    With,
+    Against,
+}
+
 #[derive(Debug, Subcommand)]
 enum LayoutAction {
     /// Print the current layout JSON.
@@ -153,6 +163,7 @@ fn main() -> Result<()> {
             input_spikes,
             input_idle_trials,
             input_network,
+            input_audio,
             duration,
             rate_hz,
             connect,
@@ -160,10 +171,16 @@ fn main() -> Result<()> {
         } => {
             if input_loopback {
                 #[cfg(feature = "input-bench")]
-                return input_loopback::run(json, input_spikes, input_idle_trials, input_network);
+                return input_loopback::run(
+                    json,
+                    input_spikes,
+                    input_idle_trials,
+                    input_network,
+                    input_audio,
+                );
                 #[cfg(not(feature = "input-bench"))]
                 {
-                    let _ = (input_spikes, input_idle_trials, input_network);
+                    let _ = (input_spikes, input_idle_trials, input_network, input_audio);
                     anyhow::bail!("rebuild seam-cli with --features input-bench to trace mock input");
                 }
             }
@@ -263,7 +280,7 @@ fn cmd_join(
             true,
             DEFAULT_JOIN_DISCOVERY_TIMEOUT,
         ))
-        .map_err(|e| anyhow!("{e}"))?;
+        .map_err(|e| anyhow!("{}", e.user_message()))?;
 
     let (space_cfg, _membership) =
         seam_daemon::space::build_joined_space(&secret, &accepted, &identity);

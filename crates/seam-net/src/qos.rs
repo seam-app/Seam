@@ -30,6 +30,9 @@ pub const fn dscp_to_tos(dscp: u8) -> u32 {
 /// Silently ignored when the OS or privileges disallow it (e.g. Windows default policy ignores
 /// `IP_TOS` without QWave/GPO, which is expected and safe).
 pub fn set_socket_dscp(socket: &Socket, is_ipv6: bool, dscp: u8) {
+    if !dscp_enabled() {
+        return;
+    }
     let tos = dscp_to_tos(dscp);
     if !is_ipv6 {
         let _ = socket.set_tos(tos);
@@ -62,6 +65,13 @@ pub fn set_socket_dscp(socket: &Socket, is_ipv6: bool, dscp: u8) {
         }
     }
     let _ = socket.set_tos(tos);
+}
+
+/// `SEAM_DSCP=off` leaves every socket unmarked. It exists to test on real hardware whether an
+/// access point treats the marked classes worse than plain traffic.
+fn dscp_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !matches!(std::env::var("SEAM_DSCP").as_deref(), Ok("off" | "0")))
 }
 
 /// Best-effort DSCP marking on a borrowed `socket2::SockRef` (e.g. a `tokio::net::TcpStream`).

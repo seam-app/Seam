@@ -3252,6 +3252,8 @@ mod tests {
     }
 
     mod combine_focus;
+    mod handoff;
+    mod join_failures;
     mod layout_profiles;
     mod pointer_overlay;
     mod reliable_input;

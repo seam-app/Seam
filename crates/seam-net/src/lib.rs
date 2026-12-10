@@ -31,7 +31,8 @@ pub use discovery::{
 pub use error::NetError;
 pub use membership::{
     compute_space_id_tag_hex, create_initial_space_state, decode_hex_32, encode_hex,
-    generate_member_psk, join_space_discover_and_dial, sanitize_name, set_dir_restricted,
+    generate_member_psk, join_space_discover_and_dial, join_space_with_candidates, sanitize_name,
+    set_dir_restricted,
     sign_space_state, space_state_admit_member, space_state_has_member, space_state_member_by_key,
     space_state_remove_member, space_state_set_allow_joins, space_state_set_has_password,
     try_join_addr, verify_ed25519, verify_space_state, verify_space_state_self,

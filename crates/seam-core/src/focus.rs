@@ -42,6 +42,42 @@ pub const MAX_PENDING_TAKE_EVENTS: usize = 64;
 /// a mode toggle or partial mesh) can never wedge local input.
 pub const FOCUS_TAKE_PENDING_TIMEOUT_MS: u64 = 350;
 
+/// How long (milliseconds) after handing the cursor on a host keeps forwarding motion that still
+/// arrives for the epoch it gave away. The driver stops sending such motion as soon as it hears of
+/// the hand-off, so this only bounds a driver that never does.
+pub const HANDOFF_CARRY_WINDOW_MS: u64 = 1000;
+
+/// The part of an injected move `(dx, dy)` that the outer `edge` cut off, given the cursor before
+/// (`start`) and after (`end`) the move as `(display_id, x, y)`. The focus host forwards it to the
+/// host the cursor crosses onto, so a large step (a burst after a network stall) is not shortened
+/// to the distance that was left to the edge.
+///
+/// Only the axis that hit the edge is returned, never more than the move itself and never against
+/// its direction. `(0, 0)` when the move changed display on the way or the positions disagree.
+pub fn blocked_remainder(
+    start: (u32, f64, f64),
+    end: (u32, f64, f64),
+    dx: f64,
+    dy: f64,
+    edge: Edge,
+) -> (f64, f64) {
+    if start.0 != end.0 {
+        return (0.0, 0.0);
+    }
+    let left_over = |requested: f64, used: f64| {
+        let rest = requested - used;
+        if rest.is_finite() && rest * requested > 0.0 {
+            rest.clamp(-requested.abs(), requested.abs())
+        } else {
+            0.0
+        }
+    };
+    match edge {
+        Edge::Left | Edge::Right => (left_over(dx, end.1 - start.1), 0.0),
+        Edge::Top | Edge::Bottom => (0.0, left_over(dy, end.2 - start.2)),
+    }
+}
+
 /// Maximum focus epoch accepted over the network (exclusive ceiling: valid wire epochs are
 /// strictly `< MAX_WIRE_EPOCH`, preventing `u64::MAX` LWW lockouts and `+ 1` ceiling bricking).
 pub const MAX_WIRE_EPOCH: u64 = u64::MAX / 2;
@@ -922,6 +958,33 @@ impl FocusSession {
         }
 
         (true, Vec::new())
+    }
+
+    /// Forward travel that reached this host for the epoch it has just handed on (see
+    /// [`ReceiverTracker::carry_handoff_motion`]) to the new focus host, in this host's own
+    /// cumulative motion stream. Sent over TCP so that it arrives after the grant and is not lost.
+    /// Obeys the same rule as this host's own devices: nothing is sent unless they may act there.
+    pub fn carry_handoff_motion(&mut self, dx: f64, dy: f64) -> Vec<FocusAction> {
+        if self.is_focus()
+            || !self.should_forward_while_grabbed()
+            || !dx.is_finite()
+            || !dy.is_finite()
+            || (dx == 0.0 && dy == 0.0)
+        {
+            return Vec::new();
+        }
+        self.motion_seq += 1;
+        self.cum_dx += dx;
+        self.cum_dy += dy;
+        vec![FocusAction::SendTcp {
+            to: self.focus.host,
+            message: Message::Motion(Motion {
+                epoch: self.focus.epoch,
+                seq: self.motion_seq,
+                cum_dx: self.cum_dx,
+                cum_dy: self.cum_dy,
+            }),
+        }]
     }
 
     fn accumulate_motion(&mut self, dx: f64, dy: f64, now_ms: u64) -> f64 {
@@ -2112,6 +2175,16 @@ pub struct ReceiverTracker {
     relayed_keys: HashMap<(HostId, u16), HostId>,
     relayed_buttons: HashMap<(HostId, Button), HostId>,
     peer_motion: HashMap<HostId, PeerMotionCursor>,
+    handoff: Option<Handoff>,
+}
+
+/// A hand-off this host made after injected motion crossed an edge. See
+/// [`ReceiverTracker::begin_handoff`].
+#[derive(Debug, Clone, Copy)]
+struct Handoff {
+    old_epoch: u64,
+    new_epoch: u64,
+    started_ms: u64,
 }
 
 impl ReceiverTracker {
@@ -2214,8 +2287,60 @@ impl ReceiverTracker {
 
     /// Clear motion cursors belonging to epochs older than `current_focus_epoch`.
     pub fn prune_old_motion(&mut self, current_focus_epoch: u64) {
+        self.handoff = self
+            .handoff
+            .filter(|h| h.new_epoch == current_focus_epoch);
+        let carried_epoch = self.handoff.map(|h| h.old_epoch);
         self.peer_motion
-            .retain(|_, c| c.epoch == current_focus_epoch);
+            .retain(|_, c| c.epoch == current_focus_epoch || Some(c.epoch) == carried_epoch);
+    }
+
+    /// This host held the cursor at `old_epoch` and has just handed it on at `new_epoch` because
+    /// motion injected from a peer pushed it over an edge. Until that peer learns of the hand-off
+    /// it keeps sending motion for `old_epoch`; [`Self::carry_handoff_motion`] recovers it.
+    pub fn begin_handoff(&mut self, old_epoch: u64, new_epoch: u64, now_ms: u64) {
+        self.handoff = Some(Handoff {
+            old_epoch,
+            new_epoch,
+            started_ms: now_ms,
+        });
+    }
+
+    /// Travel a peer sent for the epoch this host has just handed on, as a delta to forward to the
+    /// new focus host. `None` for anything else: no hand-off in progress, focus moved again, the
+    /// window ([`HANDOFF_CARRY_WINDOW_MS`]) ran out, or the sample is old or was never tracked
+    /// (a first sample is never taken as a delta from zero, which would teleport the cursor).
+    pub fn carry_handoff_motion(
+        &mut self,
+        from: HostId,
+        motion: Motion,
+        current_focus_epoch: u64,
+        now_ms: u64,
+    ) -> Option<(f64, f64)> {
+        let handoff = self.handoff?;
+        if current_focus_epoch != handoff.new_epoch
+            || now_ms.saturating_sub(handoff.started_ms) > HANDOFF_CARRY_WINDOW_MS
+        {
+            self.handoff = None;
+            return None;
+        }
+        if motion.epoch != handoff.old_epoch
+            || !motion.cum_dx.is_finite()
+            || !motion.cum_dy.is_finite()
+        {
+            return None;
+        }
+        let cursor = self.peer_motion.get_mut(&from)?;
+        if cursor.epoch != handoff.old_epoch || cursor.reconnecting || motion.seq <= cursor.last_seq
+        {
+            return None;
+        }
+        let dx = motion.cum_dx - cursor.last_cum_dx;
+        let dy = motion.cum_dy - cursor.last_cum_dy;
+        cursor.last_seq = motion.seq;
+        cursor.last_cum_dx = motion.cum_dx;
+        cursor.last_cum_dy = motion.cum_dy;
+        (dx != 0.0 || dy != 0.0).then_some((dx, dy))
     }
 
     /// Decide whether an incoming `Message::Key` from `from` should be injected locally,
@@ -3975,5 +4100,152 @@ mod tests {
         // Legitimate catch-up after weeks offline (e.g. +5_000_000) must still be accepted.
         let _ = sa.on_focus_message(FocusState::new(b, base_epoch + 5_000_000), |_| true);
         assert_eq!(sa.focus().epoch, base_epoch + 5_000_000);
+    }
+
+    fn motion(epoch: u64, seq: u64, cum_dx: f64, cum_dy: f64) -> Motion {
+        Motion {
+            epoch,
+            seq,
+            cum_dx,
+            cum_dy,
+        }
+    }
+
+    #[test]
+    fn handoff_carries_only_the_drivers_leftover_travel_for_the_epoch_given_away() {
+        let (driver, other) = (h(1), h(3));
+        let mut rx = ReceiverTracker::new();
+
+        // Focus host at epoch 4: the driver's motion is applied as usual.
+        assert_eq!(rx.apply_motion(driver, motion(4, 1, -30.0, 0.0), 4), Some((-30.0, 0.0)));
+        // No hand-off yet: a stale sample is not carried anywhere.
+        assert_eq!(rx.carry_handoff_motion(driver, motion(4, 2, -40.0, 0.0), 5, 100), None);
+
+        // The move above crossed the edge: focus was handed on at epoch 5.
+        rx.begin_handoff(4, 5, 100);
+        // The driver has not heard yet and keeps sending for epoch 4: only the new part is carried.
+        assert_eq!(
+            rx.carry_handoff_motion(driver, motion(4, 3, -55.0, 4.0), 5, 110),
+            Some((-25.0, 4.0))
+        );
+        // Duplicates, reordered samples and samples without movement carry nothing.
+        assert_eq!(rx.carry_handoff_motion(driver, motion(4, 3, -55.0, 4.0), 5, 111), None);
+        assert_eq!(rx.carry_handoff_motion(driver, motion(4, 2, -40.0, 0.0), 5, 112), None);
+        assert_eq!(rx.carry_handoff_motion(driver, motion(4, 4, -55.0, 4.0), 5, 113), None);
+        // Another epoch, or a peer whose motion was never tracked for epoch 4, is never carried:
+        // its first sample would otherwise count as one huge jump from zero.
+        assert_eq!(rx.carry_handoff_motion(driver, motion(5, 1, 9.0, 9.0), 5, 114), None);
+        assert_eq!(rx.carry_handoff_motion(driver, motion(3, 9, 9.0, 9.0), 5, 114), None);
+        assert_eq!(rx.carry_handoff_motion(other, motion(4, 1, 500.0, 500.0), 5, 115), None);
+        assert_eq!(
+            rx.carry_handoff_motion(driver, motion(4, 5, f64::NAN, 0.0), 5, 116),
+            None
+        );
+        // Pruning for the epoch that was handed to keeps the carried cursor alive.
+        rx.prune_old_motion(5);
+        assert_eq!(
+            rx.carry_handoff_motion(driver, motion(4, 6, -60.0, 4.0), 5, 120),
+            Some((-5.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn blocked_remainder_is_what_the_edge_cut_off_and_never_more_than_the_move() {
+        // 5 units were left to the left edge, the move asked for 50: 45 remain.
+        assert_eq!(
+            blocked_remainder((2, 5.0, 300.0), (2, 0.0, 300.0), -50.0, 3.0, Edge::Left),
+            (-45.0, 0.0)
+        );
+        assert_eq!(
+            blocked_remainder((2, 790.0, 10.0), (2, 799.0, 14.0), 20.0, 4.0, Edge::Right),
+            (11.0, 0.0)
+        );
+        assert_eq!(
+            blocked_remainder((2, 10.0, 590.0), (2, 12.0, 599.0), 2.0, 30.0, Edge::Bottom),
+            (0.0, 21.0)
+        );
+        // Already resting on the edge: the whole push remains.
+        assert_eq!(
+            blocked_remainder((2, 0.0, 300.0), (2, 0.0, 300.0), -8.0, 0.0, Edge::Left),
+            (-8.0, 0.0)
+        );
+        // A stale start position can never produce more than the move or reverse it.
+        assert_eq!(
+            blocked_remainder((2, 700.0, 300.0), (2, 0.0, 300.0), -50.0, 0.0, Edge::Left),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            blocked_remainder((2, 0.0, 300.0), (2, 400.0, 300.0), -50.0, 0.0, Edge::Left),
+            (-50.0, 0.0)
+        );
+        // The move went through another display of the same computer: nothing is guessed.
+        assert_eq!(
+            blocked_remainder((1, 5.0, 300.0), (2, 0.0, 300.0), -50.0, 0.0, Edge::Left),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            blocked_remainder((2, 5.0, 300.0), (2, 0.0, 300.0), f64::NAN, 0.0, Edge::Left),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn handoff_carry_ends_with_the_window_or_the_next_focus_change() {
+        let driver = h(1);
+
+        // The window runs out: a driver that never hears of the hand-off is cut off.
+        let mut rx = ReceiverTracker::new();
+        assert!(rx.apply_motion(driver, motion(4, 1, -30.0, 0.0), 4).is_some());
+        rx.begin_handoff(4, 5, 100);
+        let late = 100 + HANDOFF_CARRY_WINDOW_MS + 1;
+        assert_eq!(rx.carry_handoff_motion(driver, motion(4, 2, -40.0, 0.0), 5, late), None);
+        assert_eq!(rx.carry_handoff_motion(driver, motion(4, 3, -50.0, 0.0), 5, 110), None);
+
+        // Focus moved on again (epoch 6): nothing more is carried, also after returning to 5.
+        let mut rx = ReceiverTracker::new();
+        assert!(rx.apply_motion(driver, motion(4, 1, -30.0, 0.0), 4).is_some());
+        rx.begin_handoff(4, 5, 100);
+        assert_eq!(rx.carry_handoff_motion(driver, motion(4, 2, -40.0, 0.0), 6, 110), None);
+        assert_eq!(rx.carry_handoff_motion(driver, motion(4, 3, -50.0, 0.0), 5, 111), None);
+
+        // A newer focus epoch prunes the old cursor and the hand-off with it.
+        let mut rx = ReceiverTracker::new();
+        assert!(rx.apply_motion(driver, motion(4, 1, -30.0, 0.0), 4).is_some());
+        rx.begin_handoff(4, 5, 100);
+        rx.prune_old_motion(7);
+        assert_eq!(rx.carry_handoff_motion(driver, motion(4, 2, -40.0, 0.0), 5, 110), None);
+    }
+
+    #[test]
+    fn carried_travel_joins_this_hosts_own_motion_stream_over_tcp() {
+        let (a, b) = (h(1), h(2));
+        let mut sb = FocusSession::new(b, Os::Windows);
+
+        // B holds the cursor: there is nowhere to carry to.
+        assert!(sb.carry_handoff_motion(-5.0, 0.0).is_empty());
+
+        // B handed the cursor to A at epoch 7 and is grabbed, with Combine devices on.
+        let _ = sb.on_focus_message(FocusState::new(a, 7), |_| true);
+        assert!(!sb.is_focus());
+        assert!(sb.carry_handoff_motion(0.0, 0.0).is_empty());
+        assert!(sb.carry_handoff_motion(f64::INFINITY, 0.0).is_empty());
+        assert_eq!(
+            sb.carry_handoff_motion(-25.0, 4.0),
+            vec![FocusAction::SendTcp {
+                to: a,
+                message: Message::Motion(motion(7, 1, -25.0, 4.0)),
+            }]
+        );
+        assert_eq!(
+            sb.carry_handoff_motion(-5.0, 0.0),
+            vec![FocusAction::SendTcp {
+                to: a,
+                message: Message::Motion(motion(7, 2, -30.0, 4.0)),
+            }]
+        );
+
+        // With Combine devices off this host's devices may not act on A, so nothing is carried.
+        sb.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
+        assert!(sb.carry_handoff_motion(-5.0, 0.0).is_empty());
     }
 }

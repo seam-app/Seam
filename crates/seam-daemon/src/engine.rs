@@ -12,7 +12,7 @@ use anyhow::{anyhow, Context, Result};
 use seam_audio::AudioBackend;
 use seam_clipboard::ClipboardBackend;
 use seam_core::{
-    auto_layout, find_display_at_host_point, focus_precedes, host_display_set_matches,
+    auto_layout, blocked_remainder, find_display_at_host_point, focus_precedes, host_display_set_matches,
     host_relative_arrangement_matches, host_relative_positions, layout_precedes, migrate_v2_layout,
     next_wire_counter, snap_disconnected_hosts, space_options_precedes, sync_host_displays,
     validate_layout, wire_counter_valid, Edge, FocusAction, FocusSession, PendingLocalEvent,
@@ -22,7 +22,8 @@ use seam_core::{
 #[cfg(feature = "input-bench")]
 use seam_net::input_trace::{self, Stage};
 use seam_net::{
-    join_space_discover_and_dial, sanitize_name, set_current_thread_high_priority, BenchReport,
+    join_space_discover_and_dial, join_space_with_candidates, sanitize_name,
+    set_current_thread_high_priority, BenchReport,
     BulkNoiseAuth, IpBackoffConfig, JoinError, NetConfig, NetError, NetEvent, NetInputEvent,
     NetNode, NodeIdentity, PeerHandle, RingRecorder, SpaceMembership, SpaceSecret, UdpFaultConfig,
     DEFAULT_JOIN_DISCOVERY_TIMEOUT, DEFAULT_PEER_TIMEOUT, DEFAULT_PING_INTERVAL, DEFAULT_PORT,
@@ -57,6 +58,7 @@ use crate::types::{
 
 mod profiles;
 mod availability;
+mod motion_replay;
 use availability::InputStatus;
 use seam_platform::InputBlock;
 use seam_proto::InputAvailability;
@@ -479,6 +481,8 @@ enum InjectJob {
     Motion {
         from: HostId,
         motion: Motion,
+        /// When the datagram reached this computer.
+        at: Instant,
     },
     Message {
         from: HostId,
@@ -735,6 +739,8 @@ struct SharedEngine {
     started_at: Instant,
     start_opts: EngineStartOptions,
     identity: NodeIdentity,
+    /// Wakes a join that is waiting for the network, so the user can cancel it.
+    join_cancel: tokio::sync::Notify,
     displays: Arc<dyn Displays>,
     inject: Arc<dyn Inject>,
     grab_effect: Mutex<()>,
@@ -761,6 +767,10 @@ struct SharedEngine {
     accessibility_granted: AtomicBool,
     last_inject_denied_warn_ms: AtomicU64,
     shutdown_done: AtomicBool,
+    /// Motion packets the inject thread held for replay and the longest hold in microseconds,
+    /// drained once a second into the link log.
+    motion_held: AtomicU64,
+    motion_hold_max_us: AtomicU64,
 }
 
 impl SharedEngine {
@@ -991,6 +1001,7 @@ impl Engine {
             started_at: Instant::now(),
             start_opts,
             identity,
+            join_cancel: tokio::sync::Notify::new(),
             displays: Arc::clone(&displays),
             inject,
             capture,
@@ -1040,6 +1051,8 @@ impl Engine {
             accessibility_granted: AtomicBool::new(initial_perms.accessibility),
             last_inject_denied_warn_ms: AtomicU64::new(0),
             shutdown_done: AtomicBool::new(false),
+            motion_held: AtomicU64::new(0),
+            motion_hold_max_us: AtomicU64::new(0),
         });
         let _ = shared_slot.set(Arc::clone(&shared));
         profiles::initialize(&shared);
@@ -1167,23 +1180,102 @@ impl Engine {
         password: Option<String>,
         seed_addrs: &[SocketAddr],
     ) -> Result<(), JoinError> {
+        self.join_space_inner(code, password, seed_addrs, None)
+    }
+
+    /// Join with the mDNS browse replaced by `candidates`: each entry is one computer that
+    /// advertises the typed join code, with its addresses. For loopback tests, which cannot use
+    /// real mDNS. The browse stays open until the join returns, as a real one does.
+    #[doc(hidden)]
+    pub fn join_space_with_discovered(
+        &self,
+        code: &str,
+        password: Option<String>,
+        candidates: Vec<Vec<SocketAddr>>,
+    ) -> Result<(), JoinError> {
+        let (tx, rx) = tokio::sync::mpsc::channel(candidates.len().max(1));
+        for addrs in candidates {
+            let _ = tx.try_send(seam_net::DiscoveredPeer {
+                host_id: uuid::Uuid::new_v4(),
+                name: "Candidate".to_string(),
+                os: None,
+                version: seam_proto::PROTOCOL_VERSION,
+                is_owner: true,
+                addrs,
+            });
+        }
+        let res = self.join_space_inner(code, password, &[], Some(rx));
+        drop(tx);
+        res
+    }
+
+    /// Stop a join that is still looking for the Space or waiting for its answer. That call then
+    /// returns [`JoinError::Cancelled`]. Does nothing when no join is running.
+    pub fn cancel_join(&self) {
+        self.shared.join_cancel.notify_waiters();
+    }
+
+    fn join_space_inner(
+        &self,
+        code: &str,
+        password: Option<String>,
+        seed_addrs: &[SocketAddr],
+        injected: Option<tokio::sync::mpsc::Receiver<seam_net::DiscoveredPeer>>,
+    ) -> Result<(), JoinError> {
+        // Registered before the key derivation, so a cancel during it is not lost.
+        let cancelled = self.shared.join_cancel.notified();
+
         let pw = normalize_password(password.as_deref());
+        // The code has the wrong shape, so no Space can have it.
         let secret = SpaceSecret::from_code_and_password(code, pw)
-            .map_err(|_| JoinError::WrongCredentials)?;
+            .map_err(|_| {
+                if seed_addrs.is_empty() {
+                    JoinError::SpaceNotFound
+                } else {
+                    JoinError::WrongCredentials
+                }
+            })?;
 
         let local_host = {
             let state = self.shared.state.lock().expect("state lock");
             state.local_host.clone()
         };
 
-        let accepted = self.net_io.handle().block_on(join_space_discover_and_dial(
-            local_host,
-            &self.shared.identity,
-            &secret,
-            seed_addrs,
-            self.shared.start_opts.enable_mdns,
-            DEFAULT_JOIN_DISCOVERY_TIMEOUT,
-        ))?;
+        let identity = &self.shared.identity;
+        let enable_mdns = self.shared.start_opts.enable_mdns;
+        let accepted = self.net_io.handle().block_on(async {
+            tokio::pin!(cancelled);
+            let join = async {
+                match injected {
+                    Some(rx) => {
+                        join_space_with_candidates(
+                            local_host,
+                            identity,
+                            secret.psk(),
+                            seed_addrs,
+                            Some(rx),
+                            DEFAULT_JOIN_DISCOVERY_TIMEOUT,
+                        )
+                        .await
+                    }
+                    None => {
+                        join_space_discover_and_dial(
+                            local_host,
+                            identity,
+                            &secret,
+                            seed_addrs,
+                            enable_mdns,
+                            DEFAULT_JOIN_DISCOVERY_TIMEOUT,
+                        )
+                        .await
+                    }
+                }
+            };
+            tokio::select! {
+                res = join => res,
+                () = &mut cancelled => Err(JoinError::Cancelled),
+            }
+        })?;
 
         let (space_cfg, membership) =
             build_joined_space(&secret, &accepted, &self.shared.identity);
@@ -1643,12 +1735,19 @@ impl Engine {
             }
         }
 
-        Err(anyhow!(
-            "Can't reach address: {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "connection failed".to_string())
-        ))
+        // Plain words for the window. The technical reason goes to the log only.
+        if let Some(err) = &last_err {
+            tracing::debug!(error = %err, "manual connect failed");
+        }
+        Err(anyhow!(match last_err {
+            Some(NetError::WrongSpaceCode(_) | NetError::PeerRejected(_)) => {
+                "That computer isn't in this space. Join this space from it first."
+            }
+            Some(NetError::RateLimited) => {
+                "That computer is refusing connections for now. Wait a minute, then try again."
+            }
+            _ => "Can't reach address. Check it, and that Seam is running there.",
+        }))
     }
 
     /// Return a consistent camelCase-serializable [`Snapshot`] of the engine state.
@@ -2373,7 +2472,7 @@ impl Engine {
                     }
                     NetInputEvent::Motion(motion) => {
                         clipboard.notify_input_activity();
-                        enqueue_inject(&inject_tx, InjectJob::Motion { from, motion });
+                        enqueue_inject(&inject_tx, InjectJob::Motion { from, motion, at: Instant::now() });
                     }
                     NetInputEvent::Message(message) => {
                         if !matches!(message, Message::Availability { .. }) { clipboard.notify_input_activity(); }
@@ -2459,6 +2558,10 @@ impl Engine {
                         link_sampler.sample(
                             &link_node.take_link_telemetry(),
                             late_us,
+                            (
+                                net_shared.motion_held.swap(0, Ordering::Relaxed),
+                                net_shared.motion_hold_max_us.swap(0, Ordering::Relaxed),
+                            ),
                             |peer_id| net_shared.clipboard.try_peer_bulk_tx_bytes(peer_id),
                             |sample| net_shared.link_log.record(sample),
                         );
@@ -2910,8 +3013,31 @@ async fn permission_and_safety_loop(
 /// injected-motion edge crossings, focus grants/takes, and in-flight input relays.
 fn inject_thread_loop(shared: Arc<SharedEngine>, rx: flume::Receiver<InjectJob>) {
     let mut receiver = ReceiverTracker::new();
+    let mut replay = motion_replay::MotionReplay::new(motion_replay::speed_from_env());
 
-    while let Ok(job) = rx.recv() {
+    loop {
+        // Motion passes straight through unless the network delivered it in a bunch after a
+        // stall. Then it is released on time, between other jobs.
+        while let Some((from, motion)) = replay.pop_due(Instant::now()) {
+            handle_remote_motion(&shared, &mut receiver, from, motion);
+        }
+        let job = match replay.next_due() {
+            None => match rx.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            },
+            Some(due) => match next_job_before(&rx, due) {
+                Ok(Some(job)) => job,
+                Ok(None) => continue,
+                Err(()) => break,
+            },
+        };
+        if !matches!(job, InjectJob::Motion { .. } | InjectJob::Heartbeat) {
+            // Clicks, keys and focus changes must find the pointer where the motion left it.
+            for (from, motion) in replay.flush() {
+                handle_remote_motion(&shared, &mut receiver, from, motion);
+            }
+        }
         match job {
             InjectJob::RestoreInputs => restore_inputs(&shared),
             InjectJob::Heartbeat => availability::heartbeat(&shared),
@@ -2955,24 +3081,15 @@ fn inject_thread_loop(shared: Arc<SharedEngine>, rx: flume::Receiver<InjectJob>)
                     }
                 }
             }
-            InjectJob::Motion { from, motion } => {
+            InjectJob::Motion { from, motion, at } => {
                 #[cfg(feature = "input-bench")]
                 input_trace::motion_dequeued();
-                let (is_focus, focus_epoch, accepts_remote) = {
-                    let hot = shared.hot.lock().expect("hot lock");
-                    (
-                        hot.session.is_focus(),
-                        hot.session.focus().epoch,
-                        !hot.input.blocked() && hot.session.accepts_remote_input(from),
-                    )
-                };
-                if !accepts_remote || !is_focus || motion.epoch != focus_epoch {
-                    continue;
+                replay.push(from, motion, at);
+                let (held, longest_us) = replay.take_stats();
+                if held > 0 {
+                    shared.motion_held.fetch_add(held, Ordering::Relaxed);
+                    shared.motion_hold_max_us.fetch_max(longest_us, Ordering::Relaxed);
                 }
-                let Some((dx, dy)) = receiver.apply_motion(from, motion, focus_epoch) else {
-                    continue;
-                };
-                apply_injected_motion_and_check_crossing(&shared, from, dx, dy);
             }
             InjectJob::Message { from, message } => {
                 handle_inject_message(&shared, &mut receiver, from, message);
@@ -2984,6 +3101,35 @@ fn inject_thread_loop(shared: Arc<SharedEngine>, rx: flume::Receiver<InjectJob>)
                 replay_local(&shared, ev);
             }
         }
+    }
+}
+
+/// Wait for the next job, but not past `due`, when held motion has to be released.
+fn next_job_before(
+    rx: &flume::Receiver<InjectJob>,
+    due: Instant,
+) -> Result<Option<InjectJob>, ()> {
+    match rx.try_recv() {
+        Ok(job) => return Ok(Some(job)),
+        Err(flume::TryRecvError::Disconnected) => return Err(()),
+        Err(flume::TryRecvError::Empty) => {}
+    }
+    let wait = due.saturating_duration_since(Instant::now());
+    if wait.is_zero() {
+        return Ok(None);
+    }
+    // A timed wait on the channel can round up to a 15.6 ms timer tick on Windows. Thread sleep
+    // uses a high-resolution timer, so sleep in short slices and look at the channel again.
+    #[cfg(windows)]
+    {
+        std::thread::sleep(wait.min(Duration::from_millis(1)));
+        Ok(None)
+    }
+    #[cfg(not(windows))]
+    match rx.recv_timeout(wait) {
+        Ok(job) => Ok(Some(job)),
+        Err(flume::RecvTimeoutError::Timeout) => Ok(None),
+        Err(flume::RecvTimeoutError::Disconnected) => Err(()),
     }
 }
 
@@ -3010,8 +3156,54 @@ fn apply_local_warp(shared: &SharedEngine, focus: FocusState, display_id: u32, x
     }
 }
 
+/// Motion from a peer, over UDP or TCP. The focus host injects it. A host that has just handed the
+/// cursor on because such motion crossed an edge forwards what still arrives for the old epoch to
+/// the new focus host: the driver keeps sending it until it hears of the hand-off, and dropping
+/// it would cost the user that much travel at every crossing made from another computer.
+fn handle_remote_motion(
+    shared: &Arc<SharedEngine>,
+    receiver: &mut ReceiverTracker,
+    from: HostId,
+    motion: Motion,
+) {
+    let (is_focus, focus_epoch, accepts_remote) = {
+        let hot = shared.hot.lock().expect("hot lock");
+        (
+            hot.session.is_focus(),
+            hot.session.focus().epoch,
+            !hot.input.blocked() && hot.session.accepts_remote_input(from),
+        )
+    };
+    if !accepts_remote {
+        return;
+    }
+    if is_focus {
+        if motion.epoch == focus_epoch {
+            if let Some((dx, dy)) = receiver.apply_motion(from, motion, focus_epoch) {
+                apply_injected_motion_and_check_crossing(shared, receiver, from, dx, dy);
+            }
+        }
+        return;
+    }
+    let now_ms = shared.monotonic_ms();
+    let Some((dx, dy)) = receiver.carry_handoff_motion(from, motion, focus_epoch, now_ms) else {
+        return;
+    };
+    let effects = {
+        let mut hot = shared.hot.lock().expect("hot lock");
+        // Focus may have moved again since the check above.
+        if hot.session.is_focus() || hot.session.focus().epoch != focus_epoch {
+            return;
+        }
+        let actions = hot.session.carry_handoff_motion(dx, dy);
+        resolve_focus_actions(&mut hot, actions)
+    };
+    effects.execute_on_inject_thread(shared);
+}
+
 fn apply_injected_motion_and_check_crossing(
     shared: &Arc<SharedEngine>,
+    receiver: &mut ReceiverTracker,
     from: HostId,
     dx: f64,
     dy: f64,
@@ -3031,19 +3223,30 @@ fn apply_injected_motion_and_check_crossing(
         if let Some(blocked_edge) = outcome.blocked {
             let prev_focus = hot.session.focus();
             let prev_grabbed = hot.session.is_grabbed();
-            let actions = hot.session.on_injected_move_blocked_at(
+            let edge = blocked_to_edge(blocked_edge);
+            let before = hot.session.last_local_cursor();
+            let mut actions = hot.session.on_injected_move_blocked_at(
                 from,
                 &hot.effective_layout,
                 outcome.display_id,
                 outcome.x,
                 outcome.y,
-                blocked_to_edge(blocked_edge),
+                edge,
                 now_ms,
                 |p| hot.peer_routes.contains_key(&p),
             );
             if actions.is_empty() {
                 None
             } else {
+                let now_focus = hot.session.focus();
+                if now_focus.host != hot.session.local_host() {
+                    // The cursor crossed onto another computer. Send on what the edge cut off
+                    // this move, and what the driver still sends for the old epoch.
+                    receiver.begin_handoff(prev_focus.epoch, now_focus.epoch, now_ms);
+                    let after = (outcome.display_id, outcome.x, outcome.y);
+                    let (rest_dx, rest_dy) = blocked_remainder(before, after, dx, dy, edge);
+                    actions.extend(hot.session.carry_handoff_motion(rest_dx, rest_dy));
+                }
                 Some(resolve_focus_actions_traced(
                     hot,
                     "crossing_injected",
@@ -3309,21 +3512,7 @@ fn handle_inject_message(
                 relay_tcp(shared, target, rel.into_message(1));
             }
         }
-        Message::Motion(motion) => {
-            let (is_focus, focus_epoch, accepts_remote) = {
-                let hot = shared.hot.lock().expect("hot lock");
-                (
-                    hot.session.is_focus(),
-                    hot.session.focus().epoch,
-                    !hot.input.blocked() && hot.session.accepts_remote_input(from),
-                )
-            };
-            if accepts_remote && is_focus && motion.epoch == focus_epoch {
-                if let Some((dx, dy)) = receiver.apply_motion(from, motion, focus_epoch) {
-                    apply_injected_motion_and_check_crossing(shared, from, dx, dy);
-                }
-            }
-        }
+        Message::Motion(motion) => handle_remote_motion(shared, receiver, from, motion),
         Message::MouseButton {
             epoch,
             motion_seq,
@@ -3578,7 +3767,7 @@ fn maybe_catch_up_motion(
     if let Some((dx, dy)) =
         receiver.catch_up_motion(from, epoch, motion_seq, cum_dx, cum_dy, focus_epoch)
     {
-        apply_injected_motion_and_check_crossing(shared, from, dx, dy);
+        apply_injected_motion_and_check_crossing(shared, receiver, from, dx, dy);
     }
 }
 
@@ -4676,6 +4865,105 @@ mod tests {
         assert_eq!((first.x, first.y), (5.0, 175.0));
         engine.shutdown();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stalled_motion_bunch_is_replayed_over_time_and_a_click_flushes_it() {
+        use crate::mock::{InjectedEvent, MockPlatform};
+        let start = |name: &str| {
+            let display = DisplayInfo {
+                id: 1,
+                name: name.into(),
+                local_x: 0,
+                local_y: 0,
+                width: 4000,
+                height: 1000,
+                scale: 1.0,
+                primary: true,
+            };
+            let (mock, backend) = MockPlatform::with_os(Os::Windows, vec![display]);
+            let dir = std::env::temp_dir().join(format!("seam-replay-{}", uuid::Uuid::new_v4()));
+            let opts = EngineStartOptions {
+                bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                enable_mdns: false,
+                host_name: Some(name.into()),
+                ..Default::default()
+            };
+            let engine = Engine::start_with_backend(dir.clone(), backend, opts).unwrap();
+            (engine, mock, dir)
+        };
+        let wait = |cond: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let (receiver, sink, receiver_dir) = start("Receiver");
+        let (sender, source, sender_dir) = start("Sender");
+        let code = receiver.create_space("Replay", None).unwrap();
+        sender
+            .join_space_at(&code, None, &[receiver.listen_addr().unwrap()])
+            .unwrap();
+        wait(&mut || source.is_grabbed());
+        let from = sender.snapshot().local.id;
+        let epoch = receiver.shared.hot.lock().unwrap().session.focus().epoch;
+        let moves = || {
+            sink.injected()
+                .iter()
+                .filter(|e| matches!(e, InjectedEvent::MoveRel { dx, dy } if *dx == 1.0 && *dy == 0.0))
+                .count()
+        };
+        let send = |seq: u64, at: Instant| {
+            let motion = Motion { epoch, seq, cum_dx: seq as f64, cum_dy: 0.0 };
+            receiver.shared.inject_tx.send(InjectJob::Motion { from, motion, at }).unwrap();
+        };
+
+        // One packet, then a stall, then forty packets that arrive together.
+        send(1, Instant::now());
+        wait(&mut || moves() == 1);
+        std::thread::sleep(Duration::from_millis(40));
+        let bunch = Instant::now();
+        for i in 0..40 {
+            send(2 + i, bunch + Duration::from_micros(10 * i));
+        }
+        wait(&mut || moves() == 41);
+        // Replayed at three times the 3 ms rhythm: 39 steps of 1 ms. Never one jump.
+        assert!(bunch.elapsed() >= Duration::from_millis(35), "{:?}", bunch.elapsed());
+
+        // A click behind a second bunch lands after all of its motion.
+        std::thread::sleep(Duration::from_millis(40));
+        let bunch = Instant::now();
+        for i in 0..40 {
+            send(42 + i, bunch + Duration::from_micros(10 * i));
+        }
+        let click = Message::MouseButton {
+            epoch,
+            motion_seq: 81,
+            cum_dx: 81.0,
+            cum_dy: 0.0,
+            button: seam_proto::Button::Left,
+            down: true,
+            hops: 1,
+        };
+        receiver
+            .shared
+            .inject_tx
+            .send(InjectJob::Message { from, message: click })
+            .unwrap();
+        wait(&mut || {
+            sink.injected()
+                .iter()
+                .any(|e| matches!(e, InjectedEvent::Button { down: true, .. }))
+        });
+        let events = sink.injected();
+        assert!(matches!(events.last(), Some(InjectedEvent::Button { down: true, .. })));
+        assert_eq!(moves(), 81);
+
+        sender.shutdown();
+        receiver.shutdown();
+        let _ = std::fs::remove_dir_all(receiver_dir);
+        let _ = std::fs::remove_dir_all(sender_dir);
     }
 
     #[tokio::test]

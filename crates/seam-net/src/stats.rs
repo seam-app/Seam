@@ -407,6 +407,8 @@ pub struct PeerLinkTelemetrySnapshot {
     pub tx_ctrl_bytes_total: u64,
     /// UDP wire bytes received (input + audio lanes).
     pub rx_udp_bytes_total: u64,
+    /// UDP audio-lane wire bytes received.
+    pub rx_audio_bytes_total: u64,
 }
 
 #[derive(Debug, Default)]

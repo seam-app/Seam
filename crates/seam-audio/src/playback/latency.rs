@@ -287,6 +287,13 @@ fn lost(seq: usize, impaired: bool) -> bool {
 enum Link {
     Clean,
     Scan,
+    /// The first scan of `Scan` only: one 100 ms hold and four missed device periods.
+    ScanOnce,
+    /// `W2` for the first minute, a clean link afterwards.
+    W2Once,
+    /// Per-second jitter and clustered stalls drawn from the shares measured on the
+    /// owner's link (2026-12-09, one direction, no audio flowing). `true` is a busy hour.
+    Owner(bool),
     JitterLoss,
     W1,
     W2(WakeSchedule),
@@ -299,6 +306,47 @@ fn noise(slot: usize) -> u32 {
     let mut n = (slot as u32).wrapping_add(1).wrapping_mul(0x9e37_79b9);
     n = (n ^ (n >> 16)).wrapping_mul(0x85eb_ca6b);
     n ^ (n >> 13)
+}
+
+/// `(delay spread in us, start of the hold within the second in us)` for each second of
+/// a run. Quiet seconds: 76% under 5 ms, 15% 5-10 ms, 6.5% 10-20 ms, 2.5% 20-40 ms.
+/// Episodes start about every 240 s (60 s in a busy hour) and last about 25 s; 70% of
+/// their seconds hold traffic for 40-60 ms (25%), 60-100 ms (48%), 100-200 ms (11%) or
+/// 200-300 ms (16%). Only these shares come from the measured link, not its rows.
+fn owner_seconds(busy: bool) -> &'static [(u32, u32)] {
+    static TABLES: std::sync::OnceLock<[Vec<(u32, u32)>; 2]> = std::sync::OnceLock::new();
+    let build = |busy: bool| {
+        let mut episode = false;
+        (0..RUN_FRAMES * FRAME_MS / 1000)
+            .map(|second| {
+                let roll = |salt: usize| noise(second * 8 + salt + usize::from(busy) * 80_000);
+                let start = if busy { 60 } else { 240 };
+                episode = if episode {
+                    roll(0) % 25 != 0
+                } else {
+                    second >= 20 && roll(0) % start == 0
+                };
+                let (low, high) = if episode && roll(1) % 100 < 70 {
+                    match roll(2) % 100 {
+                        0..25 => (40_000, 60_000),
+                        25..73 => (60_000, 100_000),
+                        73..84 => (100_000, 200_000),
+                        _ => (200_000, 300_000),
+                    }
+                } else {
+                    match roll(2) % 1000 {
+                        0..760 => (0, 5_000),
+                        760..910 => (5_000, 10_000),
+                        910..975 => (10_000, 20_000),
+                        _ => (20_000, 40_000),
+                    }
+                };
+                let spread = low + roll(3) % (high - low);
+                (spread, roll(4) % (1_000_000 - spread.min(900_000)))
+            })
+            .collect()
+    };
+    &TABLES.get_or_init(|| [build(false), build(true)])[usize::from(busy)]
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -325,7 +373,9 @@ impl Link {
 
     fn lost(self, seq: usize) -> bool {
         match self {
-            Self::Clean | Self::Scan => false,
+            Self::Clean | Self::Scan | Self::ScanOnce => false,
+            Self::W2Once => seq < 60_000 / FRAME_MS && W2.lost(seq),
+            Self::Owner(_) => seq % 500 == noise(seq / 500) as usize % 500,
             Self::JitterLoss => lost(seq, true),
             Self::W1 => seq % 200 == noise(seq / 200) as usize % 200,
             Self::W2(schedule) => seq % 50 == noise((seq / 50) ^ schedule.seed) as usize % 50,
@@ -342,6 +392,37 @@ impl Link {
         let jitter = noise(seq ^ self.burst_seed());
         match self {
             Self::Clean => nominal_us,
+            Self::ScanOnce => {
+                if (75_250_000.0..75_350_000.0).contains(&nominal_us) {
+                    75_350_000.0
+                } else {
+                    nominal_us
+                }
+            }
+            Self::Owner(busy) => {
+                let second = ((nominal_us / 1e6) as usize).min(RUN_FRAMES * FRAME_MS / 1000 - 1);
+                let (spread, offset) = owner_seconds(busy)[second];
+                if spread < 40_000 {
+                    return nominal_us + f64::from(jitter % (spread + 1));
+                }
+                // One hold per stalled second: everything reaching the link during it
+                // is released together at its end.
+                let us = nominal_us + f64::from(jitter % 3_001);
+                let start = second as f64 * 1e6 + f64::from(offset);
+                let end = start + f64::from(spread);
+                if (start..end).contains(&us) {
+                    end + (us - start) / 50.0
+                } else {
+                    us
+                }
+            }
+            Self::W2Once => {
+                if nominal_us < 60e6 {
+                    W2.arrival(seq, nominal_us)
+                } else {
+                    nominal_us
+                }
+            }
             Self::Scan => {
                 let phase = (nominal_us - 75_250_000.).rem_euclid(60e6);
                 if nominal_us >= 75_250_000. && phase < 100_000. {
@@ -595,7 +676,16 @@ enum Playout {
     Mixer,
     ShortMixer,
     RandomMixer,
+    /// One 32 ms mixer pause at 30 s, then nothing.
+    MixerOnce,
+    /// Seeded 5-50 ms mixer pauses during the first minute only.
+    RandomMixerOnce,
     RandomDevice,
+    /// 512-pair requests at 48 kHz, the usual Core Audio buffer.
+    Request512,
+    /// A 44.1 kHz device with 512-frame and with 10 ms (441-frame) requests.
+    Request512At44,
+    Request441At44,
     PartialDevice,
     FastDevice,
     FieldWindows,
@@ -722,7 +812,13 @@ fn run_with_copy(
     let mut priming_recoveries = 0;
     let mut fec = 0;
     let mut dropped = 0;
-    let out_rate = if matches!(playout, Playout::PartialDevice | Playout::FastDevice) {
+    let out_rate = if matches!(
+        playout,
+        Playout::PartialDevice
+            | Playout::FastDevice
+            | Playout::Request512At44
+            | Playout::Request441At44
+    ) {
         44_100
     } else {
         SAMPLE_RATE
@@ -842,6 +938,10 @@ fn run_with_copy(
                 Playout::Mixer if tick % (60_000 / FRAME_MS) == 30_000 / FRAME_MS => 32_000.0,
                 Playout::ShortMixer if tick % (5000 / FRAME_MS) == 3000 / FRAME_MS => 13_000.0,
                 Playout::RandomMixer => random_pause(mix_deadline, rx_period),
+                Playout::MixerOnce if tick == 30_000 / FRAME_MS => 32_000.0,
+                Playout::RandomMixerOnce if mix_deadline < 60e6 => {
+                    random_pause(mix_deadline, rx_period)
+                }
                 _ => 0.0,
             };
             if stall > 0.0 {
@@ -908,6 +1008,10 @@ fn run_with_copy(
         } else {
             let frames = if playout == Playout::FieldMac {
                 960
+            } else if matches!(playout, Playout::Request512 | Playout::Request512At44) {
+                512
+            } else if playout == Playout::Request441At44 {
+                441
             } else if out_rate == 44_100 {
                 220 + callbacks % 2
             } else {
@@ -924,6 +1028,8 @@ fn run_with_copy(
             if link == Link::Scan
                 && next_callback >= 75_350_000.
                 && (next_callback - 75_350_000.).rem_euclid(60e6) < period
+                || link == Link::ScanOnce
+                    && (75_350_000.0..75_350_000.0 + period).contains(&next_callback)
             {
                 next_callback += 4.0 * period;
                 missed_device += 4;
@@ -1170,6 +1276,25 @@ fn run_with_copy(
             s.max_us / 1000.0
         );
     }
+}
+
+#[test]
+fn output_buffer_request_is_one_mixer_period_when_the_device_allows_it() {
+    let range = cpal::SupportedBufferSize::Range { min: 15, max: 4096 };
+    assert_eq!(mixer_period_frames(48_000, &range), Some(480));
+    assert_eq!(mixer_period_frames(44_100, &range), Some(441));
+    assert_eq!(mixer_period_frames(96_000, &range), Some(960));
+    // No whole number of frames is 10 ms, or the device cannot deliver it.
+    assert_eq!(mixer_period_frames(22_050, &range), None);
+    let narrow = cpal::SupportedBufferSize::Range {
+        min: 512,
+        max: 4096,
+    };
+    assert_eq!(mixer_period_frames(48_000, &narrow), None);
+    assert_eq!(
+        mixer_period_frames(48_000, &cpal::SupportedBufferSize::Unknown),
+        None
+    );
 }
 
 #[test]
@@ -1634,6 +1759,49 @@ async fn glass_to_glass() {
         Link::Clean,
         Playout::PartialDevice,
     );
+    // One disturbance, then a steady link: what stays behind, and for how long.
+    for (name, link, playout) in [
+        ("once: 32 ms mixer stall", Link::Clean, Playout::MixerOnce),
+        (
+            "once: random mixer stalls in minute 1",
+            Link::Clean,
+            Playout::RandomMixerOnce,
+        ),
+        ("once: scan", Link::ScanOnce, Playout::None),
+        ("once: W2 in minute 1", Link::W2Once, Playout::None),
+    ] {
+        run(&trace, name, 0.0, 0.0, link, playout);
+    }
+    // The Mac asks for 512 pairs per callback, not the 480 the mixer writes.
+    for (name, link) in [
+        ("512: clean", Link::Clean),
+        ("512: W1", Link::W1),
+        ("512: owner link", Link::Owner(false)),
+        ("512: owner link, busy hour", Link::Owner(true)),
+    ] {
+        run(&trace, name, 0.0, 0.0, link, Playout::Request512);
+        for (rate, playout) in [
+            ("44.1 kHz 512", Playout::Request512At44),
+            ("44.1 kHz 441", Playout::Request441At44),
+        ] {
+            let name = name.trim_start_matches("512: ");
+            run(&trace, &format!("{rate}: {name}"), 0.0, 0.0, link, playout);
+        }
+    }
+    for (name, link) in [
+        ("owner link", Link::Owner(false)),
+        ("owner link, busy hour", Link::Owner(true)),
+    ] {
+        run(&trace, name, 0.0, 0.0, link, Playout::None);
+        run(
+            &trace,
+            &format!("{name}, fast"),
+            200.0,
+            -200.0,
+            link,
+            Playout::None,
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

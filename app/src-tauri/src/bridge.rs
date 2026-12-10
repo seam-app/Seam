@@ -136,10 +136,11 @@ mod backend {
             self.edit(|s| {
                 let mut next = self.saved_demo.lock().unwrap().clone();
                 let normalize = |v: &str| v.replace(['-', ' '], "").to_ascii_uppercase();
-                if normalize(code) != "K7QF2M9XHD"
-                    || password != *self.demo_password.lock().unwrap()
-                {
-                    return Err("wrongCredentials".into());
+                if normalize(code) != "K7QF2M9XHD" {
+                    return Err("spaceNotFound".into());
+                }
+                if password != *self.demo_password.lock().unwrap() {
+                    return Err("wrongPassword".into());
                 }
                 if next["space"]["allowJoins"] != true {
                     return Err("joinsClosed".into());
@@ -161,6 +162,8 @@ mod backend {
                 Ok(())
             })
         }
+
+        pub fn cancel_join(&self) {}
 
         pub fn leave(&self) -> Reply<()> {
             self.edit(|s| {
@@ -546,6 +549,10 @@ mod backend {
                 })
         }
 
+        pub fn cancel_join(&self) {
+            self.0.cancel_join();
+        }
+
         pub fn allow(&self, allow: bool) -> Reply<()> {
             self.0.set_allow_joins(allow).map_err(|e| e.to_string())
         }
@@ -712,6 +719,12 @@ pub async fn join_space(
         Vec::new()
     };
     with_engine(app, move |bridge| bridge.join(&code, password, &seeds)).await
+}
+
+// Not routed through `with_engine`: it has to get through while the join itself is running.
+#[tauri::command]
+pub fn cancel_join(app: AppHandle) {
+    app.state::<Bridge>().cancel_join();
 }
 
 #[tauri::command]

@@ -59,6 +59,8 @@ pub struct SourceJitterStats {
     pub expired_blocks: u64,
     /// Total 10 ms frames lost to concealment (PLC) or mid-stream drought/re-prefill silence.
     pub gap_frames: u64,
+    /// Software depth the recurring-stall reserve is holding, in ms. Zero while it is off.
+    pub reserve_ms: f64,
     /// Whether this source is actively delivering audio.
     pub active: bool,
 }
@@ -1130,6 +1132,7 @@ impl JitterBuffer {
     pub fn stats(&self, now: Instant) -> SourceJitterStats {
         let mut s = self.stats;
         s.buffered_pairs = self.buffered_pairs();
+        s.reserve_ms = (self.reserve_frames * FRAME_MS) as f64;
         s.active = self.is_active(now);
         s
     }

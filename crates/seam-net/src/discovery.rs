@@ -291,6 +291,13 @@ impl JoinDiscoveryHandle {
     }
 
     pub fn shutdown(self) {
+        drop(self);
+    }
+}
+
+/// Stops the browse when the handle goes away, also when a join is cancelled half-way.
+impl Drop for JoinDiscoveryHandle {
+    fn drop(&mut self) {
         self.browse_task.abort();
         let _ = self.daemon.shutdown();
     }

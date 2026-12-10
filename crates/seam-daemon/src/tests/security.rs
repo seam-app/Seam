@@ -12,9 +12,13 @@ fn removed_member_closes_joins_and_cannot_rejoin_until_joins_are_reopened() {
     let (_om, ob) = MockPlatform::with_os(Os::Windows, vec![display(1, 1920, 1080)]);
     let (_mm, mb) = MockPlatform::with_os(Os::MacOs, vec![display(2, 1440, 900)]);
 
-    let owner =
-        Engine::start_with_backend(owner_dir.clone(), ob, loopback_start_opts(owner_id, "Owner"))
-            .unwrap();
+    // This test is about the denylist, not the owner's limit on failed attempts. The removed
+    // member's own reconnect attempts and every "joins closed" answer count against that limit;
+    // with the default of five the joins below were sometimes turned away before the handshake
+    // and came back as `OwnerOffline`.
+    let mut owner_opts = loopback_start_opts(owner_id, "Owner");
+    owner_opts.ip_backoff.threshold = 10_000;
+    let owner = Engine::start_with_backend(owner_dir.clone(), ob, owner_opts).unwrap();
     let member = Engine::start_with_backend(
         member_dir.clone(),
         mb,

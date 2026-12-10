@@ -1080,6 +1080,7 @@ pub struct UdpPeerRx {
     rx_bytes: AtomicU64,
     input_lost_total: AtomicU64,
     audio_lost_total: AtomicU64,
+    audio_rx_bytes: AtomicU64,
     metrics: Arc<PeerLinkMetrics>,
     bench_tx: Mutex<Option<flume::Sender<BenchPongSample>>>,
     bench_ping_rl: Mutex<BenchPingLimiter>,
@@ -1111,6 +1112,12 @@ impl UdpPeerRx {
             self.rx_packets.load(Ordering::Relaxed),
             self.rx_bytes.load(Ordering::Relaxed),
         )
+    }
+
+    /// Cumulative authenticated audio-lane wire bytes received from this peer.
+    #[inline]
+    pub fn rx_audio_bytes(&self) -> u64 {
+        self.audio_rx_bytes.load(Ordering::Relaxed)
     }
 
     /// Cumulative lost UDP packets across input and audio lanes (sequence-number gaps).
@@ -1394,6 +1401,7 @@ impl UdpChannel {
             rx_bytes: AtomicU64::new(0),
             input_lost_total: AtomicU64::new(0),
             audio_lost_total: AtomicU64::new(0),
+            audio_rx_bytes: AtomicU64::new(0),
             metrics,
             bench_tx: Mutex::new(None),
             bench_ping_rl: Mutex::new(BenchPingLimiter::new(Instant::now())),
@@ -1934,6 +1942,7 @@ fn udp_rx_loop(
 
             peer_rx.rx_packets.fetch_add(1, Ordering::Relaxed);
             peer_rx.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+            peer_rx.audio_rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
             peer_rx.tx_peer.record_inbound(&peer_rx.last_rx_ms, peer_rx.conn_start.elapsed());
 
             let alive = peer_rx.alive.lock().unwrap_or_else(|e| e.into_inner());

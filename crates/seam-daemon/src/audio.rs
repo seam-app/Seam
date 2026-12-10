@@ -133,6 +133,7 @@ struct PlayoutStats {
     fifo_ms: f64,
     expired_pairs: u64,
     mix_us: u64,
+    request_pairs: usize,
 }
 
 impl RxWorker {
@@ -846,6 +847,7 @@ impl AudioManager {
                             playback_ms: playback.latency_ms(),
                             fifo_ms: playback.fifo_latency_ms(),
                             expired_pairs: playback.expired_pairs(),
+                            request_pairs: request,
                         });
                     }
 
@@ -907,6 +909,8 @@ impl AudioManager {
                             stale: st.expired_blocks,
                             expired_pairs: report.expired_pairs,
                             gap_frames: st.gap_frames,
+                            request_pairs: report.request_pairs as u64,
+                            reserve_ms: st.reserve_ms as u64,
                             ..Sample::default()
                         });
                         max_latency = Some(total_lat);

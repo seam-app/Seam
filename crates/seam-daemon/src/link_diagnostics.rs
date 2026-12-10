@@ -24,7 +24,7 @@ const LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Column names, in row order. `unix_s` is written by the logger thread; the rest mirror
 /// [`LinkSample::values`].
-pub(crate) const COLUMNS: [&str; 27] = [
+pub(crate) const COLUMNS: [&str; 30] = [
     "unix_s",
     "conn",
     "transport",
@@ -52,6 +52,9 @@ pub(crate) const COLUMNS: [&str; 27] = [
     "tx_ctrl_bytes",
     "tx_bulk_bytes",
     "rx_udp_bytes",
+    "rx_audio_bytes",
+    "motion_held_pkts",
+    "motion_hold_max_us",
 ];
 
 /// One row. Counts and bytes are per second; `*_us` values are the peak of that second.
@@ -98,6 +101,12 @@ pub(crate) struct LinkSample {
     pub tx_ctrl_bytes: u64,
     pub tx_bulk_bytes: u64,
     pub rx_udp_bytes: u64,
+    /// The audio-lane share of `rx_udp_bytes`.
+    pub rx_audio_bytes: u64,
+    /// Motion packets that arrived in a bunch after a stall and were replayed over time, and
+    /// the longest time one of them was held (process-wide).
+    pub motion_held_pkts: u64,
+    pub motion_hold_max_us: u64,
 }
 
 impl LinkSample {
@@ -129,6 +138,9 @@ impl LinkSample {
             self.tx_ctrl_bytes.into(),
             self.tx_bulk_bytes.into(),
             self.rx_udp_bytes.into(),
+            self.rx_audio_bytes.into(),
+            self.motion_held_pkts.into(),
+            self.motion_hold_max_us.into(),
         ]
     }
 }
@@ -216,6 +228,7 @@ struct PrevCounters {
     tx_ctrl_bytes: u64,
     tx_bulk_bytes: u64,
     rx_udp_bytes: u64,
+    rx_audio_bytes: u64,
 }
 
 /// Turns the cumulative per-connection counters of [`LinkTelemetry`] into per-second rows.
@@ -231,6 +244,7 @@ impl LinkSampler {
         &mut self,
         telemetry: &LinkTelemetry,
         ctl_wake_late_us: u64,
+        (motion_held_pkts, motion_hold_max_us): (u64, u64),
         mut bulk_tx_bytes: impl FnMut(HostId) -> Option<u64>,
         mut emit: impl FnMut(LinkSample),
     ) {
@@ -279,6 +293,9 @@ impl LinkSampler {
                 tx_ctrl_bytes: p.tx_ctrl_bytes_total.saturating_sub(prev.tx_ctrl_bytes),
                 tx_bulk_bytes: bulk_delta,
                 rx_udp_bytes: p.rx_udp_bytes_total.saturating_sub(prev.rx_udp_bytes),
+                rx_audio_bytes: p.rx_audio_bytes_total.saturating_sub(prev.rx_audio_bytes),
+                motion_held_pkts,
+                motion_hold_max_us,
             });
             self.prev.insert(
                 p.conn_id,
@@ -292,6 +309,7 @@ impl LinkSampler {
                     tx_ctrl_bytes: p.tx_ctrl_bytes_total,
                     tx_bulk_bytes: bulk_total,
                     rx_udp_bytes: p.rx_udp_bytes_total,
+                    rx_audio_bytes: p.rx_audio_bytes_total,
                 },
             );
         }
@@ -322,6 +340,16 @@ fn append(
 ) -> io::Result<()> {
     let path = dir.join(FILE_NAME);
     if state.is_none() {
+        // A file written by a version with other columns is put aside, so that every row of a
+        // file matches its header.
+        let other_columns = File::open(&path).is_ok_and(|file| {
+            let mut first = String::new();
+            let _ = io::BufRead::read_line(&mut io::BufReader::new(file), &mut first);
+            !first.is_empty() && first != header()
+        });
+        if other_columns {
+            rotate(dir, &path)?;
+        }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let size = file.metadata()?.len();
         *state = Some((file, size));
@@ -333,12 +361,7 @@ fn append(
     let line = format_row(timestamp, sample);
     if state.as_ref().unwrap().1 + line.len() as u64 > limit {
         state.take();
-        let previous = dir.join(PREVIOUS_FILE_NAME);
-        match fs::remove_file(&previous) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        fs::rename(&path, previous)?;
+        rotate(dir, &path)?;
         *state = Some((File::create(&path)?, 0));
     }
     let (file, size) = state.as_mut().unwrap();
@@ -350,6 +373,16 @@ fn append(
     file.write_all(line.as_bytes())?;
     *size += line.len() as u64;
     Ok(())
+}
+
+/// Make the current file the previous one, replacing the older previous file.
+fn rotate(dir: &Path, path: &Path) -> io::Result<()> {
+    let previous = dir.join(PREVIOUS_FILE_NAME);
+    match fs::remove_file(&previous) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::rename(path, previous)
 }
 
 #[cfg(test)]
@@ -371,6 +404,26 @@ mod tests {
             }
         }
         rows
+    }
+
+    #[test]
+    fn a_file_with_other_columns_is_put_aside_before_the_first_row() {
+        let dir = std::env::temp_dir().join(format!("seam-link-cols-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(FILE_NAME), "unix_s\tconn\n1\t2\n").unwrap();
+        let mut state = None;
+        append(&dir, &mut state, LinkSample::default(), LIMIT).unwrap();
+        // The same columns on the next start: the file is kept and grows.
+        state = None;
+        append(&dir, &mut state, LinkSample::default(), LIMIT).unwrap();
+        drop(state);
+        assert_eq!(
+            fs::read_to_string(dir.join(PREVIOUS_FILE_NAME)).unwrap(),
+            "unix_s\tconn\n1\t2\n"
+        );
+        let current = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert_eq!(assert_numeric_rows(&current), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -437,13 +490,14 @@ mod tests {
             tx_audio_bytes_total: 10_000,
             tx_ctrl_bytes_total: 300,
             rx_udp_bytes_total: 700,
+            rx_audio_bytes_total: 500,
         };
         let telemetry = LinkTelemetry {
             udp_tx_late_max_us: 10_500,
             udp_rx_busy_max_us: 35,
             peers: vec![first],
         };
-        sampler.sample(&telemetry, 120, |_| Some(50_000), |s| out.push(s));
+        sampler.sample(&telemetry, 120, (7, 31_000), |_| Some(50_000), |s| out.push(s));
         assert_eq!(
             out[0],
             LinkSample {
@@ -474,6 +528,9 @@ mod tests {
                 // The first reading of the file counter is only a baseline.
                 tx_bulk_bytes: 0,
                 rx_udp_bytes: 700,
+                rx_audio_bytes: 500,
+                motion_held_pkts: 7,
+                motion_hold_max_us: 31_000,
             }
         );
 
@@ -488,13 +545,14 @@ mod tests {
             udp_lost_packets_total: 3,
             tx_audio_bytes_total: 26_000,
             rx_udp_bytes_total: 1700,
+            rx_audio_bytes_total: 1400,
             ..first
         };
         let telemetry = LinkTelemetry {
             peers: vec![second],
             ..LinkTelemetry::default()
         };
-        sampler.sample(&telemetry, 0, |_| None, |s| out.push(s));
+        sampler.sample(&telemetry, 0, (0, 0), |_| None, |s| out.push(s));
         assert_eq!(
             (out[1].rtt_n, out[1].rtt_avg_us, out[1].tx_pkts, out[1].rx_pkts),
             (0, 0, 25, 22)
@@ -504,9 +562,10 @@ mod tests {
             (2, 0, 16_000)
         );
         assert_eq!((out[1].tx_bulk_bytes, out[1].rx_udp_bytes), (0, 1000));
+        assert_eq!((out[1].rx_audio_bytes, out[1].motion_held_pkts), (900, 0));
 
         // The skipped bulk bytes show up once the counter can be read again.
-        sampler.sample(&telemetry, 0, |_| Some(180_000), |s| out.push(s));
+        sampler.sample(&telemetry, 0, (0, 0), |_| Some(180_000), |s| out.push(s));
         assert_eq!(out[2].tx_bulk_bytes, 130_000);
 
         // A late packet fills a gap and the total drops, then climbs back: nothing is counted twice.
@@ -518,7 +577,7 @@ mod tests {
                 }],
                 ..LinkTelemetry::default()
             };
-            sampler.sample(&telemetry, 0, |_| None, |s| out.push(s));
+            sampler.sample(&telemetry, 0, (0, 0), |_| None, |s| out.push(s));
             assert_eq!(out.pop().unwrap().udp_loss_pkts, expected);
         }
 
@@ -535,7 +594,7 @@ mod tests {
             ..LinkTelemetry::default()
         };
         // The file link may still show the old connection's total for a moment.
-        sampler.sample(&telemetry, 0, |_| Some(180_000), |s| out.push(s));
+        sampler.sample(&telemetry, 0, (0, 0), |_| Some(180_000), |s| out.push(s));
         assert_eq!(
             (out[3].conn, out[3].transport, out[3].tx_pkts, out[3].tx_ctrl_bytes),
             (2, 2, 10, 640)
@@ -544,7 +603,7 @@ mod tests {
         assert_eq!(sampler.prev.len(), 1);
 
         // Its counter then restarts from zero for the new connection.
-        sampler.sample(&telemetry, 0, |_| Some(500), |s| out.push(s));
+        sampler.sample(&telemetry, 0, (0, 0), |_| Some(500), |s| out.push(s));
         assert_eq!(out[4].tx_bulk_bytes, 500);
     }
 

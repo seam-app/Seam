@@ -2,6 +2,20 @@
 
 All computers in a Space should run the same version. A different protocol number means they must.
 
+## 0.8.2 (2026-12-10, protocol 8)
+Works together with 0.8.1 and 0.8.0: computers can update one at a time.
+- Crossing back to the computer whose trackpad or mouse you are using no longer loses part of the movement, so the cursor needs less extra push at the edge.
+- Windows: the pointer Seam draws on a computer without a mouse stays visible over taskbar previews, menus and tooltips.
+- After a short network stall the pointer on the controlled computer no longer makes one long jump. It sweeps quickly along the path it missed, for at most 80 ms. Nothing changes while the connection is steady.
+- `link-quality.tsv` has three new columns: audio bytes received, and how much motion was replayed after stalls. The file of the older version is kept once as `link-quality.previous.tsv`.
+- Audio on a Mac that plays the sound: Seam now asks macOS for audio blocks of the size it works in (10 ms). In simulation this lowers the delay by 4 to 22 ms and gives fewer short dropouts; not yet heard on a real Mac.
+- `audio-delay.tsv` has two more columns: the audio block size the device asks for and the size of the stall reserve.
+- Joining: a failed join now says why. Wrong password, no space with this code, joining turned off, too many wrong attempts, an older or newer Seam, or a computer that was found but cannot be reached (usually a firewall) each have their own message.
+- Joining: a wrong password is reported in one to two seconds instead of after a long wait. Addresses that do not answer no longer hold the join up.
+- Joining can be cancelled: while it runs, Back turns into Cancel (Esc works too).
+- "Connect by IP" inside a Space tells a dead address from a computer that is not in this Space.
+- No protocol change. A computer with this version gets the new messages even when the Space owner still runs 0.8.1.
+
 ## 0.8.1 (2026-12-09, protocol 8)
 Works together with 0.8.0: computers can update one at a time.
 - Audio: when the connection stalls again and again, playback keeps a larger reserve so the sound breaks up less. The reserve is released as soon as the connection is steady, and nothing changes on a healthy network.
