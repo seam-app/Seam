@@ -174,7 +174,7 @@ async function refresh() {
 
 function setTab(tab) {
   closePop(); setPicker(false);
-  if (win.dataset.tab === 'settings' && tab !== 'settings') clearManualUpToDate();
+  if (win.dataset.tab === 'settings' && tab !== 'settings') { clearManualUpToDate(); hideSpacePassword(); }
   win.dataset.tab = tab;
   for (const el of $$('[role=tab]')) {
     const selected = el.id === 'tab-'+tab;
@@ -245,7 +245,11 @@ function renderSettings() {
   const {space, options} = snapshot;
   win.dataset.owner = space?.isOwner ? '1' : '0';
   $('#opt-allow').setAttribute('aria-checked', !!space?.allowJoins);
-  $('#pw-state').textContent = space?.hasPassword ? 'On' : 'Off';
+  const viewable = !!(space?.isOwner && space.hasPassword);
+  $('#pw-state').hidden = viewable;
+  $('#pw-view').hidden = !viewable;
+  if (!viewable || space.code !== passwordSpace) hideSpacePassword();
+  passwordSpace = space?.code;
   if (!space?.members.some(m => m.hostId === confirmMember)) confirmMember = null;
   renderMembers(space);
   for (const el of $$('[data-option]')) {
@@ -288,6 +292,10 @@ async function showNotice(notice) {
 function reportChanges(previous, next) {
   showNotice(next.notice);
   if (!previous?.space || !next.space) return;
+  // Removing a computer also closes the space to new ones. Say so, or the next join fails for no visible reason.
+  if (next.joinsClosedByRemoval && !previous.joinsClosedByRemoval) {
+    toast('Space closed to new computers', 'Turn on “Allow new computers” to let one join');
+  }
   const known = new Set(previous.space.members.map(m => m.hostId));
   for (const member of next.space.members) {
     if (!known.has(member.hostId)) toast(member.name+' joined', '', osIcon(member.os));
@@ -421,13 +429,15 @@ const joinMessages = new Map([
   ['wrongPassword', 'Wrong password. Check it and try again.'],
   ['wrongPassword:empty', 'This space has a password. Enter it and try again.'],
   // Over a typed address the code does not pick the space, so the two cannot be told apart.
-  ['wrongCredentials', 'Wrong code or password.'],
-  ['spaceNotFound', 'No space found with this code. Check the code, and that the other computer is on, on this network and allows new computers.'],
-  ['joinsClosed', "This space isn't accepting new computers. Turn on “Allow new computers” on the computer that created it."],
+  ['wrongCredentials', 'Wrong code or password. Check both and try again.'],
+  ['spaceNotFound', 'No space found with this code. Check the code, and that the computer that created it is on and on this network.'],
+  ['joinsClosed', 'This space is closed to new computers. Turn on “Allow new computers” on the computer that created it.'],
+  ['removed', 'This computer was removed from the space. Turn on “Allow new computers” on the computer that created it, then join again.'],
+  ['spaceFull', 'This space is full. Remove a computer on the computer that created it, then join again.'],
   ['tooManyAttempts', 'Too many wrong attempts. Wait a minute, then try again.'],
   ['ownerOffline', 'Join through the computer that created the space. It must be on.'],
   ['ownerOffline:address', "That computer didn't accept the join. Use the address of the computer that created the space. After wrong attempts, wait a minute."],
-  ['unreachable', "Found the space, but couldn't connect. Check the firewall on the other computer."],
+  ['unreachable', "Found the space, but it didn't answer. Check the firewall on the computer that created it."],
   ['unreachable:address', "Can't reach that address. Check it, and that Seam is running there."],
   ["Can't reach address", "Can't find that address. Check it and try again."]
 ]);
@@ -526,6 +536,53 @@ for (const eye of $$('.eye')) {
   const el = eye.previousElementSibling;
   eye.onclick = () => setPasswordVisibility(el,el.type === 'password');
 }
+// The owner's view of the current password. It is fetched only when asked for, kept only while
+// shown, and hidden again after a while, on leaving Settings and when the window is hidden.
+let shownPassword = null, passwordSpace, passwordTimer;
+const passwordDots = '••••••••';
+function hideSpacePassword() {
+  clearTimeout(passwordTimer);
+  shownPassword = null;
+  $('#pw-value').textContent = passwordDots;
+  $('#pw-view').classList.remove('shown');
+  $('#pw-show').setAttribute('aria-pressed','false');
+  $('#pw-show').setAttribute('aria-label','Show password');
+}
+async function currentSpacePassword() {
+  const password = shownPassword ?? await invoke('get_space_password');
+  if (password == null) toast("Password isn't saved on this computer", 'Set it again with Change to see it here');
+  return password;
+}
+$('#pw-show').innerHTML = ICON.eye;
+$('#pw-copy').innerHTML = ICON.copy;
+$('#pw-show').onclick = async () => {
+  if (shownPassword != null) return hideSpacePassword();
+  try {
+    const password = await currentSpacePassword();
+    if (password == null || win.dataset.tab !== 'settings') return;
+    shownPassword = password;
+    $('#pw-value').textContent = password;
+    $('#pw-view').classList.add('shown');
+    $('#pw-show').setAttribute('aria-pressed','true');
+    $('#pw-show').setAttribute('aria-label','Hide password');
+    clearTimeout(passwordTimer);
+    passwordTimer = setTimeout(hideSpacePassword, 30000);
+  } catch (e) { toast(String(e)); }
+};
+let passwordCopyTimer;
+$('#pw-copy').onclick = async () => {
+  const button = $('#pw-copy');
+  try {
+    const password = await currentSpacePassword();
+    if (password == null) return;
+    await navigator.clipboard.writeText(password);
+    button.innerHTML = ICON.check; button.style.color = 'var(--text-1)';
+    clearTimeout(passwordCopyTimer);
+    passwordCopyTimer = setTimeout(() => { button.innerHTML = ICON.copy; button.style.color = ''; },1400);
+  } catch (e) { toast(String(e)); }
+};
+document.addEventListener('visibilitychange', () => { if (document.hidden) hideSpacePassword(); });
+
 let modalOpener, modalBusy = false;
 const modalName = $('#m-name'), modalPassword = $('#m-pw'), modalToggle = $('#m-pw-toggle');
 const modalPwOn = () => modalToggle.getAttribute('aria-checked') === 'true';
@@ -572,6 +629,7 @@ $('#m-ok').onclick = async () => {
   controls.forEach(el => el.disabled = true);
   try {
     await invoke(create ? 'create_space' : 'change_password',create ? {name:modalName.value.trim(),password} : {password});
+    hideSpacePassword();
     closeModal(!create); await refresh();
   } catch(e) { toast(String(e)); }
   finally { modalBusy = false; controls.forEach(el => el.disabled = false); validateModal(); }

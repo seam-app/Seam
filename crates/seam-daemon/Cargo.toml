@@ -9,7 +9,7 @@ name = "seam-cli"
 path = "src/bin/seam-cli.rs"
 
 [features]
-input-bench = ["seam-net/input-bench", "dep:windows-sys", "dep:libloading"]
+input-bench = ["seam-net/input-bench", "dep:libloading"]
 
 [dependencies]
 anyhow.workspace = true
@@ -35,4 +35,7 @@ zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 libloading = { version = "0.7", optional = true }
-windows-sys = { version = "0.61", optional = true, features = ["Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"

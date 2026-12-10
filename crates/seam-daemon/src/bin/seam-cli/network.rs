@@ -274,14 +274,51 @@ fn resume_at(start: Instant, at: Instant) -> Instant {
     }
 }
 
+/// The link measured on hardware on 2026-12-10: one computer's radio leaves the channel in
+/// episodes. From 0.3 s to 3.3 s of every 5.5 s it is away for 60 to 95 ms at a time (once for
+/// 250 ms) and back for 55 ms in between. Whatever was sent to or from it meanwhile is delivered
+/// together when it returns. Nothing is lost.
+const BURST_PERIOD_US: u64 = 5_500_000;
+const BURST_EPISODE_US: std::ops::Range<u64> = 300_000..3_300_000;
+const BURST_AWAY_US: [u64; 8] = [80_000, 65_000, 90_000, 75_000, 95_000, 60_000, 85_000, 70_000];
+const BURST_LONG_AWAY: (usize, u64) = (11, 250_000);
+const BURST_BACK_US: u64 = 55_000;
+
+fn burst_ready(start: Instant, at: Instant) -> Instant {
+    let elapsed = at.saturating_duration_since(start).as_micros() as u64;
+    let phase = elapsed % BURST_PERIOD_US;
+    if !BURST_EPISODE_US.contains(&phase) {
+        return at;
+    }
+    let mut away_from = BURST_EPISODE_US.start;
+    for dwell in 0.. {
+        let away = if dwell == BURST_LONG_AWAY.0 {
+            BURST_LONG_AWAY.1
+        } else {
+            BURST_AWAY_US[dwell % BURST_AWAY_US.len()]
+        };
+        let back = (away_from + away).min(BURST_EPISODE_US.end);
+        if phase < back {
+            // One instant for the whole dwell, so that the relay releases its queue in order.
+            return start + Duration::from_micros(elapsed - phase + back);
+        }
+        away_from = back + BURST_BACK_US;
+        if phase < away_from || away_from >= BURST_EPISODE_US.end {
+            break;
+        }
+    }
+    at
+}
+
 impl NetworkProfile {
     fn weak(self) -> bool {
-        matches!(self, Self::W1 | Self::W2 | Self::W3 | Self::Scan)
+        matches!(self, Self::W1 | Self::W2 | Self::W3 | Self::Scan | Self::Bursts)
     }
 
     fn radio_ready(self, start: Instant, at: Instant) -> Instant {
         match self {
             Self::Clean | Self::W1 | Self::W3 => at,
+            Self::Bursts => burst_ready(start, at),
             Self::Scan => {
                 let elapsed = at.duration_since(start).as_micros() as u64;
                 let phase = elapsed % 1_000_000;
@@ -304,6 +341,8 @@ impl NetworkProfile {
         let random = noise(17 + ordinal * 13 + lane * 3);
         let (delay_us, lost) = match self {
             Self::W1 => ((random >> 16) % 10_001, random % 1000 < 5),
+            // A 4 ms round trip and no loss: the radio holds packets, it does not drop them.
+            Self::Bursts => (2_000, false),
             Self::W2 | Self::Scan => {
                 let burst = (now - start).as_millis() % 400 < 100;
                 (
@@ -892,6 +931,32 @@ mod tests {
         assert_eq!(rough.jump_frames, 1.0);
         assert!(rough.worst_frame_px > 51.0 && rough.longest_freeze_ms > 33.0);
         assert!(rough.frame_error_rms_px > 5.0);
+    }
+
+    #[test]
+    fn bursts_hold_packets_in_episodes_and_leave_the_rest_alone() {
+        let start = Instant::now();
+        let ready = |ms: u64| {
+            let at = start + Duration::from_millis(ms);
+            (NetworkProfile::Bursts.radio_ready(start, at) - start).as_millis() as u64
+        };
+        // Calm, first dwell (80 ms), back for 55 ms, second dwell (65 ms).
+        assert_eq!([ready(0), ready(299), ready(300), ready(379)], [0, 299, 380, 380]);
+        assert_eq!([ready(380), ready(434), ready(435), ready(499), ready(500)], [380, 434, 500, 500, 500]);
+        // Calm between episodes, and the next episode has the same shape.
+        assert_eq!([ready(3_300), ready(5_000), ready(5_800)], [3_300, 5_000, 5_880]);
+        // Over one episode: holds of 60 to 95 ms and a single long one, about 4 in 10 ms open.
+        let (mut open, mut longest, mut long_holds) = (0, 0, 0);
+        for ms in 300..3_300 {
+            let wait = ready(ms) - ms;
+            open += u64::from(wait == 0);
+            longest = longest.max(wait);
+            long_holds += u64::from(wait > 95 && ready(ms - 1) == ms - 1);
+        }
+        assert!((1_100..=1_300).contains(&open), "{open}");
+        assert_eq!((longest, long_holds), (250, 1));
+        let (due, lost) = NetworkProfile::Bursts.delivery(start, start, 1, 0);
+        assert_eq!((due - start, lost), (Duration::from_millis(2), false));
     }
 
     #[test]

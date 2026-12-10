@@ -119,6 +119,9 @@ enum NetworkProfile {
     Scan,
     /// Congested: 40 ms RTT, reordering and 5% loss in bursts of 3-5.
     W3,
+    /// The link measured on hardware: episodes in which a radio holds packets for 60-95 ms
+    /// (rarely 250 ms) and then delivers them together. 4 ms round trip, no loss.
+    Bursts,
     Wifi,
     /// Duplicate every eighth motion datagram one millisecond later.
     Duplicate,

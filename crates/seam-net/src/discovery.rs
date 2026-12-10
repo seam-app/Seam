@@ -131,6 +131,16 @@ pub(crate) fn is_mdns_dialable_peer_addr(addr: SocketAddr) -> bool {
     }
 }
 
+/// Keep Seam's own mDNS off Apple's peer-to-peer Wi-Fi interfaces (AirDrop, low-latency WLAN).
+/// Seam cannot connect over them, and multicast there is one more reason for the radio to
+/// leave the access point's channel. Type-checked only: never run on a Mac.
+#[cfg(target_os = "macos")]
+fn leave_peer_to_peer_interfaces(daemon: &ServiceDaemon) {
+    for name in ["awdl0", "llw0"] {
+        let _ = daemon.disable_interface(mdns_sd::IfKind::Name(name.to_string()));
+    }
+}
+
 /// Active mDNS advertiser + browser handle. Calling [`Self::shutdown`] unregisters our service.
 pub struct DiscoveryHandle {
     daemon: ServiceDaemon,
@@ -155,6 +165,8 @@ impl DiscoveryHandle {
         tx: mpsc::Sender<DiscoveredPeer>,
     ) -> anyhow::Result<Self> {
         let daemon = ServiceDaemon::new()?;
+        #[cfg(target_os = "macos")]
+        leave_peer_to_peer_interfaces(&daemon);
         #[cfg(all(test, feature = "input-bench"))]
         if std::env::var_os("SEAM_MDNS_ROAM").is_some() {
             daemon.disable_interface(mdns_sd::IfKind::All)?;
@@ -259,6 +271,8 @@ impl JoinDiscoveryHandle {
         tx: mpsc::Sender<DiscoveredPeer>,
     ) -> anyhow::Result<Self> {
         let daemon = ServiceDaemon::new()?;
+        #[cfg(target_os = "macos")]
+        leave_peer_to_peer_interfaces(&daemon);
         let browse_rx = daemon.browse(MDNS_SERVICE_TYPE)?;
         let expected_join = code_tag_hex.to_string();
 

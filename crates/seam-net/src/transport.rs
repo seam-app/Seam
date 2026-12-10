@@ -173,6 +173,7 @@ pub fn configure_tcp_stream(stream: &TcpStream) -> Result<(), NetError> {
     stream.set_nodelay(true)?;
     let is_ipv6 = stream.local_addr().is_ok_and(|a| a.is_ipv6());
     let sock_ref = socket2::SockRef::from(stream);
+    crate::qos::set_socket_service_type(&sock_ref, crate::qos::ServiceType::Control);
     crate::qos::set_sock_ref_dscp(&sock_ref, is_ipv6, crate::qos::DSCP_EF);
     // Moderate control TCP buffers prevent bufferbloat while comfortably holding bursts.
     let _ = sock_ref.set_send_buffer_size(64 * 1024);

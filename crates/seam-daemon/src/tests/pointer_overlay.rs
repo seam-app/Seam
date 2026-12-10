@@ -46,12 +46,16 @@ impl Pair {
         assert!(wait_until(WAIT, || a.snapshot().peers.iter().any(|p| p.online)
             && b.snapshot().active_host == a_id
             && mock_b.is_grabbed()));
-        let mut layout = a.snapshot().layout;
-        for p in &mut layout.placements {
-            p.gx = if p.host == a_id { 0 } else { 800 };
-            p.gy = 0;
-        }
-        a.set_layout(layout).unwrap();
+        // The join may still be settling the layout; an Apply over a changed layout is refused
+        // by design, so place the screens the way a user would: look again and apply again.
+        assert!(wait_until(WAIT, || {
+            let mut layout = a.snapshot().layout;
+            for p in &mut layout.placements {
+                p.gx = if p.host == a_id { 0 } else { 800 };
+                p.gy = 0;
+            }
+            layout.placements.len() == 2 && a.set_layout(layout).is_ok()
+        }));
         assert!(wait_until(WAIT, || a.snapshot().layout == b.snapshot().layout));
         Self {
             a,
@@ -78,6 +82,30 @@ impl Pair {
             && self.mock_a.is_grabbed()
             && !self.mock_b.is_grabbed()));
     }
+}
+
+/// `(event, reason)` of every row in a computer's `pointer-overlay.tsv`; empty without a file.
+fn overlay_trail(dir: &std::path::Path) -> Vec<(String, String)> {
+    let path = dir.join(crate::overlay_diagnostics::FILE_NAME);
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    if !content.ends_with('\n') {
+        return Vec::new(); // A row is being written right now.
+    }
+    let mut lines = content.lines();
+    // The writer thread may have created the file and not written to it yet.
+    let Some(first) = lines.next() else {
+        return Vec::new();
+    };
+    assert_eq!(first, crate::overlay_diagnostics::header().trim_end());
+    lines
+        .map(|row| {
+            let cols: Vec<&str> = row.split('\t').collect();
+            assert_eq!(cols.len(), crate::overlay_diagnostics::COLUMNS.len(), "{row:?}");
+            (cols[1].to_string(), cols[2].to_string())
+        })
+        .collect()
 }
 
 impl Drop for Pair {
@@ -181,7 +209,39 @@ fn losing_the_last_peer_disarms_the_overlay() {
     p.a.shutdown();
     assert!(wait_until(WAIT, || !p.mock_b.pointer_overlay_armed()));
     assert_eq!(p.mock_b.pointer_overlay_calls(), vec![true, false]);
+
+    // The Windows computer's trail says what happened and why, in order. A Mac writes none.
+    let pair = |e: &str, r: &str| (e.to_string(), r.to_string());
+    let expected = vec![pair("armed", "cursor_here"), pair("disarmed", "no_peer")];
+    assert!(
+        wait_until(WAIT, || overlay_trail(&p.dir_b) == expected),
+        "{:?}",
+        overlay_trail(&p.dir_b)
+    );
+    assert!(overlay_trail(&p.dir_a).is_empty());
 }
+
+#[test]
+fn the_trail_names_the_reason_for_each_disarm() {
+    let p = Pair::new();
+    p.cross_to_b();
+    assert!(wait_until(WAIT, || p.mock_b.pointer_overlay_armed()));
+
+    // Locked: disarmed for a block. Unlocked: the cursor went home meanwhile, so not armed.
+    p.mock_b.block_input(InputBlock::Lock, true);
+    assert!(wait_until(WAIT, || !p.mock_b.pointer_overlay_armed()));
+    p.b.shutdown();
+
+    let trail = overlay_trail(&p.dir_b);
+    assert_eq!(trail[0], ("armed".to_string(), "cursor_here".to_string()));
+    assert_eq!(trail[1].0, "disarmed");
+    assert!(
+        matches!(trail[1].1.as_str(), "input_blocked" | "cursor_elsewhere"),
+        "{trail:?}"
+    );
+    assert_eq!(trail.len(), 2, "{trail:?}");
+}
+
 
 #[test]
 fn leaving_the_space_and_shutdown_disarm_the_overlay() {

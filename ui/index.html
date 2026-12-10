@@ -144,7 +144,7 @@
           <h2>Space</h2>
           <div class="list">
             <div class="row"><span class="lbl">Allow new computers</span><button class="switch" role="switch" aria-checked="true" aria-label="Allow new computers" id="opt-allow"></button></div>
-            <div class="row"><span class="lbl">Password</span><span class="val" id="pw-state">Off</span><button class="btn btn-secondary" id="pw-change">Change</button></div>
+            <div class="row"><span class="lbl">Password</span><span class="pwv" id="pw-view" hidden><span class="val mono" id="pw-value">••••••••</span><button class="icon-btn" type="button" id="pw-show" aria-label="Show password" aria-pressed="false"></button><button class="icon-btn" type="button" id="pw-copy" aria-label="Copy password"></button></span><span class="val" id="pw-state">Off</span><button class="btn btn-secondary" id="pw-change">Change</button></div>
           </div>
         </div>
         <div class="group">
@@ -208,7 +208,7 @@
             <div class="row"><span class="lbl">Start at login</span><button class="switch" role="switch" aria-checked="true" aria-label="Start at login" data-option="startAtLogin"></button></div>
             <div class="row" id="ver-row">
               <span class="lbl">Version<small id="ver-sub"></small></span>
-              <span class="val mono" id="ver">0.8.2</span>
+              <span class="val mono" id="ver">0.8.3</span>
               <button class="btn btn-secondary" id="ver-go" type="button">Check for updates</button>
             </div>
           </div>

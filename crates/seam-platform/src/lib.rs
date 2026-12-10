@@ -260,6 +260,41 @@ pub trait Capture: Send + Sync {
 }
 
 /// Injects synthetic mouse and keyboard events into the local OS.
+/// One entry of the pointer overlay's diagnostic trail. Fixed words and numbers only: no window
+/// titles, class names, device names or anything else that describes the user's computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerOverlayEvent {
+    /// Wall-clock time of the event, milliseconds since the Unix epoch.
+    pub unix_ms: u64,
+    /// What happened: `armed`, `disarmed`, `shown`, `hidden`, `raised`, `recreated`, ...
+    pub event: &'static str,
+    /// Why, as one fixed word.
+    pub reason: &'static str,
+    /// The OS cursor state read at that moment, where the event had a reading.
+    pub os_showing: Option<bool>,
+    pub mouse_present: Option<bool>,
+    pub has_image: Option<bool>,
+    /// A count or code whose meaning depends on the event (attempts, block bits, window band).
+    pub n: u32,
+}
+
+impl PointerOverlayEvent {
+    pub fn now(event: &'static str, reason: &'static str, n: u32) -> Self {
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        Self {
+            unix_ms,
+            event,
+            reason,
+            os_showing: None,
+            mouse_present: None,
+            has_image: None,
+            n,
+        }
+    }
+}
+
 pub trait Inject: Send + Sync {
     /// Native backends can report a rejected OS injection independently of link health.
     fn input_ready(&self) -> bool { true }
@@ -276,6 +311,13 @@ pub trait Inject: Send + Sync {
     /// Called on state changes only, never per motion event. Must not block, must not change any
     /// system setting, and whatever it shows must disappear when the process ends.
     fn set_pointer_overlay_armed(&self, _armed: bool) {}
+
+    /// Hand over what the pointer overlay did since the last call (shown, hidden, raised,
+    /// recreated, each with its reason), oldest first. Polled off the input path about once a
+    /// second for `pointer-overlay.tsv`. Backends without an overlay return nothing.
+    fn take_pointer_overlay_events(&self) -> Vec<PointerOverlayEvent> {
+        Vec::new()
+    }
 
     /// Move the cursor by a relative delta `(dx, dy)` in logical units (`+x` right, `+y` down),
     /// respecting the host's display bounds and avoiding double OS pointer acceleration.

@@ -668,6 +668,10 @@ fn bind_udp_exact(addr: SocketAddr, dscp: u8, buf_bytes: usize) -> Result<UdpSoc
 }
 
 fn configure_udp_socket(socket: &Socket, is_ipv6: bool, dscp: u8, buf_bytes: usize) {
+    // Before the DSCP mark, so that the explicit mark is the last word on the IP header.
+    if let Some(service) = crate::qos::ServiceType::for_udp_dscp(dscp) {
+        crate::qos::set_socket_service_type(socket, service);
+    }
     set_socket_dscp(socket, is_ipv6, dscp);
     let _ = socket.set_recv_buffer_size(buf_bytes);
     let _ = socket.set_send_buffer_size(buf_bytes);

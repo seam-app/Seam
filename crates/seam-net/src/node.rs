@@ -735,9 +735,12 @@ impl SharedState {
     }
 }
 
-/// Advertise `join=<code_tag>` over mDNS only on the Space owner while joining is open.
+/// Advertise `join=<code_tag>` over mDNS only on the Space owner. It stays advertised while
+/// joining is closed, so that a joiner reaches the owner and is told "closed" or "removed" (both
+/// only after it proved the join secret) instead of finding nothing. The tag is a public hash of
+/// the code and the owner answers `CONN_MODE_JOIN` on its advertised address either way.
 fn advertised_join_tag(m: &SpaceMembership) -> Option<String> {
-    if m.is_owner && m.space_state.allow_joins {
+    if m.is_owner {
         m.join_code_tag_hex.clone()
     } else {
         None
@@ -1122,6 +1125,13 @@ impl NetNode {
             .clone()
     }
 
+    /// The `join=` tag this node currently puts in its mDNS record, if any. Loopback tests cannot
+    /// run mDNS, so they use this to play the browse truthfully.
+    #[doc(hidden)]
+    pub fn advertised_join_tag_hex(&self) -> Option<String> {
+        advertised_join_tag(&self.shared.membership.read().expect("membership lock"))
+    }
+
     /// Replace the owner-side set of revoked static keys refused on `CONN_MODE_JOIN`.
     pub fn set_revoked_static_pubs(&self, keys: impl IntoIterator<Item = [u8; 32]>) {
         let mut set = self
@@ -1152,8 +1162,7 @@ impl NetNode {
     }
 
     /// Update the authoritative owner-signed [`SpaceState`] live, broadcast it to authorized
-    /// peers, refresh mDNS `join=` advertisement (only advertised by owner while `allow_joins` is
-    /// true), and immediately evict any connected peers whose static key was removed (sending them
+    /// peers, refresh mDNS `join=` advertisement (only advertised by the owner), and immediately evict any connected peers whose static key was removed (sending them
     /// `MemberRejected` with the signed state before closing).
     pub fn update_space_state(&self, new_state: SpaceState) {
         {
@@ -2447,14 +2456,6 @@ async fn handle_inbound_join(
                     record_failure: false,
                 },
             )
-        } else if !m.space_state.allow_joins {
-            (
-                JoinReply::JoinsClosed,
-                None,
-                ConnectOutcome::JoinRejected {
-                    record_failure: true,
-                },
-            )
         } else if shared
             .revoked_static_pubs
             .read()
@@ -2465,6 +2466,17 @@ async fn handle_inbound_join(
                 peer_id = %host.id,
                 "rejecting join from previously removed member static key"
             );
+            // The joiner proved the join secret and already knows it was removed (it was sent
+            // the signed notice). A fixed text inside the existing `Rejected` reply: older
+            // joiners show it as it is, newer ones recognise it.
+            (
+                JoinReply::Rejected(crate::membership::JOIN_REPLY_REMOVED.to_string()),
+                None,
+                ConnectOutcome::JoinRejected {
+                    record_failure: true,
+                },
+            )
+        } else if !m.space_state.allow_joins {
             (
                 JoinReply::JoinsClosed,
                 None,
@@ -3663,12 +3675,13 @@ mod tests {
     }
 
     #[test]
-    fn advertised_join_tag_only_on_owner_while_joins_open() {
+    fn advertised_join_tag_only_on_owner_also_while_joins_are_closed() {
         let ((_, _, mut non_owner_mem), (_, _, mut owner_mem)) = two_member_setup();
         assert!(advertised_join_tag(&owner_mem).is_some());
 
+        // A closed Space stays findable, so that the owner can answer "closed" or "removed".
         owner_mem.space_state.allow_joins = false;
-        assert!(advertised_join_tag(&owner_mem).is_none());
+        assert!(advertised_join_tag(&owner_mem).is_some());
 
         non_owner_mem.join_code_tag_hex = Some("0123456789abcdef".into());
         non_owner_mem.space_state.allow_joins = true;

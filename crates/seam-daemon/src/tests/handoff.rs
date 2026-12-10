@@ -76,6 +76,64 @@ impl Pair {
             && !self.mock_b.is_grabbed()));
     }
 
+    /// The hand moves A's trackpad by `(dx, dy)`, reported the way the operating system does it.
+    /// While A holds its own cursor the event carries the new position, stopped at the screen
+    /// border, and the cursor moves unless A swallows the event. While A is grabbed only the
+    /// delta counts.
+    fn hand(&self, dx: f64, dy: f64) {
+        if self.mock_a.is_grabbed() && self.trackpad(dx, dy) {
+            return;
+        }
+        let (_, x, y) = self.mock_a.cursor_pos();
+        let (nx, ny) = ((x + dx).clamp(0.0, 799.0), (y + dy).clamp(0.0, 599.0));
+        if !self.mock_a.emit(CapturedEvent::Move { x: nx, y: ny, dx, dy }) {
+            self.mock_a.nudge_cursor(nx - x, ny - y);
+        }
+    }
+
+    fn set_combine_devices(&self, on: bool) {
+        let mut opts = self.a.snapshot().options;
+        opts.combine_devices = on;
+        self.a.set_options(opts);
+        assert!(wait_until(WAIT, || self.b.snapshot().options.combine_devices == on));
+    }
+
+    /// The hand goes 520 units right from A's x = 700 and then 650 units left, a unit down per
+    /// event on the way out and a unit up on the way back. Both edges are crossed in the middle of
+    /// an event, and B is slow once on the way back, so A keeps sending while the cursor is
+    /// already being handed over. The cursor must end exactly where the hand's travel puts it.
+    fn round_trip_keeps_all_travel(&self) {
+        self.mock_a.set_cursor_pos(1, 700.0, 300.0);
+        for _ in 0..40 {
+            self.hand(13.0, 1.0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // 99 units to A's border, then 421 on B, counted from its border.
+        assert!(
+            wait_until(WAIT, || self.mock_b.cursor_pos() == (2, 421.0, 340.0)),
+            "cursor on B after the way out: {:?}",
+            self.mock_b.cursor_pos()
+        );
+        assert_eq!(self.b.snapshot().active_host, self.b_id);
+
+        for i in 0..50 {
+            if i == 30 {
+                self.mock_b.delay_motion(Duration::from_millis(60));
+            }
+            self.hand(-13.0, -1.0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // 421 units to B's border, then 229 on A, counted from its border.
+        assert!(
+            wait_until(WAIT, || self.mock_a.cursor_pos() == (1, 570.0, 290.0)),
+            "cursor on A after the way back: {:?}",
+            self.mock_a.cursor_pos()
+        );
+        assert_eq!(self.a.snapshot().active_host, self.a_id);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(self.mock_a.cursor_pos(), (1, 570.0, 290.0));
+    }
+
     /// A's grabbed trackpad moves by `(dx, dy)`. Returns whether A swallowed the event.
     fn trackpad(&self, dx: f64, dy: f64) -> bool {
         self.mock_a.emit(CapturedEvent::Move {
@@ -154,6 +212,60 @@ fn travel_made_while_the_cursor_is_handed_back_reaches_the_driver() {
     assert!(p.trackpad(7.0, 3.0));
     assert!(p.mock_b.wait_for_injected(WAIT, |events| events
         .contains(&InjectedEvent::MoveRel { dx: 7.0, dy: 3.0 })));
+}
+
+#[test]
+fn the_part_of_a_crossing_move_beyond_the_drivers_own_edge_arrives_on_the_other_computer() {
+    let p = Pair::new();
+    p.mock_a.set_cursor_pos(1, 780.0, 300.0);
+    p.hand(10.0, 0.0);
+    p.mock_b.clear_injected();
+
+    // The cursor is 9 units from A's border and the hand moves 30: 21 belong to B.
+    p.hand(30.0, 4.0);
+    assert!(wait_until(WAIT, || p.b.snapshot().active_host == p.b_id && p.mock_a.is_grabbed()));
+    assert!(
+        p.mock_b.wait_for_injected(WAIT, |events| travel_after_entry(events) == Some((21.0, 0.0))),
+        "travel on B after the entry: {:?}",
+        p.mock_b.injected()
+    );
+    assert_eq!(p.mock_b.cursor_pos(), (2, 21.0, 304.0));
+}
+
+#[test]
+fn a_round_trip_over_the_edge_loses_none_of_the_hands_travel() {
+    Pair::new().round_trip_keeps_all_travel();
+}
+
+#[test]
+fn a_round_trip_loses_no_travel_with_combine_devices_off() {
+    let p = Pair::new();
+    p.set_combine_devices(false);
+    p.round_trip_keeps_all_travel();
+}
+
+#[test]
+fn motion_that_outran_its_grant_is_applied_when_the_grant_lands() {
+    let p = Pair::new();
+    p.mock_b.clear_injected();
+
+    // UDP motion for the next focus epoch reaches B before the grant that travels over TCP.
+    let next_epoch = p.a.test_focus_epoch() + 1;
+    p.b.test_inject_udp_motion(
+        p.a_id,
+        seam_proto::Motion { epoch: next_epoch, seq: 1, cum_dx: 7.0, cum_dy: 2.0 },
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(p.mock_b.injected().is_empty());
+
+    // The hand stops right after the crossing: no later packet repairs the early one.
+    p.cross_to_b();
+    assert_eq!(p.b.test_focus_epoch(), next_epoch);
+    assert!(
+        p.mock_b.wait_for_injected(WAIT, |events| travel_after_entry(events) == Some((7.0, 2.0))),
+        "travel on B after the entry: {:?}",
+        p.mock_b.injected()
+    );
 }
 
 #[test]

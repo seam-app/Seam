@@ -2268,3 +2268,81 @@ fn stall_run(pkts: &[AudioPacket], sched: &StallSchedule) -> StallRun {
         depth,
     }
 }
+
+/// The link measured on hardware on 2026-12-10: a radio that leaves its channel in episodes.
+/// For 3 s it is away for 60 to 95 ms at a time (once for 250 ms) and back for 55 ms, then
+/// calm for 2.5 s. Episodes run from 2.0 to 5.0 s and from 7.5 to 10.0 s. Nothing is lost.
+fn measured_bursts(seq: usize) -> f64 {
+    const AWAY_US: [f64; 8] = [
+        80_000.0, 65_000.0, 90_000.0, 75_000.0, 95_000.0, 60_000.0, 85_000.0, 70_000.0,
+    ];
+    let sent = (seq + 1) as f64 * 10_000.0;
+    for (from, until) in [(2_000_000.0, 5_000_000.0), (7_500_000.0, 10_000_000.0)] {
+        if !(from..until).contains(&sent) {
+            continue;
+        }
+        let mut away_from = from;
+        for dwell in 0.. {
+            let away = if dwell == 11 { 250_000.0 } else { AWAY_US[dwell % 8] };
+            let back = (away_from + away).min(until);
+            if sent < back {
+                // Held packets leave together, in order.
+                return back + 3_000.0 + (sent - away_from) / 50.0;
+            }
+            away_from = back + 55_000.0;
+            if sent < away_from || away_from >= until {
+                break;
+            }
+        }
+    }
+    sent + f64::from(noise(seq) % 4_000)
+}
+
+/// Paired measurement on the measured burst shape: what the listener loses and how much delay
+/// the reserve adds during an episode, between episodes and afterwards. Simulated only.
+#[test]
+fn measured_bursts_reserve_follows_the_episodes() {
+    let pkts = stall_packets();
+    let r = stall_run(&pkts, &(Box::new(measured_bursts) as StallSchedule));
+    let mean_ms = |from: f64, until: f64| {
+        let v: Vec<usize> = r
+            .depth
+            .iter()
+            .filter(|(us, _)| (from..until).contains(us))
+            .map(|&(_, d)| d)
+            .collect();
+        v.iter().sum::<usize>() as f64 / v.len() as f64 / 48.0
+    };
+    let healthy = mean_ms(1_000_000.0, 2_000_000.0);
+    let first = mean_ms(2_500_000.0, 5_000_000.0);
+    let quiet_early = mean_ms(5_000_000.0, 6_000_000.0);
+    let quiet_late = mean_ms(6_000_000.0, 7_500_000.0);
+    let second = mean_ms(8_000_000.0, 10_000_000.0);
+    let after_early = mean_ms(10_000_000.0, 13_000_000.0);
+    let after_late = mean_ms(13_500_000.0, 18_000_000.0);
+    println!(
+        "measured_bursts\tsilent_cbs_2_10s {}\tsilent_total {}\tgaps_2_10s {}\tgaps_total {}\texpired_blocks {}\texpired_pairs {}\tdepth_ms healthy {healthy:.1} episode1 {first:.1} quiet_1st_s {quiet_early:.1} quiet_rest {quiet_late:.1} episode2 {second:.1} after_3s {after_early:.1} after_rest {after_late:.1}",
+        r.silent_2_to_10s,
+        r.silent_total,
+        r.gaps_at_10s - r.gaps_at_2s,
+        r.gaps_total,
+        r.expired_blocks,
+        r.expired_pairs,
+    );
+    assert_eq!(r.healthy_silent_cbs, 0, "healthy period had silence");
+    assert_eq!(r.post_recovery_silent_cbs, 0, "silence after the last episode");
+    // The pause between two episodes is shorter than the 3 s the reserve is kept, so the
+    // second episode starts covered. Restarting the stall count there cost 100 gap frames
+    // instead of 85; most of the rest is the two 250 ms holds, which no reserve covers.
+    assert!(quiet_late > healthy + 30.0, "the reserve was dropped between episodes");
+    assert!(
+        r.gaps_at_10s - r.gaps_at_2s <= 90,
+        "the second episode paid for its start again: {} gap frames",
+        r.gaps_at_10s - r.gaps_at_2s
+    );
+    // And it is handed back within 3.5 s of the last stall.
+    assert!(
+        after_late <= healthy + 12.0,
+        "the reserve outlived the episode: {after_late:.1} ms against {healthy:.1} ms"
+    );
+}

@@ -2,6 +2,28 @@
 
 All computers in a Space should run the same version. A different protocol number means they must.
 
+## 0.8.3 (2026-12-10, protocol 8)
+Works together with 0.8.0 to 0.8.2, no protocol change: computers can update one at a time. Update the computer that created the space first (the new join messages depend on it); the edge fixes need the new version on the computer whose mouse or trackpad you use. Nothing below has run on real hardware yet.
+- Crossing to another computer no longer loses the part of the movement that went past the screen edge: the cursor appears on the other screen as far in as the hand moved. Before, every crossing made with a computer's own mouse or trackpad dropped up to one whole step of the movement.
+- With "Combine devices" off, crossing back to the computer whose mouse or trackpad you use no longer loses the movement made during the hand-off (0.8.2 fixed this only with "Combine devices" on).
+- Movement sent in the first instant after a crossing is no longer held back until the next movement when it arrives before the hand-off message.
+- Mac: Seam now turns off the pause macOS can apply to the trackpad and mouse after the hidden cursor is moved to its resting place, which happens at every crossing away from the Mac. Not yet confirmed on a real Mac.
+- Windows, computer without a mouse: when a computer joins or reconnects, the drawn pointer no longer flashes for a moment on the computer that does not hold the cursor.
+- Windows: the drawn pointer comes back by itself if its window is closed, hidden or moved by something else, and after a failed attempt to create it. It is redrawn after a display, scaling or theme change, after sleep, and every two seconds while it rests.
+- New diagnostic file `pointer-overlay.tsv` (next to `link-quality.tsv`): one line each time the drawn pointer is armed, disarmed, shown, hidden, raised or recreated, with the reason. Fixed words and numbers only. If the pointer vanishes, note the time and send this file.
+- Still not possible: the drawn pointer cannot appear above the Start menu, the notification panel, Alt+Tab, a full-screen game that takes over the screen, or the administrator prompt and lock screen. See the Windows setting described in the notes for a computer that never has a mouse.
+- Joining a space that is closed to new computers now says so, at once, instead of "no space found" after four seconds.
+- A computer that was removed from a space is told that when it tries to join again, and what to do.
+- Removing a computer closes the space to new ones. The owner now gets a message about it.
+- A wrong password is reported in about half a second instead of a second and a half.
+- A full space, and a network port that another program is using, have their own messages.
+- Settings: the owner can see the current space password (eye button) and copy it. It is hidden by default and hides itself again after 30 seconds. Seam keeps it in the protected store of the operating system (Windows account, macOS Keychain), only on the computer that created the space. A password that was set in an older version shows up after it is set once more.
+- Cursor on an unsteady connection: when the connection keeps stalling for a moment again and again (a Wi-Fi radio that leaves its channel many times in a row), the pointer on the controlled computer now moves evenly instead of freezing and sweeping in turns. During such an episode it is up to 80 ms late; a click or a key still lands exactly where the hand is. It returns to normal about a third of a second after the stalls stop. A steady connection and single stalls behave as in 0.8.2.
+- The connection popover of a computer says, in one calm line, when that computer's connection is unsteady, and whose side it is when Seam can tell (the other computer's, or this one's).
+- Audio: when stalls come in rounds with pauses of 2 to 3 seconds, the stall reserve is now kept through the pause instead of being dropped and rebuilt at the start of every round, so the sound breaks up less at the start of each round.
+- macOS: Seam tells the system which of its connections carry input and which carry audio, so that input sent from a Mac goes first on Wi-Fi. Seam's own network discovery no longer uses the AirDrop interfaces.
+- For testing: `SEAM_MOTION_STEADY=off` turns the even playout off, `SEAM_SERVICE_TYPE=off` turns the macOS marking off.
+
 ## 0.8.2 (2026-12-10, protocol 8)
 Works together with 0.8.1 and 0.8.0: computers can update one at a time.
 - Crossing back to the computer whose trackpad or mouse you are using no longer loses part of the movement, so the cursor needs less extra push at the edge.

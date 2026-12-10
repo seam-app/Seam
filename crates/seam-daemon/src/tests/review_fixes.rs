@@ -159,7 +159,9 @@ fn failed_network_start_is_visible_and_leaves_no_saved_space() {
     // Leaving clears it. A create that cannot start its network leaves no Space behind.
     engine.leave_space();
     assert!(engine.snapshot().network_error.is_none());
-    assert!(engine.create_space("Again", None).is_err());
+    // The reason is said in plain words, not as an operating system error.
+    let error = engine.create_space("Again", None).unwrap_err().to_string();
+    assert!(error.starts_with("Another program is using Seam's network port."), "{error}");
     assert!(engine.snapshot().space.is_none());
     let saved = crate::config::Config::load_or_create(&dir, None, None).unwrap();
     assert!(saved.space.is_none(), "a failed create must not stay in config.json");

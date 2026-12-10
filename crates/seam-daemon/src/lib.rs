@@ -8,6 +8,8 @@ pub mod config;
 pub mod engine;
 pub(crate) mod link_diagnostics;
 pub mod mock;
+pub(crate) mod overlay_diagnostics;
+pub mod password_vault;
 pub mod space;
 pub mod types;
 
@@ -21,6 +23,7 @@ pub use config::{
     DEFAULT_CORNER_DEADZONE, DEFAULT_EMERGENCY_HOTKEY,
 };
 pub use engine::{snapshot_from_config, Engine, EngineStartOptions, PlatformBackend};
+pub use password_vault::PasswordVaultKind;
 pub use seam_audio::mock::MockAudioHandle;
 pub use seam_audio::AudioBackend;
 pub use seam_clipboard::{
@@ -39,6 +42,7 @@ pub use seam_proto::{
 pub use tokio::sync::broadcast::error::RecvError as EventRecvError;
 pub use tokio::sync::broadcast::Receiver as EventReceiver;
 pub use types::{
+    LinkHint,
     ArrangementNotice, EngineDiagnostics, EngineEvent, EngineNotice, LocalHostSnapshot, PeerCompatibility, PeerSnapshot,
     PermissionsSnapshot, Snapshot, SpaceMemberSnapshot, SpaceSnapshot, TransferDirection,
     TransferSnapshot, TransferState,
@@ -3254,6 +3258,7 @@ mod tests {
     mod combine_focus;
     mod handoff;
     mod join_failures;
+    mod space_password;
     mod layout_profiles;
     mod pointer_overlay;
     mod reliable_input;

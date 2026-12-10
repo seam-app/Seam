@@ -22,12 +22,14 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{s, w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+
+use crate::PointerOverlayEvent;
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXCLUDED_FROM_PEEK,
 };
@@ -37,17 +39,18 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, GetCursorInfo,
-    GetIconInfo, GetSystemMetrics, GetWindow, GetWindowRect, IsWindowVisible, LoadCursorW,
+    GetIconInfo, GetSystemMetrics, GetWindow, GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW,
     MsgWaitForMultipleObjectsEx, PeekMessageW, PostThreadMessageW, RegisterClassW, SetWindowPos,
     ShowWindow, UpdateLayeredWindow, CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED, DI_NORMAL,
     GW_HWNDPREV, HCURSOR, HICON, HTTRANSPARENT, HWND_TOPMOST, ICONINFO, IDC_ARROW, MSG,
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_MOUSEPRESENT, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP,
-    WM_NCHITTEST, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_NCHITTEST,
+    WM_POWERBROADCAST, WM_QUIT, WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -138,6 +141,7 @@ pub(crate) struct OverlayLogic {
     mode: OverlayMode,
     last_pos: Option<(i32, i32)>,
     last_move: Option<Instant>,
+    hide_reason: &'static str,
 }
 
 impl OverlayLogic {
@@ -146,12 +150,27 @@ impl OverlayLogic {
             mode,
             last_pos: None,
             last_move: None,
+            hide_reason: "disarmed",
         }
+    }
+
+    /// Why the last [`Self::step`] answered [`Draw::Hidden`], as one fixed word for the
+    /// diagnostic trail.
+    pub(crate) fn hide_reason(&self) -> &'static str {
+        self.hide_reason
     }
 
     /// `sample` is `None` when disarmed or when the OS refused the reading (secure desktop).
     pub(crate) fn step(&mut self, armed: bool, sample: Option<CursorSample>, now: Instant) -> Draw {
         let Some(s) = sample.filter(|s| armed && os_withholds_pointer(self.mode, s)) else {
+            self.hide_reason = match sample {
+                _ if !armed => "disarmed",
+                // The secure desktop (UAC prompt, lock screen) refuses the reading.
+                None => "cursor_unreadable",
+                Some(_) if self.mode == OverlayMode::Off => "switched_off",
+                Some(s) if s.showing => "os_draws_pointer",
+                Some(_) => "mouse_present",
+            };
             self.last_pos = None;
             self.last_move = None;
             return Draw::Hidden;
@@ -165,6 +184,7 @@ impl OverlayLogic {
             .last_move
             .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
         if s.cursor == 0 && still_for > NO_IMAGE_LINGER {
+            self.hide_reason = "no_image_idle";
             return Draw::Hidden;
         }
         Draw::At {
@@ -235,6 +255,11 @@ impl RaisePolicy {
         self.attempts = 0;
         self.not_before = None;
     }
+
+    /// Raises made since the window was last seen uncovered.
+    pub(crate) fn attempts(&self) -> u32 {
+        self.attempts
+    }
 }
 
 /// `true` when two rectangles `(left, top, right, bottom)` share at least one pixel.
@@ -282,14 +307,47 @@ const WM_OVERLAY_WAKE: u32 = WM_APP + 21;
 const OVERLAY_CLASS_NAME: PCWSTR = w!("SeamPointerOverlayWindow");
 static REGISTER_OVERLAY_CLASS: Once = Once::new();
 
+/// Set by the window procedure when the desktop changed under the window (display layout, DPI,
+/// compositor restart, resume from sleep, theme): the overlay thread then repaints and re-places
+/// the pointer instead of trusting what it drew before. One overlay per process.
+static REFRESH_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Most events kept between two polls by the engine; older ones win, the rest are counted.
+const MAX_PENDING_EVENTS: usize = 256;
+
 struct OverlayShared {
     armed: AtomicBool,
     quit: AtomicBool,
     /// Win32 thread id of the overlay thread once its message queue exists, else `0`.
     thread_id: AtomicU32,
+    /// Diagnostic trail, drained by the engine about once a second. Only state changes are
+    /// pushed, never one entry per reading.
+    events: Mutex<Vec<PointerOverlayEvent>>,
 }
 
 impl OverlayShared {
+    fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            thread_id: AtomicU32::new(0),
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn note(&self, event: &'static str, reason: &'static str, n: u32, sample: Option<CursorSample>) {
+        // Numbers and fixed words only: no device names or window titles.
+        tracing::info!(event, reason, n, "pointer overlay");
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        if events.len() < MAX_PENDING_EVENTS {
+            events.push(PointerOverlayEvent {
+                os_showing: sample.map(|s| s.showing),
+                mouse_present: sample.map(|s| s.mouse_present),
+                has_image: sample.map(|s| s.cursor != 0),
+                ..PointerOverlayEvent::now(event, reason, n)
+            });
+        }
+    }
+
     fn wake(&self, msg: u32) {
         let tid = self.thread_id.load(Ordering::SeqCst);
         if tid != 0 {
@@ -311,13 +369,14 @@ pub(crate) struct PointerOverlay {
 impl PointerOverlay {
     pub(crate) fn new() -> Self {
         Self {
-            shared: Arc::new(OverlayShared {
-                armed: AtomicBool::new(false),
-                quit: AtomicBool::new(false),
-                thread_id: AtomicU32::new(0),
-            }),
+            shared: Arc::new(OverlayShared::new()),
             thread: Mutex::new(None),
         }
+    }
+
+    /// What the overlay did since the last call, oldest first.
+    pub(crate) fn take_events(&self) -> Vec<PointerOverlayEvent> {
+        std::mem::take(&mut *self.shared.events.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Non-blocking. Never called per motion event: only when focus, peers or blocks change.
@@ -364,6 +423,22 @@ unsafe extern "system" fn overlay_wnd_proc(
     if msg == WM_NCHITTEST {
         // Belt and braces next to `WS_EX_TRANSPARENT`: never be the hit-test target.
         return LRESULT(HTTRANSPARENT as isize);
+    }
+    if msg == WM_CLOSE {
+        // Nothing may close the pointer but this thread: the default handler would destroy the
+        // window and the pointer would be gone until the next start.
+        return LRESULT(0);
+    }
+    if matches!(
+        msg,
+        WM_DISPLAYCHANGE
+            | WM_DPICHANGED
+            | WM_SETTINGCHANGE
+            | WM_DWMCOMPOSITIONCHANGED
+            | WM_POWERBROADCAST
+            | WM_THEMECHANGED
+    ) {
+        REFRESH_REQUESTED.store(true, Ordering::Release);
     }
     // SAFETY: Standard Win32 default message processing.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -523,6 +598,44 @@ struct OverlayWindow {
     shown_cursor: Option<(isize, i32, i32)>,
     last_origin: Option<(i32, i32)>,
     raise: RaisePolicy,
+    /// When the image was last painted; a resting pointer is repainted every [`REPAINT_PERIOD`].
+    painted_at: Instant,
+    /// The last paint attempt failed for the cursor and for the fallback arrow.
+    paint_failed: bool,
+    /// A `still_covered` entry was already written for the current cover.
+    cover_reported: bool,
+    /// The window was found away from where it was put and this was already written down.
+    misplaced: bool,
+}
+
+/// A resting pointer is painted again this often. Nothing tells a window that its layered image
+/// was lost or that a cursor handle now names another image, so it is simply refreshed.
+const REPAINT_PERIOD: Duration = Duration::from_secs(2);
+/// After this many raises in a row the cover is reported once as one that does not go away.
+const STILL_COVERED_ATTEMPTS: u32 = 5;
+/// Wait before trying again to create the window after a failure.
+const CREATE_RETRY: Duration = Duration::from_secs(2);
+
+/// Z-order band of a window (`1` ordinary desktop windows, higher values the system surfaces
+/// that stay above every ordinary window), or `0` when Windows does not tell. Diagnostics only.
+fn window_band(hwnd: HWND) -> u32 {
+    type GetWindowBand = unsafe extern "system" fn(HWND, *mut u32) -> BOOL;
+    static GET_WINDOW_BAND: OnceLock<Option<GetWindowBand>> = OnceLock::new();
+    let get = GET_WINDOW_BAND.get_or_init(|| {
+        // SAFETY: `user32.dll` is loaded in every process that owns a window. `GetWindowBand` is
+        // exported by it since Windows 8 with this signature; when it is absent we get `None`.
+        unsafe {
+            let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+            let proc = GetProcAddress(user32, s!("GetWindowBand"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, GetWindowBand>(proc))
+        }
+    });
+    let mut band = 0u32;
+    // SAFETY: `band` is a valid out value; a stale handle only makes the call fail.
+    match get {
+        Some(get) if unsafe { get(hwnd, &mut band) }.as_bool() => band,
+        _ => 0,
+    }
 }
 
 fn window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
@@ -608,14 +721,28 @@ impl OverlayWindow {
             shown_cursor: None,
             last_origin: None,
             raise: RaisePolicy::default(),
+            painted_at: Instant::now(),
+            paint_failed: false,
+            cover_reported: false,
+            misplaced: false,
         })
     }
 
-    /// `true` when a visible window above ours in the Z order overlaps it.
-    fn is_covered(&self) -> bool {
-        let Some(own) = window_rect(self.hwnd) else {
-            return false;
-        };
+    /// `false` once the window was destroyed behind this thread's back.
+    fn is_alive(&self) -> bool {
+        // SAFETY: Plain validity query on a window handle.
+        unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
+    }
+
+    /// Forget what was painted and where, so the next reading paints and places it again.
+    fn invalidate(&mut self) {
+        self.shown_cursor = None;
+        self.last_origin = None;
+    }
+
+    /// The first visible window above ours in the Z order that overlaps it.
+    fn covering_window(&self) -> Option<HWND> {
+        let own = window_rect(self.hwnd)?;
         let mut above = self.hwnd;
         for _ in 0..MAX_WINDOWS_ABOVE {
             // SAFETY: Plain Z-order query; fails at the top of the order or for a stale handle.
@@ -631,10 +758,10 @@ impl OverlayWindow {
                 && window_rect(above).is_some_and(|rc| rects_overlap(own, rc))
                 && !is_cloaked(above)
             {
-                return true;
+                return Some(above);
             }
         }
-        false
+        None
     }
 
     fn hide(&mut self) {
@@ -644,6 +771,7 @@ impl OverlayWindow {
             self.visible = false;
             self.last_origin = None;
             self.raise.reset();
+            self.cover_reported = false;
         }
     }
 
@@ -686,7 +814,17 @@ impl OverlayWindow {
         Some((hot_x, hot_y))
     }
 
-    fn show_at(&mut self, x: i32, y: i32, cursor: isize) {
+    fn show_at(&mut self, x: i32, y: i32, cursor: isize, log: &OverlayShared) {
+        // SAFETY: Plain visibility query on our own window.
+        if self.visible && !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            // Something hid the window behind this thread's back: show and place it again.
+            self.visible = false;
+            self.invalidate();
+            log.note("reshown", "hidden_by_system", 0, None);
+        }
+        if self.visible && self.painted_at.elapsed() >= REPAINT_PERIOD {
+            self.shown_cursor = None;
+        }
         if self.shown_cursor.map(|(c, _, _)| c) != Some(cursor) {
             let handle = if cursor == 0 {
                 self.arrow
@@ -700,17 +838,50 @@ impl OverlayWindow {
             let Some((hot_x, hot_y)) = hot else {
                 self.shown_cursor = None;
                 self.hide();
+                if !self.paint_failed {
+                    self.paint_failed = true;
+                    log.note("hidden", "paint_failed", 0, None);
+                }
                 return;
             };
+            if self.paint_failed {
+                self.paint_failed = false;
+                log.note("shown", "paint_recovered", 0, None);
+            }
+            self.painted_at = Instant::now();
             self.shown_cursor = Some((cursor, hot_x, hot_y));
         }
         let Some((_, hot_x, hot_y)) = self.shown_cursor else {
             return;
         };
         let origin = (x.saturating_sub(hot_x), y.saturating_sub(hot_y));
-        if self.visible && self.last_origin == Some(origin) {
+        let resting = self.visible && self.last_origin == Some(origin);
+        // Windows moves windows by itself when the display layout changes.
+        let in_place = window_rect(self.hwnd).is_none_or(|rc| (rc.0, rc.1) == origin);
+        if resting && in_place {
+            self.misplaced = false;
             // Resting: nothing re-raises the window, so check that nothing opened over it.
-            if self.raise.step(self.is_covered(), Instant::now()) {
+            let cover = self.covering_window();
+            let attempts_before = self.raise.attempts();
+            if cover.is_none() && attempts_before > 0 {
+                self.cover_reported = false;
+                log.note("uncovered", "cover_gone", attempts_before, None);
+            }
+            if self.raise.step(cover.is_some(), Instant::now()) {
+                // The band is only reported. Raising is tried either way, as in 0.8.2.
+                let band = cover.map_or(0, window_band);
+                if attempts_before == 0 {
+                    log.note("raised", "covered", band, None);
+                } else if self.raise.attempts() >= STILL_COVERED_ATTEMPTS && !self.cover_reported {
+                    self.cover_reported = true;
+                    let kind = match band {
+                        0 => "unknown_window",
+                        1 => "other_window",
+                        // A surface Windows keeps above every ordinary window.
+                        _ => "system_surface",
+                    };
+                    log.note("still_covered", kind, band, None);
+                }
                 // SAFETY: `self.hwnd` is our window. Z order only: no move, resize or activation.
                 unsafe {
                     let _ = SetWindowPos(
@@ -726,7 +897,13 @@ impl OverlayWindow {
             }
             return;
         }
+        if resting && !self.misplaced {
+            // Written once per episode: if the window cannot be put back, do not fill the file.
+            self.misplaced = true;
+            log.note("replaced", "moved_by_system", 0, None);
+        }
         self.raise.reset();
+        self.cover_reported = false;
         // SAFETY: `self.hwnd` is our window, owned by this thread. No activation, no resize.
         unsafe {
             let _ = SetWindowPos(
@@ -766,8 +943,8 @@ fn run_overlay_thread(shared: Arc<OverlayShared>) {
     let mut logic = OverlayLogic::new(OverlayMode::from_env());
     // Created on first need, so an armed computer with a mouse never owns the window.
     let mut window: Option<OverlayWindow> = None;
-    // One attempt only: a failing create would otherwise retry and log on every pass.
-    let mut window_failed = false;
+    // A failed create is tried again later: one refusal must not end the pointer for good.
+    let mut create_retry_at: Option<Instant> = None;
     let mut drawing = false;
 
     'run: loop {
@@ -803,6 +980,20 @@ fn run_overlay_thread(shared: Arc<OverlayShared>) {
                 has_image = sample.map(|s| s.cursor != 0),
                 "pointer overlay state changed"
             );
+            if drawing {
+                let why = if logic.mode == OverlayMode::Force { "forced" } else { "no_mouse" };
+                shared.note("shown", why, 0, sample);
+            } else {
+                shared.note("hidden", logic.hide_reason(), 0, sample);
+            }
+        }
+        if REFRESH_REQUESTED.swap(false, Ordering::AcqRel) {
+            if let Some(win) = window.as_mut() {
+                win.invalidate();
+                if win.visible {
+                    shared.note("refreshed", "system_change", 0, None);
+                }
+            }
         }
 
         match draw {
@@ -812,12 +1003,25 @@ fn run_overlay_thread(shared: Arc<OverlayShared>) {
                 }
             }
             Draw::At { x, y, cursor } => {
-                if window.is_none() && !window_failed {
+                if window.as_ref().is_some_and(|win| !win.is_alive()) {
+                    // Destroyed behind this thread's back: make a new one.
+                    window = None;
+                    create_retry_at = None;
+                    shared.note("recreated", "window_gone", 0, None);
+                }
+                if window.is_none() && create_retry_at.is_none_or(|at| now >= at) {
                     window = OverlayWindow::create();
-                    window_failed = window.is_none();
+                    if window.is_none() {
+                        if create_retry_at.is_none() {
+                            shared.note("hidden", "create_failed", 0, None);
+                        }
+                        create_retry_at = Some(now + CREATE_RETRY);
+                    } else if create_retry_at.take().is_some() {
+                        shared.note("shown", "create_recovered", 0, None);
+                    }
                 }
                 if let Some(win) = window.as_mut() {
-                    win.show_at(x, y, cursor);
+                    win.show_at(x, y, cursor, &shared);
                 }
             }
         }
@@ -1043,6 +1247,89 @@ mod tests {
         assert!(!rects_overlap(pointer, (100, 132, 132, 300)));
         assert!(!rects_overlap(pointer, (0, 0, 100, 100)));
         assert!(!rects_overlap(pointer, (500, 500, 600, 600)));
+    }
+
+    #[test]
+    fn every_hide_has_a_reason_for_the_diagnostic_trail() {
+        let t0 = Instant::now();
+        let no_mouse = sample(false, false, false);
+        let mut logic = OverlayLogic::new(OverlayMode::Auto);
+
+        assert_eq!(logic.step(false, Some(no_mouse), t0), Draw::Hidden);
+        assert_eq!(logic.hide_reason(), "disarmed");
+        // The secure desktop refuses the reading.
+        assert_eq!(logic.step(true, None, t0), Draw::Hidden);
+        assert_eq!(logic.hide_reason(), "cursor_unreadable");
+        // Windows draws its own pointer.
+        assert_eq!(logic.step(true, Some(sample(true, false, false)), t0), Draw::Hidden);
+        assert_eq!(logic.hide_reason(), "os_draws_pointer");
+        // A pointing device is reported although nothing is drawn: left to Windows.
+        assert_eq!(logic.step(true, Some(sample(false, true, true)), t0), Draw::Hidden);
+        assert_eq!(logic.hide_reason(), "mouse_present");
+        // No cursor image and no motion for a while: the fallback arrow goes away.
+        let mut blank = no_mouse;
+        blank.cursor = 0;
+        assert!(matches!(logic.step(true, Some(blank), t0), Draw::At { .. }));
+        let later = t0 + NO_IMAGE_LINGER + Duration::from_millis(1);
+        assert_eq!(logic.step(true, Some(blank), later), Draw::Hidden);
+        assert_eq!(logic.hide_reason(), "no_image_idle");
+
+        let mut off = OverlayLogic::new(OverlayMode::Off);
+        assert_eq!(off.step(true, Some(no_mouse), t0), Draw::Hidden);
+        assert_eq!(off.hide_reason(), "switched_off");
+    }
+
+    #[test]
+    fn events_are_kept_in_order_bounded_and_handed_over_once() {
+        let overlay = PointerOverlay::new();
+        assert!(overlay.take_events().is_empty());
+        overlay.shared.note("shown", "no_mouse", 0, Some(sample(false, true, false)));
+        overlay.shared.note("raised", "covered", 1, None);
+        let events = overlay.take_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!((events[0].event, events[0].reason), ("shown", "no_mouse"));
+        assert_eq!(
+            (events[0].os_showing, events[0].mouse_present, events[0].has_image),
+            (Some(false), Some(false), Some(true))
+        );
+        assert_eq!((events[1].event, events[1].n, events[1].os_showing), ("raised", 1, None));
+        assert!(events[0].unix_ms > 1_600_000_000_000 && events[0].unix_ms <= events[1].unix_ms);
+        assert!(overlay.take_events().is_empty());
+
+        // Nobody polls: memory stays bounded.
+        for _ in 0..MAX_PENDING_EVENTS + 50 {
+            overlay.shared.note("raised", "covered", 1, None);
+        }
+        assert_eq!(overlay.take_events().len(), MAX_PENDING_EVENTS);
+    }
+
+    /// Runs the real window code without ever showing the window: nothing appears on screen and
+    /// the cursor is not touched.
+    #[test]
+    fn a_never_shown_window_paints_survives_close_and_is_known_dead_when_destroyed() {
+        let mut win = OverlayWindow::create().expect("overlay window");
+        assert!(win.is_alive());
+        assert!(!win.visible);
+        // Ordinary desktop band where Windows tells; `0` where it does not.
+        assert!(matches!(window_band(win.hwnd), 0 | 1), "band {}", window_band(win.hwnd));
+        // The system arrow goes through the whole image path.
+        assert!(win.paint(win.arrow).is_some());
+
+        // `WM_CLOSE` from anywhere must not destroy the pointer.
+        // SAFETY: Our own window on its own thread.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::SendMessageW(win.hwnd, WM_CLOSE, None, None) };
+        assert!(win.is_alive());
+
+        // A desktop change asks for a repaint.
+        REFRESH_REQUESTED.store(false, Ordering::Release);
+        // SAFETY: As above.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::SendMessageW(win.hwnd, WM_DISPLAYCHANGE, None, None) };
+        assert!(REFRESH_REQUESTED.swap(false, Ordering::AcqRel));
+
+        // Destroyed behind our back: detected, so the thread can make a new one.
+        // SAFETY: Our own window on its own thread.
+        let _ = unsafe { DestroyWindow(win.hwnd) };
+        assert!(!win.is_alive());
     }
 
     #[test]

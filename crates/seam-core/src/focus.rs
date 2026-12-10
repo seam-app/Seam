@@ -47,6 +47,11 @@ pub const FOCUS_TAKE_PENDING_TIMEOUT_MS: u64 = 350;
 /// the hand-off, so this only bounds a driver that never does.
 pub const HANDOFF_CARRY_WINDOW_MS: u64 = 1000;
 
+/// How long (milliseconds) a motion sample for a focus epoch this host has not reached yet is
+/// kept. Motion travels over UDP and the grant that starts its epoch over TCP, so the first
+/// samples after a crossing can arrive before the grant.
+pub const EARLY_MOTION_WINDOW_MS: u64 = 500;
+
 /// The part of an injected move `(dx, dy)` that the outer `edge` cut off, given the cursor before
 /// (`start`) and after (`end`) the move as `(display_id, x, y)`. The focus host forwards it to the
 /// host the cursor crosses onto, so a large step (a burst after a network stall) is not shortened
@@ -367,6 +372,8 @@ pub struct FocusSession {
     last_local_cursor: (u32, f64, f64),
     // Post-crossing reverse-bounce guard on the focus host.
     entry_guard: Option<EntryEdgeGuard>,
+    // Who granted this host the cursor, for which epoch and when. See `accepts_handoff_motion`.
+    granted_by: Option<(HostId, u64, u64)>,
     // Per-epoch cumulative motion state while forwarding.
     motion_seq: u64,
     cum_dx: f64,
@@ -414,6 +421,7 @@ impl FocusSession {
             corner_deadzone: DEFAULT_CORNER_DEADZONE,
             last_local_cursor: (1, 100.0, 100.0),
             entry_guard: None,
+            granted_by: None,
             motion_seq: 0,
             cum_dx: 0.0,
             cum_dy: 0.0,
@@ -690,6 +698,25 @@ impl FocusSession {
         self.combine_devices || self.focus.driver == from
     }
 
+    /// Remember that `from` sent the grant this host has just accepted.
+    pub fn note_grant_sender(&mut self, from: HostId, now_ms: u64) {
+        if self.is_focus() && from != self.local_host {
+            self.granted_by = Some((from, self.focus.epoch, now_ms));
+        }
+    }
+
+    /// The host that handed the cursor to this one may send motion for a short while even in
+    /// separate-device mode: it is returning travel that was made for the epoch it gave away
+    /// (see [`Self::carry_handoff_motion`]), not driving the cursor with its own devices.
+    pub fn accepts_handoff_motion(&self, from: HostId, now_ms: u64) -> bool {
+        self.is_focus()
+            && self.granted_by.is_some_and(|(host, epoch, at_ms)| {
+                host == from
+                    && epoch == self.focus.epoch
+                    && now_ms.saturating_sub(at_ms) <= 2 * HANDOFF_CARRY_WINDOW_MS
+            })
+    }
+
     #[inline]
     pub fn modifier_layout(&self) -> ModifierLayout {
         self.modifier_layout
@@ -903,7 +930,12 @@ impl FocusSession {
             }
             self.independent = false;
             self.emergency_released = false;
-            let actions = self.grant_focus_to(target, self.local_host);
+            let mut actions = self.grant_focus_to(target, self.local_host);
+            // The border stopped the cursor part of the way through this move. The rest belongs
+            // to the other side: without it every crossing costs the hand up to one whole event.
+            let (rest_dx, rest_dy) =
+                blocked_remainder(previous, (display_id, local_x, local_y), dx, dy, edge);
+            actions.extend(self.carry_handoff_motion(self.local_host, rest_dx, rest_dy));
             return (true, actions);
         }
 
@@ -960,13 +992,17 @@ impl FocusSession {
         (true, Vec::new())
     }
 
-    /// Forward travel that reached this host for the epoch it has just handed on (see
-    /// [`ReceiverTracker::carry_handoff_motion`]) to the new focus host, in this host's own
-    /// cumulative motion stream. Sent over TCP so that it arrives after the grant and is not lost.
+    /// Forward travel made by `from`'s devices that the hand-off cut off to the new focus host, in
+    /// this host's own cumulative motion stream: what reached this host for the epoch it has just
+    /// handed on (see [`ReceiverTracker::carry_handoff_motion`]) and the part of the crossing
+    /// move beyond the edge. Sent over TCP so that it arrives after the grant and is not lost.
+    ///
     /// Obeys the same rule as this host's own devices: nothing is sent unless they may act there.
-    pub fn carry_handoff_motion(&mut self, dx: f64, dy: f64) -> Vec<FocusAction> {
+    /// One exception: travel is always returned to the computer that made it, so a cursor going
+    /// home to its driver keeps its travel in separate-device mode too.
+    pub fn carry_handoff_motion(&mut self, from: HostId, dx: f64, dy: f64) -> Vec<FocusAction> {
         if self.is_focus()
-            || !self.should_forward_while_grabbed()
+            || !(self.should_forward_while_grabbed() || from == self.focus.host)
             || !dx.is_finite()
             || !dy.is_finite()
             || (dx == 0.0 && dy == 0.0)
@@ -1925,6 +1961,7 @@ impl FocusSession {
             driver,
         };
         self.entry_guard = None;
+        self.granted_by = None;
         self.reset_forwarding_ephemeral();
 
         actions.reserve(3);
@@ -2176,6 +2213,8 @@ pub struct ReceiverTracker {
     relayed_buttons: HashMap<(HostId, Button), HostId>,
     peer_motion: HashMap<HostId, PeerMotionCursor>,
     handoff: Option<Handoff>,
+    /// Newest motion sample per peer for an epoch this host has not reached, with its arrival.
+    early_motion: HashMap<HostId, (Motion, u64)>,
 }
 
 /// A hand-off this host made after injected motion crossed an edge. See
@@ -2293,6 +2332,52 @@ impl ReceiverTracker {
         let carried_epoch = self.handoff.map(|h| h.old_epoch);
         self.peer_motion
             .retain(|_, c| c.epoch == current_focus_epoch || Some(c.epoch) == carried_epoch);
+        self.early_motion
+            .retain(|_, (m, _)| m.epoch >= current_focus_epoch);
+    }
+
+    /// Keep a motion sample that names a focus epoch newer than this host's. It left its sender
+    /// after a hand-off whose grant (or focus announcement) is still on its way over TCP. Motion
+    /// is cumulative, so only the newest sample per peer matters. Returns whether it was kept.
+    pub fn hold_early_motion(
+        &mut self,
+        from: HostId,
+        motion: Motion,
+        current_focus_epoch: u64,
+        now_ms: u64,
+    ) -> bool {
+        if motion.epoch <= current_focus_epoch
+            || !wire_counter_valid(motion.epoch, current_focus_epoch, MAX_WIRE_EPOCH)
+            || motion.seq == 0
+            || !motion.cum_dx.is_finite()
+            || !motion.cum_dy.is_finite()
+        {
+            return false;
+        }
+        match self.early_motion.get(&from) {
+            Some((held, _)) if (held.epoch, held.seq) >= (motion.epoch, motion.seq) => false,
+            _ => {
+                self.early_motion.insert(from, (motion, now_ms));
+                true
+            }
+        }
+    }
+
+    /// The samples held by [`Self::hold_early_motion`] for `epoch`, now that this host has become
+    /// its focus host. Samples older than [`EARLY_MOTION_WINDOW_MS`] and samples for epochs that
+    /// have passed are dropped.
+    pub fn take_early_motion(&mut self, epoch: u64, now_ms: u64) -> Vec<(HostId, Motion)> {
+        let mut due = Vec::new();
+        self.early_motion.retain(|from, (motion, at_ms)| {
+            if motion.epoch > epoch {
+                return true;
+            }
+            if motion.epoch == epoch && now_ms.saturating_sub(*at_ms) <= EARLY_MOTION_WINDOW_MS {
+                due.push((*from, *motion));
+            }
+            false
+        });
+        due
     }
 
     /// This host held the cursor at `old_epoch` and has just handed it on at `new_epoch` because
@@ -4218,34 +4303,147 @@ mod tests {
 
     #[test]
     fn carried_travel_joins_this_hosts_own_motion_stream_over_tcp() {
-        let (a, b) = (h(1), h(2));
+        let (a, b, c) = (h(1), h(2), h(3));
         let mut sb = FocusSession::new(b, Os::Windows);
 
         // B holds the cursor: there is nowhere to carry to.
-        assert!(sb.carry_handoff_motion(-5.0, 0.0).is_empty());
+        assert!(sb.carry_handoff_motion(c, -5.0, 0.0).is_empty());
 
         // B handed the cursor to A at epoch 7 and is grabbed, with Combine devices on.
         let _ = sb.on_focus_message(FocusState::new(a, 7), |_| true);
         assert!(!sb.is_focus());
-        assert!(sb.carry_handoff_motion(0.0, 0.0).is_empty());
-        assert!(sb.carry_handoff_motion(f64::INFINITY, 0.0).is_empty());
+        assert!(sb.carry_handoff_motion(c, 0.0, 0.0).is_empty());
+        assert!(sb.carry_handoff_motion(c, f64::INFINITY, 0.0).is_empty());
         assert_eq!(
-            sb.carry_handoff_motion(-25.0, 4.0),
+            sb.carry_handoff_motion(c, -25.0, 4.0),
             vec![FocusAction::SendTcp {
                 to: a,
                 message: Message::Motion(motion(7, 1, -25.0, 4.0)),
             }]
         );
         assert_eq!(
-            sb.carry_handoff_motion(-5.0, 0.0),
+            sb.carry_handoff_motion(a, -5.0, 0.0),
             vec![FocusAction::SendTcp {
                 to: a,
                 message: Message::Motion(motion(7, 2, -30.0, 4.0)),
             }]
         );
 
-        // With Combine devices off this host's devices may not act on A, so nothing is carried.
+        // With Combine devices off this host's devices may not act on A, so a third computer's
+        // travel is not carried. A's own travel still goes back to A.
         sb.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
-        assert!(sb.carry_handoff_motion(-5.0, 0.0).is_empty());
+        assert!(sb.carry_handoff_motion(c, -5.0, 0.0).is_empty());
+        assert_eq!(
+            sb.carry_handoff_motion(a, -5.0, 1.0),
+            vec![FocusAction::SendTcp {
+                to: a,
+                message: Message::Motion(motion(7, 3, -35.0, 5.0)),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_local_crossing_sends_on_what_the_border_cut_off_the_crossing_move() {
+        let (a, b) = (h(1), h(2));
+        let layout = Layout::new(1, a, vec![p(a, 1, 0, 0, 800, 600), p(b, 2, 800, 0, 800, 600)]);
+        let mut sa = FocusSession::new(a, Os::MacOs);
+        let _ = sa.enter_space_as_creator();
+
+        // 790 -> 799 uses 9 of the 30 units. The other 21 follow the grant over TCP, as the
+        // first sample of A's motion for the new epoch.
+        assert_eq!(sa.on_local_move_at(&layout, Some(1), 790.0, 300.0, 5.0, 0.0, 10, |_| true).1, vec![]);
+        let (suppress, actions) =
+            sa.on_local_move_at(&layout, Some(1), 799.0, 303.0, 30.0, 3.0, 20, |_| true);
+        assert!(suppress);
+        let sends: Vec<&Message> = actions
+            .iter()
+            .filter_map(|action| match action {
+                FocusAction::SendTcp { to, message } if *to == b => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(sends[0], Message::FocusGrant { epoch: 2, x, y, .. } if *x == 0.0 && *y == 303.0));
+        assert_eq!(sends[1], &Message::Motion(motion(2, 1, 21.0, 0.0)));
+        assert_eq!(sends.len(), 2);
+
+        // The next move continues the same stream.
+        let (_, actions) = sa.on_local_move_at(&layout, None, 0.0, 0.0, 4.0, 1.0, 30, |_| true);
+        assert_eq!(
+            actions,
+            vec![FocusAction::SendMotion { to: b, motion: motion(2, 2, 25.0, 1.0) }]
+        );
+
+        // A move that ends exactly on the border and one whose start is unknown carry nothing,
+        // and a stale start never carries more than the move itself.
+        for (start_x, x, dx, rest) in [(789.0, 799.0, 10.0, None), (100.0, 799.0, 10.0, None), (799.0, 799.0, 6.0, Some(6.0)), (900.0, 799.0, 6.0, Some(6.0))] {
+            let mut sa = FocusSession::new(a, Os::MacOs);
+            let _ = sa.enter_space_as_creator();
+            sa.set_last_local_cursor(1, start_x, 300.0);
+            let (_, actions) = sa.on_local_move_at(&layout, Some(1), x, 300.0, dx, 0.0, 20, |_| true);
+            let carried = actions.iter().find_map(|action| match action {
+                FocusAction::SendTcp { message: Message::Motion(m), .. } => Some(m.cum_dx),
+                _ => None,
+            });
+            assert_eq!(carried, rest, "start {start_x}, move {dx}");
+        }
+    }
+
+    #[test]
+    fn the_host_that_granted_the_cursor_may_return_travel_in_separate_device_mode() {
+        let (a, b, c) = (h(1), h(2), h(3));
+        let mut sa = FocusSession::new(a, Os::MacOs);
+        sa.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
+        let _ = sa.on_focus_message(FocusState { host: b, driver: a, epoch: 4 }, |_| true);
+        assert!(!sa.accepts_handoff_motion(b, 0));
+
+        // B hands the cursor back to A, its driver.
+        assert!(!sa.on_focus_grant_at(FocusState { host: a, driver: a, epoch: 5 }, 1, 799.0, 300.0, 100).is_empty());
+        sa.note_grant_sender(b, 100);
+        assert!(!sa.accepts_remote_input(b));
+        assert!(sa.accepts_handoff_motion(b, 100));
+        assert!(sa.accepts_handoff_motion(b, 100 + 2 * HANDOFF_CARRY_WINDOW_MS));
+        assert!(!sa.accepts_handoff_motion(b, 101 + 2 * HANDOFF_CARRY_WINDOW_MS));
+        assert!(!sa.accepts_handoff_motion(c, 100));
+
+        // The permission ends with the epoch.
+        let layout = Layout::new(1, a, vec![p(a, 1, 0, 0, 800, 600), p(b, 2, 800, 0, 800, 600)]);
+        let (crossed, _) = sa.on_local_move_at(&layout, Some(1), 799.0, 300.0, 5.0, 0.0, 400, |_| true);
+        assert!(crossed);
+        assert!(!sa.accepts_handoff_motion(b, 400));
+        assert!(!sa.on_focus_grant_at(FocusState { host: a, driver: a, epoch: 7 }, 1, 799.0, 300.0, 500).is_empty());
+        assert!(!sa.accepts_handoff_motion(b, 500));
+    }
+
+    #[test]
+    fn motion_for_an_epoch_not_reached_yet_is_held_until_that_epoch_begins() {
+        let (driver, other) = (h(1), h(3));
+        let mut rx = ReceiverTracker::new();
+
+        // Only motion for a later epoch is held, and only the newest sample per peer.
+        assert!(!rx.hold_early_motion(driver, motion(4, 1, 5.0, 0.0), 4, 100));
+        assert!(!rx.hold_early_motion(driver, motion(3, 1, 5.0, 0.0), 4, 100));
+        assert!(!rx.hold_early_motion(driver, motion(5, 0, 5.0, 0.0), 4, 100));
+        assert!(!rx.hold_early_motion(driver, motion(5, 1, f64::NAN, 0.0), 4, 100));
+        assert!(!rx.hold_early_motion(driver, motion(MAX_WIRE_EPOCH, 1, 5.0, 0.0), 4, 100));
+        assert!(rx.hold_early_motion(driver, motion(5, 2, 12.0, 1.0), 4, 100));
+        assert!(!rx.hold_early_motion(driver, motion(5, 1, 5.0, 0.0), 4, 101));
+        assert!(rx.hold_early_motion(driver, motion(5, 3, 20.0, 1.0), 4, 102));
+        assert!(rx.hold_early_motion(other, motion(6, 1, 9.0, 9.0), 4, 103));
+
+        // The grant for epoch 5 lands: the newest sample is the whole travel so far, and it is
+        // applied through the normal path, so later samples continue from it.
+        rx.prune_old_motion(5);
+        assert_eq!(rx.take_early_motion(5, 110), vec![(driver, motion(5, 3, 20.0, 1.0))]);
+        assert_eq!(rx.apply_motion(driver, motion(5, 3, 20.0, 1.0), 5), Some((20.0, 1.0)));
+        assert_eq!(rx.apply_motion(driver, motion(5, 4, 26.0, 1.0), 5), Some((6.0, 0.0)));
+        assert_eq!(rx.take_early_motion(5, 111), vec![]);
+
+        // A sample that waited too long, or whose epoch was skipped, is dropped.
+        assert!(rx.hold_early_motion(driver, motion(7, 1, 3.0, 0.0), 5, 200));
+        assert_eq!(rx.take_early_motion(7, 201 + EARLY_MOTION_WINDOW_MS), vec![]);
+        assert_eq!(rx.take_early_motion(6, 300), vec![]);
+        assert!(rx.hold_early_motion(driver, motion(8, 1, 3.0, 0.0), 7, 400));
+        assert_eq!(rx.take_early_motion(9, 401), vec![]);
+        assert_eq!(rx.take_early_motion(8, 402), vec![]);
     }
 }

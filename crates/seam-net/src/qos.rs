@@ -15,6 +15,86 @@ pub const DSCP_AF41: u8 = 34;
 /// Class Selector 1 (CS1, DSCP 8): lower-effort background class for bulk clipboard/file transfers.
 pub const DSCP_CS1: u8 = 8;
 
+/// What a socket carries, for operating systems that schedule by kind of traffic instead of by
+/// DSCP. Bulk transfers are left at the default on purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceType {
+    /// Pointer motion over UDP.
+    Input,
+    /// The ordered control stream: keys, buttons, focus.
+    Control,
+    /// Live audio.
+    Audio,
+}
+
+impl ServiceType {
+    /// The kind of traffic behind a DSCP class used on a UDP lane.
+    pub fn for_udp_dscp(dscp: u8) -> Option<Self> {
+        match dscp {
+            DSCP_EF => Some(Self::Input),
+            DSCP_AF41 => Some(Self::Audio),
+            _ => None,
+        }
+    }
+
+    /// The macOS `NET_SERVICE_TYPE_*` value from the public `<sys/socket.h>`: interactive
+    /// voice (very low delay tolerance, small packets), signaling (low delay and loss
+    /// tolerance, inelastic) and responsive audio/video.
+    #[cfg(any(target_os = "macos", test))]
+    const fn macos_net_service_type(self) -> i32 {
+        match self {
+            Self::Input => 4,   // NET_SERVICE_TYPE_VO
+            Self::Control => 2, // NET_SERVICE_TYPE_SIG
+            Self::Audio => 5,   // NET_SERVICE_TYPE_RV
+        }
+    }
+}
+
+/// Tell macOS what kind of traffic a socket carries (`SO_NET_SERVICE_TYPE`), which selects the
+/// Wi-Fi access category of what this Mac sends. Best effort and a no-op elsewhere. It cannot
+/// stop the radio from leaving its channel. `SEAM_SERVICE_TYPE=off` or `SEAM_DSCP=off` skips it.
+///
+/// Type-checked only: never run on a Mac.
+pub fn set_socket_service_type(socket: &Socket, service: ServiceType) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const SOL_SOCKET: core::ffi::c_int = 0xffff;
+        const SO_NET_SERVICE_TYPE: core::ffi::c_int = 0x1116;
+        extern "C" {
+            fn setsockopt(
+                socket: core::ffi::c_int,
+                level: core::ffi::c_int,
+                name: core::ffi::c_int,
+                value: *const core::ffi::c_void,
+                len: u32,
+            ) -> core::ffi::c_int;
+        }
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            !matches!(std::env::var("SEAM_SERVICE_TYPE").as_deref(), Ok("off" | "0"))
+        });
+        if !enabled || !dscp_enabled() {
+            return;
+        }
+        let value: core::ffi::c_int = service.macos_net_service_type();
+        // SAFETY: the socket owns a live descriptor and the option value is one C int.
+        unsafe {
+            setsockopt(
+                socket.as_raw_fd(),
+                SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&value as *const core::ffi::c_int).cast(),
+                core::mem::size_of_val(&value) as u32,
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (socket, service);
+    }
+}
+
 /// Cache TTL for `detect_network_hints()` so frequent `Engine::snapshot()` calls don't repeatedly
 /// walk OS interface tables.
 const HINTS_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -187,6 +267,24 @@ mod tests {
         assert_eq!(dscp_to_tos(DSCP_AF41), 34 << 2);
         assert_eq!(dscp_to_tos(DSCP_CS1), 8 << 2);
         assert_eq!(dscp_to_tos(0), 0);
+    }
+
+    #[test]
+    fn service_types_follow_the_lanes_and_leave_bulk_alone() {
+        assert_eq!(ServiceType::for_udp_dscp(DSCP_EF), Some(ServiceType::Input));
+        assert_eq!(ServiceType::for_udp_dscp(DSCP_AF41), Some(ServiceType::Audio));
+        assert_eq!(ServiceType::for_udp_dscp(DSCP_CS1), None);
+        // NET_SERVICE_TYPE_VO, _SIG and _RV in the macOS SDK header.
+        assert_eq!(ServiceType::Input.macos_net_service_type(), 4);
+        assert_eq!(ServiceType::Control.macos_net_service_type(), 2);
+        assert_eq!(ServiceType::Audio.macos_net_service_type(), 5);
+        let sock = Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        set_socket_service_type(&sock, ServiceType::Input);
     }
 
     #[test]

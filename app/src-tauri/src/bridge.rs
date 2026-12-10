@@ -27,6 +27,8 @@ mod backend {
         receiver: Mutex<Option<mpsc::Receiver<()>>>,
         saved_demo: Mutex<Value>,
         demo_password: Mutex<Option<String>>,
+        /// Password of the Space this mock currently owns, as the real vault would keep it.
+        owner_password: Mutex<Option<String>>,
     }
 
     impl Bridge {
@@ -61,6 +63,7 @@ mod backend {
                 state: Mutex::new(state),
                 changes,
                 demo_password: Mutex::new(None),
+                owner_password: Mutex::new(None),
                 receiver: Mutex::new(Some(rx)),
             })
         }
@@ -117,6 +120,7 @@ mod backend {
                 .map(|b| SYMBOLS[(b & 31) as usize] as char)
                 .collect();
             let code = format!("{}-{}-{}", &raw[..4], &raw[4..8], &raw[8..]);
+            *self.owner_password.lock().unwrap() = password.clone();
             self.edit(|s| {
                 Self::only_local(s);
                 let local = &s["local"];
@@ -154,6 +158,7 @@ mod backend {
                 {
                     return Err("ownerOffline".into());
                 }
+                *self.owner_password.lock().unwrap() = None;
                 next["space"]["ownerId"] = owner;
                 next["space"]["isOwner"] = json!(false);
                 next["local"] = s["local"].clone();
@@ -189,6 +194,7 @@ mod backend {
         pub fn allow(&self, allow: bool) -> Reply<()> {
             self.owner_edit(|s| {
                 s["space"]["allowJoins"] = json!(allow);
+                s["joinsClosedByRemoval"] = json!(false);
                 Ok(())
             })
         }
@@ -196,11 +202,23 @@ mod backend {
         pub fn password(&self, password: Option<String>) -> Reply<()> {
             self.owner_edit(|s| {
                 s["space"]["hasPassword"] = json!(password.is_some());
+                *self.owner_password.lock().unwrap() = password.clone();
                 if s["space"]["code"] == "K7QF-2M9X-HD" {
                     *self.demo_password.lock().unwrap() = password;
                 }
                 Ok(())
             })
+        }
+
+        pub fn space_password(&self) -> Reply<Option<String>> {
+            let state = self.state.lock().unwrap();
+            if state["space"]["isOwner"] != true {
+                return Err("Only the computer that created the space can see its password".into());
+            }
+            if state["space"]["hasPassword"] != true {
+                return Ok(None);
+            }
+            Ok(self.owner_password.lock().unwrap().clone())
         }
 
         pub fn remove(&self, id: uuid::Uuid) -> Reply<()> {
@@ -224,6 +242,9 @@ mod backend {
                 if s["activeHost"] == id {
                     s["activeHost"] = s["local"]["id"].clone();
                 }
+                // As in the engine: removing a computer closes the space to new ones.
+                s["space"]["allowJoins"] = json!(false);
+                s["joinsClosedByRemoval"] = json!(true);
                 Ok(())
             })
         }
@@ -565,6 +586,14 @@ mod backend {
             self.0.change_password(password).map_err(|e| e.to_string())
         }
 
+        /// Owner-only. The engine refuses anyone else; the password is never logged here.
+        pub fn space_password(&self) -> Reply<Option<String>> {
+            self.0
+                .space_password()
+                .map(|password| password.map(|p| p.to_string()))
+                .map_err(|e| e.to_string())
+        }
+
         pub fn connect(&self, addr: &str) -> Reply<()> {
             self.0.connect_manual(addr).map_err(|e| e.to_string())
         }
@@ -740,6 +769,13 @@ pub async fn remove_member(host_id: uuid::Uuid, app: AppHandle) -> Reply<()> {
 #[tauri::command]
 pub async fn change_password(password: Option<String>, app: AppHandle) -> Reply<()> {
     with_engine(app, move |b| b.password(password)).await
+}
+
+/// The current Space password, for the owner's "Show" and "Copy" buttons. `null` when there is
+/// none to show; an error for a computer that does not own the Space.
+#[tauri::command]
+pub async fn get_space_password(app: AppHandle) -> Reply<Option<String>> {
+    with_engine(app, |b| b.space_password()).await
 }
 
 #[tauri::command]

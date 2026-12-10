@@ -11,6 +11,10 @@ pub(super) struct InputStatus {
     fence: Option<u64>,
     last_seen: HashMap<HostId, Instant>,
     pending: HashSet<HostId>,
+    /// Connected peers whose view of the focus has not been heard yet. Every computer sends
+    /// `Focus` when a link comes up; until it is processed this computer may wrongly believe
+    /// that it still holds the cursor.
+    focus_unheard: HashSet<HostId>,
     last_tick: Option<Instant>,
     last_service_ms: u64,
     resumed: u8,
@@ -31,6 +35,7 @@ impl InputStatus {
             fence: None,
             last_seen: HashMap::new(),
             pending: HashSet::new(),
+            focus_unheard: HashSet::new(),
             last_tick: None,
             last_service_ms: seam_platform::uptime_ms(),
             resumed: 0,
@@ -45,6 +50,7 @@ impl InputStatus {
         self.last_seen.clear();
         self.routes_before_sleep.clear();
         self.pending.clear();
+        self.focus_unheard.clear();
         self.fence = None;
         let status = self.status();
         Arc::make_mut(&mut self.hosts).report(self.local, self.serial, status, None);
@@ -52,6 +58,11 @@ impl InputStatus {
 
     pub(super) fn blocked(&self) -> bool {
         self.blocks != 0
+    }
+
+    /// The `InputBlock` bits that are set, for the pointer overlay's diagnostic trail.
+    pub(super) fn block_bits(&self) -> u8 {
+        self.blocks
     }
 
     fn status(&self) -> InputAvailability {
@@ -84,7 +95,19 @@ impl InputStatus {
     pub(super) fn connected(&mut self, id: HostId) {
         Arc::make_mut(&mut self.hosts).forget(id);
         self.pending.insert(id);
+        self.focus_unheard.insert(id);
         self.last_seen.insert(id, Instant::now());
+    }
+
+    /// The peer's `Focus` message is being processed under the same `hot` lock.
+    pub(super) fn focus_heard(&mut self, id: HostId) {
+        self.focus_unheard.remove(&id);
+    }
+
+    /// `true` once the peer has reported its availability and its view of the focus, so that
+    /// "this computer holds the cursor" is agreed with it and not a leftover from before the link.
+    pub(super) fn focus_settled_with(&self, id: HostId) -> bool {
+        !self.pending.contains(&id) && !self.focus_unheard.contains(&id)
     }
 
     pub(super) fn waiting_for(&self, f: FocusState) -> bool {
@@ -179,6 +202,7 @@ impl HotState {
         self.input.last_seen.remove(&id);
         self.input.routes_before_sleep.remove(&id);
         self.input.pending.remove(&id);
+        self.input.focus_unheard.remove(&id);
         Arc::make_mut(&mut self.input.hosts).forget(id);
         self.deferred_focus = self
             .deferred_focus
@@ -477,6 +501,72 @@ mod tests {
                 assert_eq!(hot.session.active_host(), peer);
                 assert!(!hot.session.on_local_key(4, true, |_| Some(os)).0);
             }
+        }
+    }
+
+    /// The flaky `pointer_overlay` tests: a computer that has just connected still has the focus
+    /// it had alone, so "I hold the cursor and have a peer" was true for a moment on the computer
+    /// that was about to be grabbed, and the safety loop armed its overlay if it ran right then.
+    #[test]
+    fn a_peer_counts_for_the_overlay_only_after_its_report_and_its_focus() {
+        let local = HostId::from_u128(41);
+        let peer = HostId::from_u128(42);
+        let mut input = InputStatus::new(local, true);
+        assert!(input.focus_settled_with(peer), "nothing is awaited from an unknown peer");
+
+        input.connected(peer);
+        assert!(!input.focus_settled_with(peer));
+        // Its availability report alone is not enough: its `Focus` follows as a second message.
+        input.pending.remove(&peer);
+        assert!(!input.focus_settled_with(peer));
+        input.focus_heard(peer);
+        assert!(input.focus_settled_with(peer));
+
+        // The other order: `Focus` first (deferred), then the report that applies it.
+        input.connected(peer);
+        input.focus_heard(peer);
+        assert!(!input.focus_settled_with(peer));
+        input.pending.remove(&peer);
+        assert!(input.focus_settled_with(peer));
+
+        // A new link to the same peer starts over, and leaving the Space forgets everything.
+        input.connected(peer);
+        assert!(!input.focus_settled_with(peer));
+        input.reset_space();
+        assert!(input.focus_settled_with(peer));
+    }
+
+    #[test]
+    fn overlay_arms_only_on_settled_focus_and_stays_armed_while_a_link_is_replaced() {
+        let holding = OverlayFacts {
+            shutting_down: false,
+            block_bits: 0,
+            holds_cursor: true,
+            peers: 1,
+            focus_settled: true,
+        };
+        assert_eq!(overlay_obstacle(holding, false), None);
+        assert_eq!(overlay_obstacle(holding, true), None);
+
+        // Just connected, the peer's focus not heard yet: not armed (this was the flash)...
+        let unsettled = OverlayFacts { focus_settled: false, ..holding };
+        assert_eq!(overlay_obstacle(unsettled, false), Some(("focus_unsettled", 0)));
+        // ...but an armed overlay does not blink when the link to the peer is replaced.
+        assert_eq!(overlay_obstacle(unsettled, true), None);
+
+        // Every way out disarms, armed or not, and names its reason.
+        for armed in [false, true] {
+            let gone = OverlayFacts { peers: 0, ..holding };
+            assert_eq!(overlay_obstacle(gone, armed), Some(("no_peer", 0)));
+            let elsewhere = OverlayFacts { holds_cursor: false, ..holding };
+            assert_eq!(overlay_obstacle(elsewhere, armed), Some(("cursor_elsewhere", 0)));
+            let locked = OverlayFacts { block_bits: InputBlock::Lock as u8, ..holding };
+            assert_eq!(
+                overlay_obstacle(locked, armed),
+                Some(("input_blocked", InputBlock::Lock as u32))
+            );
+            let stopping = OverlayFacts { shutting_down: true, ..locked };
+            assert_eq!(overlay_obstacle(stopping, armed), Some(("shutdown", 0)));
         }
     }
 

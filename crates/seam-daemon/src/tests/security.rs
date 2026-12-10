@@ -48,13 +48,13 @@ fn removed_member_closes_joins_and_cannot_rejoin_until_joins_are_reopened() {
 
     // 1. Removed member cannot rejoin while joins are closed.
     let err = member.join_space_at(&code, None, &[owner_addr]).unwrap_err();
-    assert_eq!(err, JoinError::JoinsClosed);
+    assert_eq!(err, JoinError::Removed);
 
     // 2. The removed key stays on the owner's denylist for as long as joins are closed.
     let cfg = Config::load_or_create(&owner_dir, None, None).unwrap();
     assert_eq!(cfg.revoked_static_pubs.len(), 1);
     let err2 = member.join_space_at(&code, None, &[owner_addr]).unwrap_err();
-    assert_eq!(err2, JoinError::JoinsClosed);
+    assert_eq!(err2, JoinError::Removed);
 
     // 3. Turning "Allow new computers" on again is the owner's re-admission: the denylist is
     //    cleared and the removed computer can join with the join code.

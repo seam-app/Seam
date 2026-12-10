@@ -87,6 +87,14 @@ impl MockHandle {
         *self.inner.motion_delay.lock().unwrap() = delay;
     }
 
+    /// Move the mock cursor the way a local device does: relative to wherever it is now.
+    #[cfg(test)]
+    pub(crate) fn nudge_cursor(&self, dx: f64, dy: f64) {
+        let mut cur = self.inner.cursor.lock().expect("mock cursor");
+        cur.1 += dx;
+        cur.2 += dy;
+    }
+
     /// Simulate a local captured input event on the mock capture hook thread.
     /// Returns `true` if the engine suppressed the event locally.
     pub fn emit(&self, event: CapturedEvent) -> bool {

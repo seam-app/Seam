@@ -351,6 +351,7 @@ fn main() {
             bridge::set_allow_joins,
             bridge::remove_member,
             bridge::change_password,
+            bridge::get_space_password,
             bridge::connect_manual,
             bridge::dismiss_notice,
             bridge::set_audio_output_host,

@@ -317,7 +317,11 @@ impl JitterBuffer {
                 let previous = self
                     .last_stall
                     .filter(|&(at, _)| now.saturating_duration_since(at) <= Duration::from_secs(2));
-                if previous.is_some() {
+                // While the reserve of an episode is still held, the next stall continues
+                // that episode. A radio that scans in rounds pauses for 2 to 3 s between
+                // them; restarting the count there threw the reserve away at the first
+                // stall of every round and rebuilt it two stalls later.
+                if previous.is_some() || self.recurring_stall_active(now) {
                     self.stall_run = self.stall_run.saturating_add(1);
                 } else {
                     self.stall_run = 1;

@@ -78,6 +78,18 @@ pub enum PeerCompatibility {
     Newer,
 }
 
+/// Where the repeated latency bursts on a link come from, as far as this computer can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkHint {
+    /// Only this peer's link has bursts while another link of ours is calm: the peer's side.
+    PeerUnstable,
+    /// Every link of this computer has bursts: this computer's side.
+    LocalUnstable,
+    /// The link has bursts and nothing tells which side they come from.
+    Unstable,
+}
+
 /// Known peer summary in [`Snapshot`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +110,9 @@ pub struct PeerSnapshot {
     /// Live path quality metrics (`rttMs`, `jitterMs`, `lossPct`, `transport`) when online.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<PeerLinkQuality>,
+    /// Set while this peer's link keeps having latency bursts. Absent on a steady link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_hint: Option<LinkHint>,
     pub displays: Vec<DisplayInfo>,
     /// Whether this peer's OS display arrangement is locked (`true` = rigid block).
     #[serde(default = "default_true")]

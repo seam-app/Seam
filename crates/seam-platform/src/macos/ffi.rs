@@ -26,7 +26,8 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID, CGDisplayHideCursor,
-    CGDisplayShowCursor, CGError, CGEvent, CGMainDisplayID, CGWarpMouseCursorPosition,
+    CGDisplayShowCursor, CGError, CGEvent, CGEventSource, CGEventSourceStateID, CGMainDisplayID,
+    CGWarpMouseCursorPosition,
 };
 use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString};
 
@@ -385,6 +386,13 @@ static LAST_WARP_MS: AtomicU64 = AtomicU64::new(0);
 /// Monotonic process baseline + last drift re-assertion timestamp (ms) for tap-callback throttling.
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_DRIFT_REASSERT_MS: AtomicU64 = AtomicU64::new(0);
+/// How long after a park warp pointer moves are watched for a pause (see
+/// [`longest_pause_after_park_ms`]). Longer than the 250 ms macOS may suppress them for.
+const PARK_PAUSE_WATCH_MS: u64 = 400;
+/// Open from a park warp until the first pointer move after [`PARK_PAUSE_WATCH_MS`].
+static PARK_PAUSE_WATCH_OPEN: AtomicBool = AtomicBool::new(false);
+static PARK_PAUSE_LAST_MOVE_MS: AtomicU64 = AtomicU64::new(0);
+static PARK_PAUSE_MAX_GAP_MS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn monotonic_ms() -> u64 {
@@ -434,7 +442,12 @@ fn park_and_dissociate(park_pt: Option<(f64, f64)>) {
         } else {
             WARP_FROM_VALID.store(false, Ordering::Release);
         }
-        LAST_WARP_MS.store(monotonic_ms(), Ordering::Release);
+        let warp_ms = monotonic_ms();
+        LAST_WARP_MS.store(warp_ms, Ordering::Release);
+        PARK_PAUSE_LAST_MOVE_MS.store(warp_ms, Ordering::Relaxed);
+        PARK_PAUSE_MAX_GAP_MS.store(0, Ordering::Relaxed);
+        PARK_PAUSE_WATCH_OPEN.store(true, Ordering::Release);
+        clear_warp_suppression_interval();
         let warp_err = CGWarpMouseCursorPosition(CGPoint::new(px, py));
         if warp_err != CGError::Success {
             tracing::debug!(?warp_err, px, py, "CGWarpMouseCursorPosition failed");
@@ -459,6 +472,43 @@ fn park_and_dissociate(park_pt: Option<(f64, f64)>) {
         PARK_Y_BITS.store(actual_y.to_bits(), Ordering::Relaxed);
         PARK_VALID.store(true, Ordering::Release);
     }
+}
+
+/// After `CGWarpMouseCursorPosition` macOS may hold back pointer deltas from local devices for
+/// the "local events suppression interval", 0.25 s by default. The park warp happens at the very
+/// moment the cursor crosses to another computer, so a suppressed quarter second would leave the
+/// cursor standing at the far side's border while the hand keeps moving. The warp takes no event
+/// source, so the interval is cleared on the combined session state before every warp.
+///
+/// Unverified on hardware: whether the re-dissociation after the warp already had this effect
+/// was never measured. This call is the documented control for the interval and changes nothing
+/// else.
+fn clear_warp_suppression_interval() {
+    if let Some(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) {
+        CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
+    }
+}
+
+/// Call for every real pointer move seen while grabbed. Returns, once per park warp, the longest
+/// time without such a move in the first [`PARK_PAUSE_WATCH_MS`] after the warp, for the focus
+/// trace. While the hand keeps moving, a value near 250 means macOS suppressed the trackpad after
+/// the warp; a value near the device's event interval means it did not. Moves computed before the
+/// warp can still arrive right after it, so the time to the first move alone would not show this.
+#[inline]
+pub fn longest_pause_after_park_ms() -> Option<u64> {
+    if !PARK_PAUSE_WATCH_OPEN.load(Ordering::Acquire) {
+        return None;
+    }
+    let now = monotonic_ms();
+    let gap = now.saturating_sub(PARK_PAUSE_LAST_MOVE_MS.swap(now, Ordering::Relaxed));
+    let longest = PARK_PAUSE_MAX_GAP_MS.fetch_max(gap, Ordering::Relaxed).max(gap);
+    let last_warp = LAST_WARP_MS.load(Ordering::Acquire);
+    if last_warp != 0 && now.saturating_sub(last_warp) < PARK_PAUSE_WATCH_MS {
+        return None;
+    }
+    PARK_PAUSE_WATCH_OPEN
+        .swap(false, Ordering::AcqRel)
+        .then_some(longest)
 }
 
 /// Returns `true` if a `MouseMoved` event arriving while grabbed is a synthetic artifact of our

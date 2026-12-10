@@ -506,3 +506,8 @@ kbd{min-width:24px;height:22px;padding:0 6px;display:inline-grid;place-items:cen
 .val.mono,.member .ver{font-family:var(--mono)}
 .member .ver{font-size:var(--fs-12);color:var(--text-3)}
 .window[data-empty="1"][data-sel="1"] .empty-hint{bottom:108px}
+.pwv{display:flex;align-items:center;gap:2px;min-width:0}
+.pwv[hidden]{display:none}
+.pwv .val{max-width:240px;margin-right:var(--s-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pwv.shown .val{color:var(--text-1);user-select:text}
+#pw-show[aria-pressed="true"]{color:var(--text-1)}

@@ -114,6 +114,11 @@ function openPop(id) {
       Transport:({udp:'UDP','tcp-fallback':'TCP fallback',connecting:'Connecting'})[q.transport]||'—',Address:h.address||'—'};
     for (const [label,value] of Object.entries(fields)) grid.append(node('dt','',label),node('dd','',value));
     pop.append(chart.firstChild,grid);
+    // Repeated latency bursts: say calmly whose connection they come from.
+    const hint=({peerUnstable:h.name+"'s connection is unsteady right now, usually its Wi-Fi. Other computers are fine.",
+      localUnstable:"This computer's connection is unsteady right now, usually its Wi-Fi.",
+      unstable:'This connection is unsteady right now.'})[h.linkHint];
+    if (hint) pop.append(node('p','',hint));
   }
   pop.classList.add('open');
   const r=row.getBoundingClientRect(), wr=win.getBoundingClientRect();

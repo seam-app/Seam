@@ -39,7 +39,7 @@ pub use membership::{
     write_file_restricted, IpBackoffConfig, IpBackoffTracker, JoinAccepted, JoinError,
     NodeIdentity, SpaceMembership, DEFAULT_IP_BACKOFF_BASE, DEFAULT_IP_BACKOFF_MAX,
     DEFAULT_IP_BACKOFF_THRESHOLD, DEFAULT_IP_BACKOFF_WINDOW, DEFAULT_JOIN_DISCOVERY_TIMEOUT,
-    MAX_NAME_LEN, MAX_SPACE_MEMBERS,
+    JOIN_REPLY_FULL, JOIN_REPLY_REMOVED, MAX_NAME_LEN, MAX_SPACE_MEMBERS,
 };
 pub use node::{
     is_high_priority, is_input_message, NetConfig, NetEvent, NetInputEvent, NetNode, PeerHandle,
@@ -49,7 +49,8 @@ pub use node::{
 pub use priority::set_current_thread_high_priority;
 pub use qos::{
     collect_network_hints, detect_awdl_active, detect_network_hints, dscp_to_tos,
-    set_sock_ref_dscp, set_socket_dscp, DSCP_AF41, DSCP_CS1, DSCP_EF,
+    set_sock_ref_dscp, set_socket_dscp, set_socket_service_type, ServiceType, DSCP_AF41, DSCP_CS1,
+    DSCP_EF,
 };
 pub use secret::{
     compute_code_tag_hex, generate_join_code, normalize_join_code, SpaceSecret, JOIN_CODE_CHARS,
@@ -1463,9 +1464,10 @@ mod tests {
         assert_eq!(cur.members.len(), MAX_SPACE_MEMBERS);
         let overflow_h = test_host(7999, "Overflow", Os::Windows);
         let overflow_k = NodeIdentity::generate();
-        assert!(
+        assert_eq!(
             space_state_admit_member(&cur, &overflow_h, *overflow_k.noise_public(), &owner_id)
-                .is_err()
+                .unwrap_err(),
+            JOIN_REPLY_FULL
         );
     }
 

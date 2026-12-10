@@ -43,6 +43,21 @@ impl Pair {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+
+    /// What a browse for `code` finds: the owner, if its advertisement carries the code's tag.
+    fn browse(&self, code: &str) -> Vec<Vec<SocketAddr>> {
+        if self.owner.advertises_join_code(code) {
+            vec![vec![self.owner.listen_addr().unwrap()]]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// A join the way the app does it: browse for the code, then dial what was found.
+    fn join(&self, code: &str, password: Option<&str>) -> Result<(), JoinError> {
+        self.joiner
+            .join_space_with_discovered(code, password.map(str::to_string), self.browse(code))
+    }
 }
 
 /// Run a join that must fail, and return the reason and how long it took.
@@ -75,7 +90,7 @@ fn dead_addr() -> SocketAddr {
 }
 
 #[test]
-fn wrong_password_for_an_advertised_space_is_named_within_two_seconds() {
+fn wrong_password_for_an_advertised_space_is_named_within_a_second() {
     let pair = Pair::start("join-wrong-pw", 9_100, no_rate_limit);
     let code = pair.owner.create_space("Desk", Some("right-pw".to_string())).unwrap();
     let owner_addr = pair.owner.listen_addr().unwrap();
@@ -91,7 +106,7 @@ fn wrong_password_for_an_advertised_space_is_named_within_two_seconds() {
     });
     assert_eq!(err, JoinError::WrongPassword);
     assert_eq!(err.to_string(), "wrongPassword");
-    assert!(took < Duration::from_secs(2), "wrong password took {took:?}");
+    assert!(took < Duration::from_secs(1), "wrong password took {took:?}");
 
     // No password at all against a Space that has one is the same case.
     let (err, took) = failed(|| {
@@ -99,7 +114,7 @@ fn wrong_password_for_an_advertised_space_is_named_within_two_seconds() {
             .join_space_with_discovered(&code, None, vec![vec![owner_addr]])
     });
     assert_eq!(err, JoinError::WrongPassword);
-    assert!(took < Duration::from_secs(2), "missing password took {took:?}");
+    assert!(took < Duration::from_secs(1), "missing password took {took:?}");
     assert!(pair.joiner.snapshot().space.is_none());
 
     // The right password still joins, and at once.
@@ -191,17 +206,25 @@ fn closed_joins_are_named_within_a_second_and_only_to_someone_with_the_password(
     assert_eq!(err, JoinError::WrongCredentials);
     assert!(took < Duration::from_secs(1), "took {took:?}");
 
-    // A Space that has closed joining stops advertising its code, so a plain join finds nothing.
-    let (err, _) = failed(|| {
-        pair.joiner
-            .join_space_with_discovered(&code, Some("right-pw".to_string()), Vec::new())
-    });
-    assert_eq!(err, JoinError::SpaceNotFound);
+    // A closed Space stays findable: a plain join, as the app does it, gets the same answers.
+    let (err, took) = failed(|| pair.join(&code, Some("right-pw")));
+    assert_eq!(err, JoinError::JoinsClosed);
+    assert_eq!(err.to_string(), "joinsClosed");
+    assert!(took < Duration::from_secs(1), "joins closed took {took:?}");
+
+    // With a wrong password it is "wrong password": true, and it says nothing about the switch.
+    let (err, took) = failed(|| pair.join(&code, Some("wrong-pw")));
+    assert_eq!(err, JoinError::WrongPassword);
+    assert!(took < Duration::from_secs(1), "took {took:?}");
+
+    // Turning the switch back on lets the same join through.
+    pair.owner.set_allow_joins(true).unwrap();
+    pair.join(&code, Some("right-pw")).unwrap();
     pair.finish();
 }
 
 #[test]
-fn a_removed_computer_is_told_that_joining_is_closed() {
+fn a_removed_computer_is_told_that_it_was_removed() {
     let pair = Pair::start("join-removed", 9_140, no_rate_limit);
     let code = pair.owner.create_space("Desk", None).unwrap();
     let owner_addr = pair.owner.listen_addr().unwrap();
@@ -216,9 +239,32 @@ fn a_removed_computer_is_told_that_joining_is_closed() {
         pair.joiner.snapshot().space.is_none()
     }));
 
+    // Over a typed address, and through a plain join.
     let (err, took) = failed(|| pair.joiner.join_space_at(&code, None, &[owner_addr]));
-    assert_eq!(err, JoinError::JoinsClosed);
+    assert_eq!(err, JoinError::Removed);
+    assert_eq!(err.to_string(), "removed");
     assert!(took < Duration::from_secs(1), "took {took:?}");
+    let (err, took) = failed(|| pair.join(&code, None));
+    assert_eq!(err, JoinError::Removed);
+    assert!(took < Duration::from_secs(1), "took {took:?}");
+
+    // Another computer is not told about the removal, only that joining is closed.
+    let stranger_dir = temp_config_dir("join-removed-stranger");
+    let (_sm, sb) = MockPlatform::with_os(Os::Windows, vec![display(3, 1280, 720)]);
+    let stranger = Engine::start_with_backend(
+        stranger_dir.clone(),
+        sb,
+        loopback_start_opts(Uuid::from_u128(9_142), "Stranger"),
+    )
+    .unwrap();
+    let (err, _) = failed(|| stranger.join_space_with_discovered(&code, None, pair.browse(&code)));
+    assert_eq!(err, JoinError::JoinsClosed);
+    stranger.shutdown();
+    let _ = std::fs::remove_dir_all(stranger_dir);
+
+    // Once the owner allows new computers again, the removed one gets back in.
+    pair.owner.set_allow_joins(true).unwrap();
+    pair.join(&code, None).unwrap();
     pair.finish();
 }
 
@@ -284,7 +330,7 @@ fn the_owners_rate_limit_is_reported_as_too_many_attempts_and_then_lifts() {
     // told why instead of "wrong password".
     let (err, took) = failed(|| join("right-pw"));
     assert_eq!(err, JoinError::TooManyAttempts);
-    assert!(took < Duration::from_secs(2), "rate limit answer took {took:?}");
+    assert!(took < Duration::from_secs(1), "rate limit answer took {took:?}");
 
     std::thread::sleep(Duration::from_millis(2100));
     join("right-pw").expect("the right password joins once the limit has passed");
@@ -315,5 +361,47 @@ fn a_join_that_is_still_searching_can_be_cancelled() {
     pair.joiner
         .join_space_at(&code, None, &[pair.owner.listen_addr().unwrap()])
         .unwrap();
+    pair.finish();
+}
+
+/// Prints what a user sees in each case and after how long. Not an assertion: run with
+/// `--nocapture` to read the table.
+#[test]
+fn report_what_each_failed_join_shows_and_when() {
+    let pair = Pair::start("join-report", 9_300, no_rate_limit);
+    let code = pair.owner.create_space("Desk", Some("right-pw".to_string())).unwrap();
+    let mut other_code = seam_net::generate_join_code();
+    if other_code == code {
+        other_code = seam_net::generate_join_code();
+    }
+    for (c, p) in [(&code, "right-pw"), (&code, "wrong-pw"), (&other_code, "right-pw")] {
+        warm(c, Some(p));
+    }
+    let report = |case: &str, join: &dyn Fn() -> Result<(), JoinError>| {
+        let started = Instant::now();
+        let shown = match join() {
+            Ok(()) => "joined".to_string(),
+            Err(err) => err.to_string(),
+        };
+        eprintln!("join report | {case} | {shown} | {} ms", started.elapsed().as_millis());
+    };
+    report("wrong code", &|| pair.join(&other_code, Some("right-pw")));
+    report("wrong password", &|| pair.join(&code, Some("wrong-pw")));
+    pair.owner.set_allow_joins(false).unwrap();
+    report("joins closed, right password", &|| pair.join(&code, Some("right-pw")));
+    report("joins closed, wrong password", &|| pair.join(&code, Some("wrong-pw")));
+    pair.owner.set_allow_joins(true).unwrap();
+    report("right password", &|| pair.join(&code, Some("right-pw")));
+    let joiner_id = Uuid::from_u128(9_301);
+    assert!(wait_until(Duration::from_secs(5), || {
+        pair.owner.snapshot().peers.iter().any(|p| p.id == joiner_id && p.online)
+    }));
+    pair.owner.remove_member(joiner_id).unwrap();
+    assert!(wait_until(Duration::from_secs(5), || pair.joiner.snapshot().space.is_none()));
+    report("removed computer joins again", &|| pair.join(&code, Some("right-pw")));
+    report("found but not answering", &|| {
+        pair.joiner
+            .join_space_with_discovered(&code, Some("right-pw".to_string()), vec![vec![dead_addr()]])
+    });
     pair.finish();
 }

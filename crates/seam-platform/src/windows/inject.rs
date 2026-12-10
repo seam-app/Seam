@@ -492,6 +492,10 @@ impl Inject for WindowsInject {
         self.pointer_overlay.set_armed(armed);
     }
 
+    fn take_pointer_overlay_events(&self) -> Vec<crate::PointerOverlayEvent> {
+        self.pointer_overlay.take_events()
+    }
+
     fn input_ready(&self) -> bool {
         let mut last = REJECTION.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = *last {

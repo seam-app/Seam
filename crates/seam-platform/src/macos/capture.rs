@@ -847,6 +847,15 @@ fn handle_tap_event(
                 if ffi::should_drop_grabbed_warp_move(loc.x, loc.y, dx, dy) {
                     return ptr::null_mut();
                 }
+                if let Some(max_gap_ms) = ffi::longest_pause_after_park_ms() {
+                    if crate::trace_focus_enabled() {
+                        tracing::info!(
+                            target: "seam_focus",
+                            max_gap_ms,
+                            "macos capture longest pause after park"
+                        );
+                    }
+                }
                 ffi::check_and_reassert_grab_drift(loc.x, loc.y, current_park_point);
             }
             let sink_suppress = (ctx.sink)(CapturedEvent::Move {

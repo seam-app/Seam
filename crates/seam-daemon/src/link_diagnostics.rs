@@ -15,6 +15,8 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use seam_net::LinkTelemetry;
+
+use crate::types::LinkHint;
 use seam_proto::HostId;
 
 pub(crate) const FILE_NAME: &str = "link-quality.tsv";
@@ -316,6 +318,64 @@ impl LinkSampler {
     }
 }
 
+/// A second counts as a burst when one heartbeat took this long to come back.
+const BURST_RTT_US: u64 = 50_000;
+/// How far back the hint looks, how many burst seconds make a link unstable, and how few a
+/// link may have, with at least a minute of history, to count as calm. An episode on the
+/// measured link held 18 to 48 burst seconds; single ones came about once a minute.
+const STABILITY_WINDOW: usize = 120;
+const UNSTABLE_BURSTS: usize = 8;
+const CALM_BURSTS: usize = 1;
+const CALM_HISTORY: usize = 60;
+
+/// Tells, from the per-second round trips, which links keep having latency bursts and on
+/// whose side: the peer's when another link of this computer stays calm, this computer's
+/// when all of its links burst together.
+#[derive(Debug, Default)]
+pub(crate) struct LinkStability {
+    links: HashMap<HostId, std::collections::VecDeque<bool>>,
+}
+
+impl LinkStability {
+    /// Feed one second of telemetry and return the hint for every link that needs one.
+    pub(crate) fn update(&mut self, telemetry: &LinkTelemetry) -> HashMap<HostId, LinkHint> {
+        let peers = &telemetry.peers;
+        self.links
+            .retain(|host, _| peers.iter().any(|p| p.host_id == *host));
+        for p in peers {
+            let seconds = self.links.entry(p.host_id).or_default();
+            if seconds.len() == STABILITY_WINDOW {
+                seconds.pop_front();
+            }
+            seconds.push_back(p.rtt_samples > 0 && p.rtt_max_us >= BURST_RTT_US);
+        }
+        let bursts = |seconds: &std::collections::VecDeque<bool>| {
+            seconds.iter().filter(|burst| **burst).count()
+        };
+        let unstable = self
+            .links
+            .values()
+            .filter(|s| bursts(s) >= UNSTABLE_BURSTS)
+            .count();
+        let calm = self
+            .links
+            .values()
+            .any(|s| s.len() >= CALM_HISTORY && bursts(s) <= CALM_BURSTS);
+        let hint = if calm {
+            LinkHint::PeerUnstable
+        } else if unstable >= 2 && unstable == self.links.len() {
+            LinkHint::LocalUnstable
+        } else {
+            LinkHint::Unstable
+        };
+        self.links
+            .iter()
+            .filter(|(_, s)| bursts(s) >= UNSTABLE_BURSTS)
+            .map(|(host, _)| (*host, hint))
+            .collect()
+    }
+}
+
 pub(crate) fn header() -> String {
     let mut line = COLUMNS.join("\t");
     line.push('\n');
@@ -605,6 +665,59 @@ mod tests {
         // Its counter then restarts from zero for the new connection.
         sampler.sample(&telemetry, 0, (0, 0), |_| Some(500), |s| out.push(s));
         assert_eq!(out[4].tx_bulk_bytes, 500);
+    }
+
+    #[test]
+    fn the_hint_names_the_side_whose_links_burst_together() {
+        let [a, b, c] = [1u128, 2, 3].map(Uuid::from_u128);
+        let (just_a, just_b) = ([a], [b]);
+        let second = |bursting: &[HostId], all: &[HostId]| LinkTelemetry {
+            peers: all
+                .iter()
+                .map(|host| PeerLinkTelemetrySnapshot {
+                    host_id: *host,
+                    rtt_samples: 4,
+                    rtt_max_us: if bursting.contains(host) { 85_000 } else { 4_000 },
+                    ..PeerLinkTelemetrySnapshot::default()
+                })
+                .collect(),
+            ..LinkTelemetry::default()
+        };
+        // A minute of calm, then the measured shape on one link: bursts in 3 seconds of 5.
+        let mut seen = LinkStability::default();
+        for _ in 0..60 {
+            assert!(seen.update(&second(&[], &[a, b])).is_empty());
+        }
+        let mut hints = HashMap::new();
+        for i in 0..20 {
+            let bursting: &[HostId] = if i % 5 < 3 { &just_a } else { &[] };
+            hints = seen.update(&second(bursting, &[a, b]));
+            assert_eq!(hints.is_empty(), i < 11, "second {i}");
+        }
+        assert_eq!(hints, HashMap::from([(a, LinkHint::PeerUnstable)]));
+        // One slow heartbeat a minute is not a hint, and the hint goes when the bursts stop.
+        for i in 0..STABILITY_WINDOW {
+            let bursting: &[HostId] = if i % 60 == 0 { &just_b } else { &[] };
+            hints = seen.update(&second(bursting, &[a, b]));
+        }
+        assert!(hints.is_empty());
+
+        // Every link of this computer bursts in the same seconds: its own side.
+        let mut seen = LinkStability::default();
+        for _ in 0..12 {
+            hints = seen.update(&second(&[a, b, c], &[a, b, c]));
+        }
+        assert_eq!(hints.len(), 3);
+        assert!(hints.values().all(|hint| *hint == LinkHint::LocalUnstable));
+
+        // A single link cannot tell the side, and a peer that left takes its history along.
+        let mut seen = LinkStability::default();
+        for _ in 0..12 {
+            hints = seen.update(&second(&[a], &[a]));
+        }
+        assert_eq!(hints, HashMap::from([(a, LinkHint::Unstable)]));
+        assert!(seen.update(&second(&[], &[b])).is_empty());
+        assert_eq!(seen.links.len(), 1);
     }
 
     #[test]

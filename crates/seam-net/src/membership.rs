@@ -100,8 +100,8 @@ static IDENTITY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Typed Space join errors surfaced directly to the UI as camelCase error codes
 /// (`"wrongCredentials"`, `"ownerOffline"`, `"joinsClosed"`, `"versionMismatch"`, ...).
 ///
-/// None of these is sent over the network. The joiner works every one out from what it can
-/// already observe: which mDNS advertisements carry the tag of the typed code, whether a TCP
+/// None of these is sent over the network as such. The joiner works every one out from what it
+/// can observe: which mDNS advertisements carry the tag of the typed code, whether a TCP
 /// connection opens, at which step the other side closes it, and the owner's encrypted reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "camelCase")]
@@ -140,7 +140,27 @@ pub enum JoinError {
     /// The local user cancelled the join.
     #[error("cancelled")]
     Cancelled,
+    /// The owner removed this computer from the Space and has not allowed new computers since.
+    /// Told only to a computer that proved the join secret (see [`JOIN_REPLY_REMOVED`]).
+    #[error("removed")]
+    Removed,
+    /// The Space already has the largest number of computers ([`MAX_SPACE_MEMBERS`]). Told only
+    /// to a computer that proved the join secret (see [`JOIN_REPLY_FULL`]).
+    #[error("spaceFull")]
+    SpaceFull,
 }
+
+/// Text of the owner's `JoinReply::Rejected` for a computer it removed. A reply variant of its
+/// own would be a wire change that a 0.8.0 to 0.8.2 joiner cannot decode; those show this text
+/// as it is, and a newer joiner recognises it and reports [`JoinError::Removed`]. Never reword
+/// it: it is matched exactly. At most 160 bytes, no control characters.
+pub const JOIN_REPLY_REMOVED: &str =
+    "This computer was removed from the space. Turn on \"Allow new computers\" on the computer that created it, then join again.";
+
+/// Text of the owner's `JoinReply::Rejected` when the Space is full. Same rules as
+/// [`JOIN_REPLY_REMOVED`].
+pub const JOIN_REPLY_FULL: &str =
+    "This space is full. Remove a computer on the computer that created it, then join again.";
 
 impl JoinError {
     /// Return the stable UI error code string for typed join errors, or `None` for `Other`.
@@ -156,18 +176,20 @@ impl JoinError {
             Self::TooManyAttempts => Some("tooManyAttempts"),
             Self::Unreachable => Some("unreachable"),
             Self::Cancelled => Some("cancelled"),
+            Self::Removed => Some("removed"),
+            Self::SpaceFull => Some("spaceFull"),
         }
     }
 
     /// Return a clear human-readable explanation suitable for displaying in the UI.
     pub fn user_message(&self) -> String {
         match self {
-            Self::WrongCredentials => "Wrong code or password.".to_string(),
+            Self::WrongCredentials => "Wrong code or password. Check both and try again.".to_string(),
             Self::OwnerOffline => {
                 "Join through the computer that created the space. It must be on.".to_string()
             }
             Self::JoinsClosed => {
-                "This space isn't accepting new computers. Turn on \"Allow new computers\" on the computer that created it."
+                "This space is closed to new computers. Turn on \"Allow new computers\" on the computer that created it."
                     .to_string()
             }
             Self::VersionMismatch { local, remote } => {
@@ -176,17 +198,19 @@ impl JoinError {
             Self::Other(msg) => msg.clone(),
             Self::WrongPassword => "Wrong password. Check it and try again.".to_string(),
             Self::SpaceNotFound => {
-                "No space found with this code. Check the code, and that the other computer is on, on this network and allows new computers."
+                "No space found with this code. Check the code, and that the computer that created it is on and on this network."
                     .to_string()
             }
             Self::TooManyAttempts => {
                 "Too many wrong attempts. Wait a minute, then try again.".to_string()
             }
             Self::Unreachable => {
-                "Found the space, but couldn't connect. Check the firewall on the other computer."
+                "Found the space, but it didn't answer. Check the firewall on the computer that created it."
                     .to_string()
             }
             Self::Cancelled => "Joining was cancelled.".to_string(),
+            Self::Removed => JOIN_REPLY_REMOVED.to_string(),
+            Self::SpaceFull => JOIN_REPLY_FULL.to_string(),
         }
     }
 }
@@ -648,9 +672,7 @@ pub fn space_state_admit_member(
         existing.os = host.os;
     } else {
         if next.members.len() >= MAX_SPACE_MEMBERS {
-            return Err(format!(
-                "Space member limit ({MAX_SPACE_MEMBERS}) reached"
-            ));
+            return Err(JOIN_REPLY_FULL.to_string());
         }
         next.members.push(SpaceMember {
             host_id: host.id,
@@ -1086,12 +1108,16 @@ const JOIN_CONNECT_STAGGER: Duration = Duration::from_millis(250);
 /// Time allowed for SPAKE2, Noise and the join reply once a connection is open.
 const JOIN_EXCHANGE_TIMEOUT: Duration = HANDSHAKE_TIMEOUT;
 
-/// After a candidate fails, other candidates are still accepted until the browse has run for
-/// [`JOIN_MIN_LISTEN`] and [`JOIN_SETTLE`] has passed since that failure. mDNS is not
+/// After a candidate turns the join down, other candidates are still accepted until the browse
+/// has run for [`JOIN_MIN_LISTEN`] and [`JOIN_SETTLE`] has passed since that answer. mDNS is not
 /// authenticated, so the first answer may come from a spoofer: the real owner answers the same
-/// query and must not be shut out by it (SEAM-08-08).
-const JOIN_MIN_LISTEN: Duration = Duration::from_millis(1500);
-const JOIN_SETTLE: Duration = Duration::from_millis(400);
+/// query, normally within some 150 ms, and must not be shut out by it (SEAM-08-08).
+const JOIN_MIN_LISTEN: Duration = Duration::from_millis(500);
+const JOIN_SETTLE: Duration = Duration::from_millis(300);
+
+/// While no candidate has answered at all (connections fail or hang), the browse runs at least
+/// this long: another address of the same computer may still be advertised.
+const JOIN_MIN_LISTEN_UNANSWERED: Duration = Duration::from_millis(1500);
 
 /// Once a candidate has answered and listening has ended, attempts still running get this long.
 const JOIN_PENDING_GRACE: Duration = Duration::from_secs(1);
@@ -1243,9 +1269,15 @@ async fn join_over_stream(
                 remote: peer_version,
             }))
         }
-        Message::JoinReply(JoinReply::Rejected(msg)) => Err(AttemptError::Join(JoinError::Other(
-            sanitize_name(&msg, 160, "The space owner rejected this computer"),
-        ))),
+        Message::JoinReply(JoinReply::Rejected(msg)) => Err(AttemptError::Join(match msg.as_str() {
+            JOIN_REPLY_REMOVED => JoinError::Removed,
+            JOIN_REPLY_FULL => JoinError::SpaceFull,
+            _ => JoinError::Other(sanitize_name(
+                &msg,
+                160,
+                "The space owner rejected this computer",
+            )),
+        })),
         _ => Err(other("unexpected reply during join")),
     }
 }
@@ -1360,9 +1392,10 @@ pub async fn join_space_discover_and_dial(
 /// carried the tag of the typed join code (`None` when there is no discovery).
 ///
 /// Every candidate is dialled as soon as it is known, all at the same time. An admission returns
-/// at once, and so does a reply that only someone holding the join secret can send. Any other
-/// failure is remembered while more candidates are accepted for a short, bounded time, and the
-/// most telling failure is reported:
+/// at once, and so does a reply that only someone holding the join secret can send (joins closed,
+/// removed, full, version mismatch, any other rejection). Any other failure is remembered while
+/// more candidates are accepted for a short, bounded time, and the most telling failure is
+/// reported:
 ///
 /// - a candidate advertising the code rejected the handshake: [`JoinError::WrongPassword`];
 /// - a typed address rejected it: [`JoinError::WrongCredentials`];
@@ -1408,6 +1441,8 @@ pub async fn join_space_with_candidates(
     let mut unreachable = false;
     let mut version_mismatch: Option<(u16, u16)> = None;
     let mut first_failure: Option<Instant> = None;
+    // The first time a computer turned the join down, as opposed to not answering.
+    let mut first_answer: Option<Instant> = None;
 
     // Start one attempt for the addresses of `addrs` that are neither being dialled nor known
     // to be unreachable. Returns its ID, or `None` when nothing is left to dial.
@@ -1463,11 +1498,14 @@ pub async fn join_space_with_candidates(
 
     loop {
         let now = Instant::now();
-        let listen_until = match first_failure {
-            Some(failed_at) => (failed_at + JOIN_SETTLE)
+        let listen_until = match (first_answer, first_failure) {
+            (Some(answered_at), _) => (answered_at + JOIN_SETTLE)
                 .max(start + JOIN_MIN_LISTEN)
                 .min(start + discover_timeout),
-            None => start + discover_timeout,
+            (None, Some(failed_at)) => (failed_at + JOIN_SETTLE)
+                .max(start + JOIN_MIN_LISTEN_UNANSWERED)
+                .min(start + discover_timeout),
+            (None, None) => start + discover_timeout,
         };
         let listening =
             disc_rx.is_some() && now < listen_until && dialled < MAX_JOIN_DIAL_ATTEMPTS;
@@ -1501,6 +1539,7 @@ pub async fn join_space_with_candidates(
                 if peer.version != 0 && peer.version != PROTOCOL_VERSION {
                     version_mismatch = Some((PROTOCOL_VERSION, peer.version));
                     first_failure.get_or_insert_with(Instant::now);
+                    first_answer.get_or_insert_with(Instant::now);
                     continue;
                 }
                 let addrs: Vec<SocketAddr> = peer
@@ -1543,15 +1582,15 @@ pub async fn join_space_with_candidates(
                 let mut got_answer = true;
                 match result {
                     Ok(accepted) => return Ok(accepted),
-                    Err(AttemptError::Join(JoinError::JoinsClosed)) => {
-                        return Err(JoinError::JoinsClosed);
-                    }
-                    Err(AttemptError::Join(JoinError::Other(msg))) => {
-                        return Err(JoinError::Other(msg));
-                    }
-                    Err(AttemptError::Join(JoinError::VersionMismatch { local, remote })) => {
-                        version_mismatch = Some((local, remote));
-                    }
+                    // Encrypted replies: the sender holds the join secret, so it is the owner
+                    // and its answer is final.
+                    Err(AttemptError::Join(
+                        definite @ (JoinError::JoinsClosed
+                        | JoinError::Removed
+                        | JoinError::SpaceFull
+                        | JoinError::VersionMismatch { .. }
+                        | JoinError::Other(_)),
+                    )) => return Err(definite),
                     Err(AttemptError::Join(JoinError::OwnerOffline)) => {
                         not_owner = true;
                         try_next_seed = is_seed;
@@ -1574,6 +1613,7 @@ pub async fn join_space_with_candidates(
                 }
                 first_failure.get_or_insert_with(Instant::now);
                 if got_answer {
+                    first_answer.get_or_insert_with(Instant::now);
                     // Only the address that answered is settled. The other addresses of this
                     // attempt were merely listed next to it, by an advertisement nobody has
                     // authenticated: they stay open for a candidate that lists them without it.
@@ -2009,7 +2049,7 @@ mod tests {
         };
         let feeder = tokio::spawn(async move {
             let _ = fake_task.await;
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             let _ = disc_tx.send(real_peer).await;
             // Keep the browse open, as a live mDNS browse would be.
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -2035,6 +2075,85 @@ mod tests {
 
         feeder.abort();
         real_task.await.unwrap();
+    }
+
+    /// A listener that completes the owner side of the handshake with `psk` and then answers
+    /// every join with `reply`.
+    async fn spawn_replying_owner(psk: [u8; 32], reply: JoinReply) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let owner_id = NodeIdentity::generate();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut hs) = crate::transport::noise_handshake_responder(
+                    stream,
+                    owner_id.noise_private(),
+                    |_| Ok(psk),
+                )
+                .await
+                else {
+                    continue;
+                };
+                let _ = hs.reader.read_message().await;
+                let _ = hs.writer.write_message(&Message::JoinReply(reply.clone())).await;
+                hs.writer.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    /// The reply texts travel inside `JoinReply::Rejected`, which the joiner cuts to 160 bytes
+    /// and strips of control characters. They must pass through unchanged.
+    #[test]
+    fn fixed_rejection_texts_survive_the_joiners_sanitizing() {
+        for text in [JOIN_REPLY_REMOVED, JOIN_REPLY_FULL] {
+            assert!(text.len() <= 160, "{} bytes", text.len());
+            assert_eq!(sanitize_name(text, 160, "fallback"), text);
+        }
+    }
+
+    /// Every encrypted answer of the owner is final: it is reported with its own reason and at
+    /// once, without waiting for more advertisements.
+    #[tokio::test]
+    async fn the_owners_encrypted_answers_are_reported_at_once_with_their_reason() {
+        let secret = SpaceSecret::from_code_and_password("R3PLY-T3XT5", Some("pw")).unwrap();
+        let cases = [
+            (JoinReply::JoinsClosed, JoinError::JoinsClosed),
+            (JoinReply::Rejected(JOIN_REPLY_REMOVED.to_string()), JoinError::Removed),
+            (JoinReply::Rejected(JOIN_REPLY_FULL.to_string()), JoinError::SpaceFull),
+            (
+                JoinReply::VersionMismatch { local: PROTOCOL_VERSION + 1, remote: PROTOCOL_VERSION },
+                JoinError::VersionMismatch { local: PROTOCOL_VERSION, remote: PROTOCOL_VERSION + 1 },
+            ),
+            // What a 0.8.2 owner says when it is full: shown as it is.
+            (
+                JoinReply::Rejected("Space member limit (64) reached".to_string()),
+                JoinError::Other("Space member limit (64) reached".to_string()),
+            ),
+        ];
+        for (reply, expected) in cases {
+            let addr = spawn_replying_owner(*secret.psk(), reply).await;
+            let (disc_tx, disc_rx) = mpsc::channel(8);
+            disc_tx.send(advert(1, vec![addr])).await.unwrap();
+            let started = Instant::now();
+            let err = join_space_with_candidates(
+                sample_host(61, "Joiner", Os::MacOs),
+                &NodeIdentity::generate(),
+                secret.psk(),
+                &[],
+                Some(disc_rx),
+                DEFAULT_JOIN_DISCOVERY_TIMEOUT,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, expected);
+            assert!(
+                started.elapsed() < Duration::from_millis(300),
+                "{expected:?} took {:?}",
+                started.elapsed()
+            );
+            drop(disc_tx);
+        }
     }
 
     fn advert(n: u128, addrs: Vec<SocketAddr>) -> crate::discovery::DiscoveredPeer {
@@ -2101,7 +2220,7 @@ mod tests {
         disc_tx.send(advert(1, vec![fake_addr, real_addr])).await.unwrap();
         let real = advert(2, vec![real_addr]);
         let feeder = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             let _ = disc_tx.send(real).await;
             tokio::time::sleep(Duration::from_secs(10)).await;
             drop(disc_tx);
