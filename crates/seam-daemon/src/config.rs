@@ -74,6 +74,32 @@ fn default_true() -> bool {
     true
 }
 
+/// Which releases this computer is offered by the in-app updater.
+///
+/// Local to this computer: it is saved in `config.json` and shown to the UI, and is never sent to
+/// other computers. Anything that is not exactly `"beta"` reads as [`UpdateChannel::Stable`], so a
+/// missing, misspelt or future value can never opt a computer into test versions or make
+/// `config.json` unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateChannel {
+    /// Released versions only.
+    #[default]
+    Stable,
+    /// Released versions and pre-releases (`X.Y.Z-beta.N`).
+    Beta,
+}
+
+impl<'de> Deserialize<'de> for UpdateChannel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            Some("beta") => Self::Beta,
+            _ => Self::Stable,
+        })
+    }
+}
+
 fn migrate_modifier_layout(
     modifier_layout: Option<ModifierLayout>,
     legacy_swap_cmd_ctrl: Option<bool>,
@@ -115,6 +141,8 @@ struct OptionsSerde {
     port: u16,
     #[serde(default = "default_true", alias = "audio_send_enabled")]
     audio_send_enabled: bool,
+    #[serde(default, alias = "update_channel")]
+    update_channel: UpdateChannel,
 }
 
 /// User-configurable daemon options persisted in `config.json` and exposed in `Snapshot`.
@@ -144,6 +172,9 @@ pub struct Options {
     /// Whether this computer captures and streams its system audio when another host is the
     /// Space audio output host (default `true`).
     pub audio_send_enabled: bool,
+    /// Update channel of this computer (default `stable`). Read by the app shell's updater; the
+    /// engine only stores it.
+    pub update_channel: UpdateChannel,
 }
 
 impl From<OptionsSerde> for Options {
@@ -158,6 +189,7 @@ impl From<OptionsSerde> for Options {
             start_at_login: raw.start_at_login,
             port: raw.port,
             audio_send_enabled: raw.audio_send_enabled,
+            update_channel: raw.update_channel,
         }
     }
 }
@@ -174,6 +206,7 @@ impl Default for Options {
             start_at_login: false,
             port: DEFAULT_PORT,
             audio_send_enabled: true,
+            update_channel: UpdateChannel::Stable,
         }
     }
 }
@@ -512,6 +545,41 @@ mod tests {
         fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
         let migrated = Config::load_or_create(&dir, None, None).unwrap();
         assert!(!migrated.local_lock_arrangement);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_channel_defaults_to_stable_and_survives_a_save() {
+        // A config written before 0.8.4 has no such key.
+        let old: Options = serde_json::from_str(r#"{"clipboardSync":true}"#).unwrap();
+        assert_eq!(old.update_channel, UpdateChannel::Stable);
+        assert_eq!(Options::default().update_channel, UpdateChannel::Stable);
+
+        // Only the exact word opts in. Anything else is Stable and never an error, so a damaged
+        // or future value cannot make the whole settings file unreadable.
+        for raw in [r#""stable""#, r#""Beta""#, r#""nightly""#, r#""""#, "null", "7", "true", "[]", "{}"] {
+            let opts: Options =
+                serde_json::from_str(&format!(r#"{{"updateChannel":{raw}}}"#)).unwrap();
+            assert_eq!(opts.update_channel, UpdateChannel::Stable, "value {raw}");
+        }
+        let beta: Options = serde_json::from_str(r#"{"updateChannel":"beta"}"#).unwrap();
+        assert_eq!(beta.update_channel, UpdateChannel::Beta);
+        let snake: Options = serde_json::from_str(r#"{"update_channel":"beta"}"#).unwrap();
+        assert_eq!(snake.update_channel, UpdateChannel::Beta);
+
+        // The UI reads and writes it as `updateChannel`.
+        let json = serde_json::to_value(&beta).unwrap();
+        assert_eq!(json["updateChannel"], "beta");
+        assert_eq!(serde_json::to_value(Options::default()).unwrap()["updateChannel"], "stable");
+
+        // It is kept across a restart with the rest of the settings.
+        let dir = std::env::temp_dir().join(format!("seam-update-channel-{}", Uuid::new_v4()));
+        let mut config = Config::load_or_create(&dir, None, None).unwrap();
+        assert_eq!(config.options.update_channel, UpdateChannel::Stable);
+        config.options.update_channel = UpdateChannel::Beta;
+        config.save(&dir).unwrap();
+        let reloaded = Config::load_or_create(&dir, None, None).unwrap();
+        assert_eq!(reloaded.options.update_channel, UpdateChannel::Beta);
         let _ = fs::remove_dir_all(&dir);
     }
 

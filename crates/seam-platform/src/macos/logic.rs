@@ -1021,6 +1021,38 @@ pub(crate) fn largest_display_center(displays: &[DisplayRect]) -> Option<(f64, f
     ))
 }
 
+/// Where to park the hidden cursor while grabbed: the centre of the display the cursor is on,
+/// so that the park warp stays on that display and is as short as it can be, or of the largest
+/// display when the cursor's display is unknown. A parked cursor is on its park display, so the
+/// answer does not change while the grab lasts.
+pub(crate) fn park_display_center(
+    displays: &[DisplayRect],
+    cursor: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    let holds = |d: &&DisplayRect, slack: f64| {
+        cursor.is_some_and(|(x, y)| {
+            d.width_i64() > 0
+                && d.height_i64() > 0
+                && x >= d.x
+                && y >= d.y
+                && x < d.x + d.width_f64() + slack
+                && y < d.y + d.height_f64() + slack
+        })
+    };
+    // A cursor stopped by the far border of its display can read exactly one unit beyond it.
+    let Some(on) = displays
+        .iter()
+        .find(|d| holds(d, 0.0))
+        .or_else(|| displays.iter().find(|d| holds(d, 1.0)))
+    else {
+        return largest_display_center(displays);
+    };
+    Some((
+        on.x + (on.width_f64() * 0.5).floor(),
+        on.y + (on.height_f64() * 0.5).floor(),
+    ))
+}
+
 /// Returns `true` if a pointer position reported during grab has drifted away from the parked
 /// center (indicating macOS broke cursor dissociation, e.g. after Mission Control or app switch).
 #[inline]
@@ -1035,45 +1067,6 @@ pub(crate) fn cursor_drifted_from_park(
     }
     (loc_x - park_x).abs() > GRAB_PARK_DRIFT_TOLERANCE_PT
         || (loc_y - park_y).abs() > GRAB_PARK_DRIFT_TOLERANCE_PT
-}
-
-/// Returns `true` if a `MouseMoved` event received while grabbed is a synthetic artifact of our
-/// own `CGWarpMouseCursorPosition` re-park (either zero-delta, or landing at `park` with `(dx, dy)`
-/// matching the warp displacement `park - warp_from`).
-#[inline]
-pub(crate) fn is_synthetic_warp_move(
-    loc_x: f64,
-    loc_y: f64,
-    dx: f64,
-    dy: f64,
-    park_x: f64,
-    park_y: f64,
-    warp_from: Option<(f64, f64)>,
-) -> bool {
-    if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
-        return true;
-    }
-    let Some((fx, fy)) = warp_from else {
-        return false;
-    };
-    if !loc_x.is_finite()
-        || !loc_y.is_finite()
-        || !park_x.is_finite()
-        || !park_y.is_finite()
-        || !fx.is_finite()
-        || !fy.is_finite()
-    {
-        return false;
-    }
-    let exp_dx = park_x - fx;
-    let exp_dy = park_y - fy;
-    // Only filter when the warp itself was a meaningful jump (> 4 pt).
-    if exp_dx.abs() <= 4.0 && exp_dy.abs() <= 4.0 {
-        return false;
-    }
-    let at_park = (loc_x - park_x).abs() <= 4.0 && (loc_y - park_y).abs() <= 4.0;
-    let matches_jump = (dx - exp_dx).abs() <= 4.0 && (dy - exp_dy).abs() <= 4.0;
-    at_park && matches_jump
 }
 
 // ---------------------------------------------------------------------------
@@ -1901,6 +1894,7 @@ pub(crate) fn normalize_macos_origins(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::warp::GrabbedMove;
 
     // -----------------------------------------------------------------------
     // LocalPassThroughTracker bitset & grab transition tests (Finding 1)
@@ -3001,6 +2995,20 @@ mod tests {
         assert_eq!(largest_display_center(&displays), Some((960.0, 540.0)));
         assert_eq!(largest_display_center(&[]), None);
 
+        // The park point is on the display the cursor is leaving, not on the largest one.
+        let small = displays.iter().find(|d| d.id == 2).unwrap();
+        let on_small = (small.x + small.width_f64() - 1.0, small.y + 10.0);
+        assert_eq!(
+            park_display_center(&displays, Some(on_small)),
+            Some((small.x + 720.0, small.y + 450.0))
+        );
+        // Parked there, the answer stays the same.
+        let parked = park_display_center(&displays, Some(on_small));
+        assert_eq!(park_display_center(&displays, parked), parked);
+        // Unknown or off every display: the largest one, as before.
+        assert_eq!(park_display_center(&displays, None), Some((960.0, 540.0)));
+        assert_eq!(park_display_center(&displays, Some((-9_000.0, 0.0))), Some((960.0, 540.0)));
+
         // Drift tolerance is 8.0 pt (avoids Retina rounding / display clamping false positives).
         assert!(!cursor_drifted_from_park(960.0, 540.0, 960.0, 540.0));
         assert!(!cursor_drifted_from_park(968.0, 532.0, 960.0, 540.0));
@@ -3012,36 +3020,24 @@ mod tests {
     #[test]
     fn synthetic_warp_move_and_stray_autorepeat_are_filtered_while_grabbed() {
         // 1. Zero-delta move while grabbed is always filtered.
-        assert!(is_synthetic_warp_move(
-            720.0,
-            450.0,
-            0.0,
-            0.0,
-            720.0,
-            450.0,
-            None
-        ));
+        let mut warp = crate::warp::ParkWarpFilter::new();
+        assert_eq!(warp.on_grabbed_move((720.0, 450.0), 0.0, 0.0, 10), GrabbedMove::Drop);
         // 2. CGWarp from left edge (0, 450) to center (720, 450) producing MouseMoved(dx=+720, dy=0)
         //    at park center is detected and dropped!
-        assert!(is_synthetic_warp_move(
-            720.0,
-            450.0,
-            720.0,
-            0.0,
-            720.0,
-            450.0,
-            Some((0.0, 450.0))
-        ));
+        warp.begin_grab();
+        warp.note_warp(Some((0.0, 450.0)), (720.0, 450.0), 100);
+        assert_eq!(warp.on_grabbed_move((720.0, 450.0), 720.0, 0.0, 108), GrabbedMove::Drop);
         // 3. Real physical mouse move (dx=+12, dy=-4) right after warp is NOT dropped.
-        assert!(!is_synthetic_warp_move(
-            720.0,
-            450.0,
-            12.0,
-            -4.0,
-            720.0,
-            450.0,
-            Some((0.0, 450.0))
-        ));
+        assert_eq!(
+            warp.on_grabbed_move((720.0, 450.0), 12.0, -4.0, 116),
+            GrabbedMove::Hand { dx: 12.0, dy: -4.0 }
+        );
+        //    Nor is the hand's part of the event that carries the warp (a fast crossing).
+        warp.note_warp(Some((0.0, 450.0)), (720.0, 450.0), 200);
+        assert_eq!(
+            warp.on_grabbed_move((720.0, 450.0), 720.0 - 90.0, 6.0, 208),
+            GrabbedMove::Corrected { dx: -90.0, dy: 6.0 }
+        );
 
         // 4. Stray OS autorepeat for a key never freshly pressed while grabbed is suppressed.
         let mut tracker = LocalPassThroughTracker::new();

@@ -2,12 +2,25 @@
 
 All computers in a Space should run the same version. A different protocol number means they must.
 
+## 0.8.4 (2026-12-11, protocol 8)
+Works together with 0.8.0 to 0.8.3, no protocol change. The crossing fix needs the new version on the Mac whose mouse or trackpad you use. The cursor changes below have not run on real hardware yet.
+- Fixed (0.8.3): a fast movement from a Mac's screen to another computer threw the cursor back onto the Mac, near the middle of its screen, so only a slow movement could cross. Any speed crosses now, and the movement made during the crossing is kept.
+- Mac: the hidden cursor now rests in the middle of the display it left, not of the largest display.
+- Cursor on an unsteady connection: during an episode of repeated stalls the pointer on the controlled computer is now up to 60 ms late instead of up to 80 ms. The price is a slightly less even movement in such an episode (in the measured case 35 still frames out of 212 instead of 27; 87 without this feature).
+- Correction to 0.8.3: the step that was meant to turn off the pause macOS can apply after the hidden cursor is moved had no effect, as a measurement on a real Mac showed. It is removed.
+- For testing: `SEAM_MOTION_STEADY` also takes a number from 20 to 80, the delay limit in milliseconds.
+- Settings has a new **Version** section: the version this computer runs, the update channel, and "Check for updates" (moved here from General).
+- New update channel choice, per computer: **Stable** (the default) gets released versions only. **Beta** also gets test versions before they are released. Choosing Beta asks first: beta versions are for testing, some things may work worse or break, and all computers in a Space should run the same version.
+- A beta version is marked with a "Beta" tag next to its version number. Its number looks like `0.8.5-beta.1`.
+- Going back to Stable installs nothing and removes nothing: a computer that already runs a beta keeps it until a newer stable version is released. Seam never goes back to an older version.
+- Beta versions are signed with the same key and checked the same way as released versions.
+
 ## 0.8.3 (2026-12-10, protocol 8)
 Works together with 0.8.0 to 0.8.2, no protocol change: computers can update one at a time. Update the computer that created the space first (the new join messages depend on it); the edge fixes need the new version on the computer whose mouse or trackpad you use. Nothing below has run on real hardware yet.
 - Crossing to another computer no longer loses the part of the movement that went past the screen edge: the cursor appears on the other screen as far in as the hand moved. Before, every crossing made with a computer's own mouse or trackpad dropped up to one whole step of the movement.
 - With "Combine devices" off, crossing back to the computer whose mouse or trackpad you use no longer loses the movement made during the hand-off (0.8.2 fixed this only with "Combine devices" on).
 - Movement sent in the first instant after a crossing is no longer held back until the next movement when it arrives before the hand-off message.
-- Mac: Seam now turns off the pause macOS can apply to the trackpad and mouse after the hidden cursor is moved to its resting place, which happens at every crossing away from the Mac. Not yet confirmed on a real Mac.
+- Mac: Seam now turns off the pause macOS can apply to the trackpad and mouse after the hidden cursor is moved to its resting place, which happens at every crossing away from the Mac. Not yet confirmed on a real Mac. (Later measured: this had no effect. Removed in 0.8.4.)
 - Windows, computer without a mouse: when a computer joins or reconnects, the drawn pointer no longer flashes for a moment on the computer that does not hold the cursor.
 - Windows: the drawn pointer comes back by itself if its window is closed, hidden or moved by something else, and after a failed attempt to create it. It is redrawn after a display, scaling or theme change, after sleep, and every two seconds while it rests.
 - New diagnostic file `pointer-overlay.tsv` (next to `link-quality.tsv`): one line each time the drawn pointer is armed, disarmed, shown, hidden, raised or recreated, with the reason. Fixed words and numbers only. If the pointer vanishes, note the time and send this file.

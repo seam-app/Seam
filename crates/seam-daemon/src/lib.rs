@@ -6,6 +6,7 @@ pub mod audio;
 pub mod clipboard;
 pub mod config;
 pub mod engine;
+pub mod link_profile;
 pub(crate) mod link_diagnostics;
 pub mod mock;
 pub(crate) mod overlay_diagnostics;
@@ -19,7 +20,7 @@ pub use clipboard::{
 };
 pub use config::{
     current_os, default_config_dir, default_host_name, Config, ConfigDamaged, KnownPeer, Options,
-    SpaceConfig,
+    SpaceConfig, UpdateChannel,
     DEFAULT_CORNER_DEADZONE, DEFAULT_EMERGENCY_HOTKEY,
 };
 pub use engine::{snapshot_from_config, Engine, EngineStartOptions, PlatformBackend};
@@ -3256,6 +3257,7 @@ mod tests {
     }
 
     mod combine_focus;
+    mod crossing_bench;
     mod handoff;
     mod join_failures;
     mod space_password;

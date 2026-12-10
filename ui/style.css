@@ -327,6 +327,11 @@ kbd{min-width:24px;height:22px;padding:0 6px;display:inline-grid;place-items:cen
 .window[data-modal="create"] .m-pass{display:none}
 @keyframes fade{from{opacity:0}}
 @keyframes pop{from{opacity:0;transform:translateY(6px) scale(.99)}}
+/* the same dialog asks before the Beta update channel is chosen */
+.m-beta{display:none}
+.window[data-modal="beta"] :is(.m-create,.m-pass,.mrow,.pw){display:none}
+.window[data-modal="beta"] .m-beta{display:revert}
+.modal .mtext{margin:0;color:var(--text-2);line-height:1.5;user-select:text}
 
 /* settings v0.2 */
 .group h2{display:flex;justify-content:space-between}
@@ -511,3 +516,6 @@ kbd{min-width:24px;height:22px;padding:0 6px;display:inline-grid;place-items:cen
 .pwv .val{max-width:240px;margin-right:var(--s-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pwv.shown .val{color:var(--text-1);user-select:text}
 #pw-show[aria-pressed="true"]{color:var(--text-1)}
+/* ---------- v0.8.4: Version section ---------- */
+#ver-beta{color:var(--text-1);border-color:var(--border-hover)}
+#channel-note:empty{display:none}

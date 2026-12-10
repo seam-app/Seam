@@ -8,6 +8,7 @@ use seam_audio::mock::{MockAudioBackend, MockAudioHandle};
 use seam_clipboard::MockClipboard;
 #[cfg(feature = "input-bench")]
 use seam_net::input_trace::{self, Stage};
+use seam_platform::warp::ParkWarpFilter;
 use seam_platform::{
     BlockedEdge, Capture, CapturedEvent, DisplayPosition, Displays, Inject, MoveOutcome,
     PermissionStatus,
@@ -29,6 +30,157 @@ pub enum InjectedEvent {
 }
 
 type CaptureSink = Box<dyn FnMut(CapturedEvent) -> bool + Send>;
+
+/// How the simulated operating system treats the pointer around a cursor park. Without a model
+/// the mock is idealised: events go straight to the engine and a grab only sets a flag.
+///
+/// With one, [`MockHandle::hid`] plays a hardware report through what the real system and the
+/// real platform backend do with it: where the cursor ends up, whether the event reaches the
+/// engine, and with which delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsPointerModel {
+    /// The cursor moves before the event tap sees the event, also when the tap swallows it. The
+    /// reported delta is the device's own, not shortened at a screen border. A grab parks the
+    /// hidden cursor at the centre of the largest display with a warp.
+    MacOs { warp: MacWarp, filter: MacFilter },
+    /// The low-level hook sees a move before it is applied and can refuse it. A grab parks the
+    /// hidden cursor at the centre of the primary display; deltas are measured from there.
+    /// With `stale_sample` the first hardware sample after a park was computed from the old
+    /// position, which the real hook drops.
+    Windows { stale_sample: bool },
+}
+
+/// What macOS does to hardware events after `CGWarpMouseCursorPosition`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacWarp {
+    /// The next hardware event carries the warp displacement on top of the hand's motion.
+    JumpInNextEvent,
+    /// As above, but first no hardware event arrives for 250 ms (the local events suppression
+    /// interval), as if clearing it had no effect.
+    HeldThenJump,
+    /// The warp leaves no trace in later events.
+    NoJump,
+}
+
+/// Which rule stands between the simulated macOS and the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacFilter {
+    /// The code the macOS backend runs: `seam_platform::warp::ParkWarpFilter`.
+    Current,
+    /// The rule of 0.8.3 and earlier, kept to prove that the crossing bench catches the bug it
+    /// was built for: an event at the park point is dropped when its delta matches the warp
+    /// displacement to within 4 points, for 60 ms after the warp. Anything else passes whole.
+    Rule083,
+}
+
+const MAC_SUPPRESSION: Duration = Duration::from_millis(250);
+
+/// A park warp: when it happened, from where and to where (global points).
+#[derive(Clone, Copy)]
+struct Warp {
+    at: Instant,
+    from: (f64, f64),
+    park: (f64, f64),
+}
+
+struct OsPointer {
+    model: OsPointerModel,
+    started: Instant,
+    /// Where the hidden cursor is parked while grabbed.
+    parked: Option<(u32, f64, f64)>,
+    /// What macOS will add to the next hardware event.
+    owed_jump: (f64, f64),
+    held_until: Option<Instant>,
+    filter: ParkWarpFilter,
+    last_warp: Option<Warp>,
+    stale_next: bool,
+    /// Hand travel the simulated system itself never delivered.
+    swallowed: (f64, f64),
+    /// Released from a grab and not placed anywhere since: the cursor still sits at the park
+    /// point, now visible.
+    resting_at_park: bool,
+    driven_from_park: u64,
+}
+
+impl OsPointer {
+    fn now_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started).as_millis() as u64 + 1
+    }
+
+    fn park(&mut self, displays: &[DisplayInfo], cursor: &mut (u32, f64, f64), now: Instant) {
+        if self.parked.is_some() {
+            return;
+        }
+        let mac = matches!(self.model, OsPointerModel::MacOs { .. });
+        let Some(target) = displays
+            .iter()
+            .filter(|d| d.width > 0 && d.height > 0)
+            .max_by_key(|d| (if mac { u64::from(d.width) * u64::from(d.height) } else { 0 }, d.primary))
+        else {
+            return;
+        };
+        let park = (
+            target.id,
+            (f64::from(target.width) * 0.5).floor(),
+            (f64::from(target.height) * 0.5).floor(),
+        );
+        let from = global_point(displays, *cursor);
+        let to = global_point(displays, park);
+        match self.model {
+            OsPointerModel::MacOs { warp, .. } => {
+                if warp != MacWarp::NoJump {
+                    self.owed_jump.0 += to.0 - from.0;
+                    self.owed_jump.1 += to.1 - from.1;
+                }
+                if warp == MacWarp::HeldThenJump {
+                    self.held_until = Some(now + MAC_SUPPRESSION);
+                }
+                let now_ms = self.now_ms(now);
+                self.filter.begin_grab();
+                self.filter.note_warp(Some(from), to, now_ms);
+                self.last_warp = Some(Warp { at: now, from, park: to });
+            }
+            OsPointerModel::Windows { stale_sample } => self.stale_next = stale_sample,
+        }
+        *cursor = park;
+        self.parked = Some(park);
+        self.resting_at_park = false;
+    }
+
+    fn release(&mut self) {
+        if self.parked.take().is_some() {
+            self.resting_at_park = true;
+            self.owed_jump = (0.0, 0.0);
+            self.held_until = None;
+            self.stale_next = false;
+        }
+    }
+
+    /// The 0.8.3 rule. `None` drops the event.
+    fn rule_083(&self, loc: (f64, f64), dx: f64, dy: f64, now: Instant) -> Option<(f64, f64)> {
+        if dx == 0.0 && dy == 0.0 {
+            return None;
+        }
+        if let Some(Warp { at, from, park }) = self.last_warp {
+            let (exp_dx, exp_dy) = (park.0 - from.0, park.1 - from.1);
+            let fresh = now.saturating_duration_since(at) <= Duration::from_millis(60);
+            let jumped = exp_dx.abs() > 4.0 || exp_dy.abs() > 4.0;
+            let at_park = (loc.0 - park.0).abs() <= 4.0 && (loc.1 - park.1).abs() <= 4.0;
+            let matches = (dx - exp_dx).abs() <= 4.0 && (dy - exp_dy).abs() <= 4.0;
+            if fresh && jumped && at_park && matches {
+                return None;
+            }
+        }
+        Some((dx, dy))
+    }
+}
+
+fn global_point(displays: &[DisplayInfo], at: (u32, f64, f64)) -> (f64, f64) {
+    displays
+        .iter()
+        .find(|d| d.id == at.0)
+        .map_or((at.1, at.2), |d| (f64::from(d.local_x) + at.1, f64::from(d.local_y) + at.2))
+}
 
 struct MockInner {
     displays: Mutex<Vec<DisplayInfo>>,
@@ -52,6 +204,8 @@ struct MockInner {
     pointer_overlay_calls: Mutex<Vec<bool>>,
     permissions: Mutex<PermissionStatus>,
     cursor: Mutex<(u32, f64, f64)>,
+    /// Lock order: `os` before `cursor`, never the other way round.
+    os: Mutex<Option<OsPointer>>,
     injected: Mutex<Vec<InjectedEvent>>,
     injected_cv: Condvar,
     grab_cv: Condvar,
@@ -93,6 +247,155 @@ impl MockHandle {
         let mut cur = self.inner.cursor.lock().expect("mock cursor");
         cur.1 += dx;
         cur.2 += dy;
+    }
+
+    /// Give this mock host an operating system: from now on a grab parks the cursor and
+    /// [`Self::hid`] reports hardware motion the way that system does.
+    pub fn set_os_pointer_model(&self, model: OsPointerModel) {
+        *self.inner.os.lock().expect("mock os") = Some(OsPointer {
+            model,
+            started: Instant::now(),
+            parked: None,
+            owed_jump: (0.0, 0.0),
+            held_until: None,
+            filter: ParkWarpFilter::new(),
+            last_warp: None,
+            stale_next: false,
+            swallowed: (0.0, 0.0),
+            resting_at_park: false,
+            driven_from_park: 0,
+        });
+    }
+
+    /// One report of this host's own pointing device: the hand moved it by `(dx, dy)`.
+    /// Returns `true` when nothing of it moved this host's visible cursor (the engine took the
+    /// event, or the simulated system kept it). Needs [`Self::set_os_pointer_model`]; without a
+    /// model the report goes to the engine as it is, located at the cursor.
+    pub fn hid(&self, dx: f64, dy: f64) -> bool {
+        let displays = self.inner.displays.lock().expect("mock displays").clone();
+        let mut windows_move = None;
+        let mut while_parked = false;
+        let event = {
+            let mut guard = self.inner.os.lock().expect("mock os");
+            let Some(os) = guard.as_mut() else {
+                drop(guard);
+                let at = global_point(&displays, self.cursor_pos());
+                return self.emit(CapturedEvent::Move { x: at.0, y: at.1, dx, dy });
+            };
+            let now = Instant::now();
+            let now_ms = os.now_ms(now);
+            match (os.model, os.parked) {
+                (OsPointerModel::MacOs { filter, .. }, Some(park)) => {
+                    if os.held_until.is_some_and(|until| now < until) {
+                        os.swallowed.0 += dx;
+                        os.swallowed.1 += dy;
+                        return true;
+                    }
+                    let jump = std::mem::take(&mut os.owed_jump);
+                    let loc = global_point(&displays, park);
+                    let hand = match filter {
+                        MacFilter::Current => os
+                            .filter
+                            .on_grabbed_move(loc, dx + jump.0, dy + jump.1, now_ms)
+                            .delta(),
+                        MacFilter::Rule083 => os.rule_083(loc, dx + jump.0, dy + jump.1, now),
+                    };
+                    let Some((dx, dy)) = hand else {
+                        return true;
+                    };
+                    while_parked = true;
+                    CapturedEvent::Move { x: loc.0, y: loc.1, dx, dy }
+                }
+                (OsPointerModel::MacOs { .. }, None) => {
+                    let mut cur = self.inner.cursor.lock().expect("mock cursor");
+                    let out = step_in_displays(&displays, cur.0, cur.1, cur.2, dx, dy);
+                    if std::mem::take(&mut os.resting_at_park) {
+                        os.driven_from_park += 1;
+                    }
+                    *cur = (out.display_id, out.x, out.y);
+                    os.filter.note_hand(dx, dy, now_ms);
+                    let at = global_point(&displays, *cur);
+                    CapturedEvent::Move { x: at.0, y: at.1, dx, dy }
+                }
+                (OsPointerModel::Windows { .. }, Some(park)) => {
+                    if std::mem::take(&mut os.stale_next) {
+                        os.swallowed.0 += dx;
+                        os.swallowed.1 += dy;
+                        return true;
+                    }
+                    let loc = global_point(&displays, park);
+                    while_parked = true;
+                    CapturedEvent::Move { x: loc.0, y: loc.1, dx, dy }
+                }
+                (OsPointerModel::Windows { .. }, None) => {
+                    let before = *self.inner.cursor.lock().expect("mock cursor");
+                    let out = step_in_displays(&displays, before.0, before.1, before.2, dx, dy);
+                    let proposed = (out.display_id, out.x, out.y);
+                    windows_move = Some((before, proposed));
+                    let at = global_point(&displays, proposed);
+                    CapturedEvent::Move { x: at.0, y: at.1, dx, dy }
+                }
+            }
+        };
+        let suppressed = self.emit(event);
+        if while_parked && !suppressed {
+            // The grab ended while this report was on its way through the hook: the engine
+            // left it to the system, which moves the cursor from wherever it is by now.
+            if let CapturedEvent::Move { dx, dy, .. } = event {
+                let mut cur = self.inner.cursor.lock().expect("mock cursor");
+                let out = step_in_displays(&displays, cur.0, cur.1, cur.2, dx, dy);
+                *cur = (out.display_id, out.x, out.y);
+            }
+        }
+        if let (Some((before, proposed)), false) = (windows_move, suppressed) {
+            // The hook let the move through: Windows applies it now.
+            let mut guard = self.inner.os.lock().expect("mock os");
+            let mut cur = self.inner.cursor.lock().expect("mock cursor");
+            if *cur != before {
+                // Something placed the cursor meanwhile: the move applies from there.
+                let out = step_in_displays(&displays, cur.0, cur.1, cur.2, dx, dy);
+                *cur = (out.display_id, out.x, out.y);
+            } else {
+                *cur = proposed;
+            }
+            if let Some(os) = guard.as_mut() {
+                if std::mem::take(&mut os.resting_at_park) {
+                    os.driven_from_park += 1;
+                }
+            }
+        }
+        suppressed
+    }
+
+    /// Hand travel the simulated operating system never delivered since the last call.
+    pub fn take_os_swallowed(&self) -> (f64, f64) {
+        self.inner
+            .os
+            .lock()
+            .expect("mock os")
+            .as_mut()
+            .map_or((0.0, 0.0), |os| std::mem::take(&mut os.swallowed))
+    }
+
+    /// How often the hand found the visible cursor still at the park point: the grab ended and
+    /// nothing placed the cursor before the user moved it.
+    pub fn driven_from_park(&self) -> u64 {
+        self.inner
+            .os
+            .lock()
+            .expect("mock os")
+            .as_ref()
+            .map_or(0, |os| os.driven_from_park)
+    }
+
+    /// `true` while the simulated system hides this host's cursor at its park point.
+    pub fn cursor_parked(&self) -> bool {
+        self.inner
+            .os
+            .lock()
+            .expect("mock os")
+            .as_ref()
+            .is_some_and(|os| os.parked.is_some())
     }
 
     /// Simulate a local captured input event on the mock capture hook thread.
@@ -266,6 +569,9 @@ impl MockHandle {
 
     /// Directly set the mock cursor position `(display_id, local_x, local_y)` for test setup.
     pub fn set_cursor_pos(&self, display_id: u32, x: f64, y: f64) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.resting_at_park = false;
+        }
         *self.inner.cursor.lock().expect("mock cursor") = (display_id, x, y);
     }
 
@@ -374,6 +680,19 @@ impl Capture for MockCapture {
                 return;
             }
         }
+        {
+            // What the platform backend does to the real cursor on a grab and on a release.
+            let displays = self.inner.displays.lock().expect("mock displays").clone();
+            let mut os = self.inner.os.lock().expect("mock os");
+            if let Some(os) = os.as_mut() {
+                if grab {
+                    let mut cur = self.inner.cursor.lock().expect("mock cursor");
+                    os.park(&displays, &mut cur, Instant::now());
+                } else {
+                    os.release();
+                }
+            }
+        }
         let _guard = self.inner.grab_lock.lock().expect("mock grab lock");
         self.inner.grabbed.store(grab, Ordering::Release);
         self.inner.grab_cv.notify_all();
@@ -396,6 +715,17 @@ struct MockInject {
 }
 
 impl MockInject {
+    /// An absolute placement: the cursor no longer rests where the park left it. Relative
+    /// motion applied to a cursor that still rests there means the user is driving a cursor
+    /// that reappeared at the park point.
+    fn cursor_moved(&self, placed: bool) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            if std::mem::take(&mut os.resting_at_park) && !placed {
+                os.driven_from_park += 1;
+            }
+        }
+    }
+
     fn record(&self, ev: InjectedEvent) {
         let mut guard = self.inner.injected.lock().expect("mock injected");
         guard.push(ev);
@@ -621,6 +951,7 @@ impl Inject for MockInject {
             *cur = (out.display_id, out.x, out.y);
             out
         };
+        self.cursor_moved(false);
         self.record(InjectedEvent::MoveRel { dx, dy });
         outcome
     }
@@ -637,6 +968,7 @@ impl Inject for MockInject {
             let mut cur = self.inner.cursor.lock().expect("mock cursor");
             *cur = (display_id, x, y);
         }
+        self.cursor_moved(true);
         self.record(InjectedEvent::MoveAbs { display_id, x, y });
     }
 
@@ -747,6 +1079,7 @@ impl MockPlatform {
             pointer_overlay_calls: Mutex::new(Vec::new()),
             permissions: Mutex::new(initial_permissions),
             cursor: Mutex::new((primary_id, 100.0, 100.0)),
+            os: Mutex::new(None),
             injected: Mutex::new(Vec::new()),
             injected_cv: Condvar::new(),
             grab_cv: Condvar::new(),

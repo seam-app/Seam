@@ -26,14 +26,13 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID, CGDisplayHideCursor,
-    CGDisplayShowCursor, CGError, CGEvent, CGEventSource, CGEventSourceStateID, CGMainDisplayID,
+    CGDisplayShowCursor, CGError, CGEvent, CGMainDisplayID,
     CGWarpMouseCursorPosition,
 };
 use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString};
 
-use super::logic::{
-    cursor_drifted_from_park, is_synthetic_warp_move, next_watchdog_hide_count, ungrab_show_count,
-};
+use super::logic::{cursor_drifted_from_park, next_watchdog_hide_count, ungrab_show_count};
+use crate::warp::{GrabbedMove, ParkWarpFilter};
 
 /// `QOS_CLASS_USER_INTERACTIVE` from `<sys/qos.h>` (`0x21`).
 pub const QOS_CLASS_USER_INTERACTIVE: c_uint = 0x21;
@@ -43,9 +42,6 @@ const DRIFT_REASSERT_MIN_INTERVAL_MS: u64 = 100;
 /// Grace window (ms) after entering grab or warping during which in-flight pre-warp edge events
 /// do not trigger drift re-assertion.
 const GRAB_SETTLE_MS: u64 = 150;
-/// Short window (ms) after `CGWarpMouseCursorPosition` during which a synthetic `MouseMoved`
-/// matching the warp displacement is dropped instead of forwarded.
-const WARP_ARTIFACT_WINDOW_MS: u64 = 60;
 
 extern "C" {
     /// Sets the Quality-of-Service class and relative priority of the calling pthread.
@@ -377,11 +373,11 @@ static GLOBAL_HIDE_COUNT: AtomicU32 = AtomicU32::new(0);
 static PARK_VALID: AtomicBool = AtomicBool::new(false);
 static PARK_X_BITS: AtomicU64 = AtomicU64::new(0);
 static PARK_Y_BITS: AtomicU64 = AtomicU64::new(0);
-/// Pre-warp cursor location + timestamp for filtering synthetic `CGWarpMouseCursorPosition`
-/// `MouseMoved` events and suppressing premature drift detection while WindowServer settles.
-static WARP_FROM_VALID: AtomicBool = AtomicBool::new(false);
-static WARP_FROM_X_BITS: AtomicU64 = AtomicU64::new(0);
-static WARP_FROM_Y_BITS: AtomicU64 = AtomicU64::new(0);
+/// The displacement of park warps that no pointer event has accounted for yet. See
+/// [`crate::warp`]. Written under `CURSOR_EFFECT` by whoever warps, read by the event tap.
+static PARK_WARP: std::sync::Mutex<ParkWarpFilter> = std::sync::Mutex::new(ParkWarpFilter::new());
+/// Time of the last park warp, for suppressing premature drift detection while WindowServer
+/// settles.
 static LAST_WARP_MS: AtomicU64 = AtomicU64::new(0);
 /// Monotonic process baseline + last drift re-assertion timestamp (ms) for tap-callback throttling.
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -434,20 +430,17 @@ fn park_and_dissociate(park_pt: Option<(f64, f64)>) {
         );
     }
     if let Some((px, py)) = park_pt {
-        if let Some(ev) = CGEvent::new(None) {
-            let before = CGEvent::location(Some(&ev));
-            WARP_FROM_X_BITS.store(before.x.to_bits(), Ordering::Relaxed);
-            WARP_FROM_Y_BITS.store(before.y.to_bits(), Ordering::Relaxed);
-            WARP_FROM_VALID.store(true, Ordering::Release);
-        } else {
-            WARP_FROM_VALID.store(false, Ordering::Release);
-        }
+        let before = cursor_location();
         let warp_ms = monotonic_ms();
+        // The next pointer event will carry this displacement on top of the hand's motion.
+        PARK_WARP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_warp(before, (px, py), warp_ms);
         LAST_WARP_MS.store(warp_ms, Ordering::Release);
         PARK_PAUSE_LAST_MOVE_MS.store(warp_ms, Ordering::Relaxed);
         PARK_PAUSE_MAX_GAP_MS.store(0, Ordering::Relaxed);
         PARK_PAUSE_WATCH_OPEN.store(true, Ordering::Release);
-        clear_warp_suppression_interval();
         let warp_err = CGWarpMouseCursorPosition(CGPoint::new(px, py));
         if warp_err != CGError::Success {
             tracing::debug!(?warp_err, px, py, "CGWarpMouseCursorPosition failed");
@@ -468,25 +461,22 @@ fn park_and_dissociate(park_pt: Option<(f64, f64)>) {
                 }
             })
             .unwrap_or((px, py));
+        PARK_WARP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adopt_park((actual_x, actual_y));
         PARK_X_BITS.store(actual_x.to_bits(), Ordering::Relaxed);
         PARK_Y_BITS.store(actual_y.to_bits(), Ordering::Relaxed);
         PARK_VALID.store(true, Ordering::Release);
     }
 }
 
-/// After `CGWarpMouseCursorPosition` macOS may hold back pointer deltas from local devices for
-/// the "local events suppression interval", 0.25 s by default. The park warp happens at the very
-/// moment the cursor crosses to another computer, so a suppressed quarter second would leave the
-/// cursor standing at the far side's border while the hand keeps moving. The warp takes no event
-/// source, so the interval is cleared on the combined session state before every warp.
-///
-/// Unverified on hardware: whether the re-dissociation after the warp already had this effect
-/// was never measured. This call is the documented control for the interval and changes nothing
-/// else.
-fn clear_warp_suppression_interval() {
-    if let Some(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) {
-        CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
-    }
+/// Where the cursor is now, in global Quartz points.
+pub fn cursor_location() -> Option<(f64, f64)> {
+    CGEvent::new(None).map(|ev| {
+        let p = CGEvent::location(Some(&ev));
+        (p.x, p.y)
+    })
 }
 
 /// Call for every real pointer move seen while grabbed. Returns, once per park warp, the longest
@@ -511,31 +501,50 @@ pub fn longest_pause_after_park_ms() -> Option<u64> {
         .then_some(longest)
 }
 
-/// Returns `true` if a `MouseMoved` event arriving while grabbed is a synthetic artifact of our
-/// own `CGWarpMouseCursorPosition` (zero-delta or matching our recent warp jump).
+/// What the hand did in a pointer move seen while grabbed, or `None` when the event holds
+/// nothing of the hand (a zero delta, or only the displacement of our own park warp).
+///
+/// The event that follows `CGWarpMouseCursorPosition` carries the warp displacement on top of
+/// the hand's motion (see [`crate::warp`]). `last_hand` is the hand's previous delta and when it
+/// was seen on [`capture_clock_ms`].
 #[inline]
-pub fn should_drop_grabbed_warp_move(loc_x: f64, loc_y: f64, dx: f64, dy: f64) -> bool {
-    if dx == 0.0 && dy == 0.0 {
-        return true;
+pub fn filter_grabbed_move(
+    loc_x: f64,
+    loc_y: f64,
+    dx: f64,
+    dy: f64,
+    last_hand: Option<(f64, f64, u64)>,
+) -> Option<(f64, f64)> {
+    let now_ms = monotonic_ms();
+    let mut filter = PARK_WARP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((hx, hy, at_ms)) = last_hand {
+        filter.note_hand(hx, hy, at_ms);
     }
-    let last_warp = LAST_WARP_MS.load(Ordering::Acquire);
-    if last_warp == 0 || monotonic_ms().saturating_sub(last_warp) > WARP_ARTIFACT_WINDOW_MS {
-        return false;
+    let owed = filter.pending_jump();
+    let verdict = filter.on_grabbed_move((loc_x, loc_y), dx, dy, now_ms);
+    drop(filter);
+    if let (Some((jump_x, jump_y)), true) = (owed, crate::trace_focus_enabled()) {
+        let (hand_dx, hand_dy) = verdict.delta().unwrap_or((0.0, 0.0));
+        tracing::info!(
+            target: "seam_focus",
+            dx,
+            dy,
+            jump_x,
+            jump_y,
+            hand_dx,
+            hand_dy,
+            corrected = !matches!(verdict, GrabbedMove::Hand { .. }),
+            ms_after_park = now_ms.saturating_sub(LAST_WARP_MS.load(Ordering::Acquire)),
+            "macos capture move after park"
+        );
     }
-    if !PARK_VALID.load(Ordering::Acquire) {
-        return false;
-    }
-    let px = f64::from_bits(PARK_X_BITS.load(Ordering::Relaxed));
-    let py = f64::from_bits(PARK_Y_BITS.load(Ordering::Relaxed));
-    let warp_from = if WARP_FROM_VALID.load(Ordering::Acquire) {
-        Some((
-            f64::from_bits(WARP_FROM_X_BITS.load(Ordering::Relaxed)),
-            f64::from_bits(WARP_FROM_Y_BITS.load(Ordering::Relaxed)),
-        ))
-    } else {
-        None
-    };
-    is_synthetic_warp_move(loc_x, loc_y, dx, dy, px, py, warp_from)
+    verdict.delta()
+}
+
+/// The clock [`filter_grabbed_move`] reads, for stamping the hand's last movement.
+#[inline]
+pub fn capture_clock_ms() -> u64 {
+    monotonic_ms()
 }
 
 /// Drain any outstanding `CGDisplayHideCursor` refcounts and re-associate mouse/cursor.
@@ -562,6 +571,7 @@ pub fn set_grab_os(grab: bool, park_pt: Option<(f64, f64)>) -> bool {
             .is_ok()
         {
             enable_background_cursor_control();
+            PARK_WARP.lock().unwrap_or_else(|e| e.into_inner()).begin_grab();
             park_and_dissociate(park_pt);
             let hide_err = CGDisplayHideCursor(CGMainDisplayID());
             if hide_err != CGError::Success {
@@ -735,7 +745,6 @@ pub fn force_ungrab_os() -> bool {
         .is_ok()
     {
         PARK_VALID.store(false, Ordering::Release);
-        WARP_FROM_VALID.store(false, Ordering::Release);
         LAST_WARP_MS.store(0, Ordering::Release);
         drain_ungrab_os();
         return true;
@@ -748,7 +757,7 @@ pub fn force_ungrab_os() -> bool {
 pub fn heal_cursor() {
     GLOBAL_GRAB_ACTIVE.store(false, Ordering::SeqCst);
     PARK_VALID.store(false, Ordering::Release);
-    WARP_FROM_VALID.store(false, Ordering::Release);
+    PARK_WARP.lock().unwrap_or_else(|e| e.into_inner()).begin_grab();
     LAST_WARP_MS.store(0, Ordering::Release);
     drain_ungrab_os();
 }

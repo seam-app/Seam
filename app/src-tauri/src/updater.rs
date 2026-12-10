@@ -16,10 +16,82 @@ use tauri::{AppHandle, Manager};
 
 use crate::bridge::Reply;
 
-/// Public static release manifest URL (no secrets, no per-device parameters).
-#[cfg(test)]
-pub const UPDATE_ENDPOINT: &str =
+/// Manifest of the newest released version. GitHub's "latest" never points at a pre-release, so
+/// this URL only ever announces stable versions. It is also the endpoint in `tauri.conf.json`.
+/// Public and static: no secrets, no per-device parameters.
+#[cfg(any(test, feature = "real-engine"))]
+pub const STABLE_ENDPOINT: &str =
     "https://github.com/zrscom/Seam/releases/latest/download/latest.json";
+
+/// Manifest of the newest version of any kind, pre-releases included. It is the one asset of the
+/// fixed `update-channel` release, which the release workflow replaces on every beta and every
+/// stable release, and only ever with a higher version.
+#[cfg(any(test, feature = "real-engine"))]
+pub const BETA_ENDPOINT: &str =
+    "https://github.com/zrscom/Seam/releases/download/update-channel/beta.json";
+
+/// Which releases this computer is offered. Saved per computer as `options.updateChannel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateChannel {
+    /// Released versions only.
+    #[default]
+    Stable,
+    /// Released versions and pre-releases (`X.Y.Z-beta.N`), for people who agreed to test.
+    Beta,
+}
+
+impl UpdateChannel {
+    /// Reads the saved setting. Only the exact word `"beta"` opts in: a missing, misspelt or
+    /// unknown value is `Stable`.
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some("beta") => Self::Beta,
+            _ => Self::Stable,
+        }
+    }
+
+    /// The channel saved in a UI snapshot (`options.updateChannel`).
+    pub fn from_snapshot(snapshot: &Value) -> Self {
+        Self::from_setting(snapshot["options"]["updateChannel"].as_str())
+    }
+
+    /// The word saved in the settings.
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+
+    /// The manifests to read for this channel. Each is read on its own and the highest version
+    /// wins (see [`newest_candidate`]), so Beta is never behind Stable, and a missing or stale
+    /// beta manifest costs nothing but the beta.
+    #[cfg(any(test, feature = "real-engine"))]
+    pub fn endpoints(self) -> &'static [&'static str] {
+        match self {
+            Self::Stable => &[STABLE_ENDPOINT],
+            Self::Beta => &[BETA_ENDPOINT, STABLE_ENDPOINT],
+        }
+    }
+}
+
+/// True when `version` is a pre-release such as `0.8.4-beta.1`.
+pub fn is_prerelease(version: &str) -> bool {
+    Version::parse(version.trim().trim_start_matches('v')).is_ok_and(|v| !v.pre.is_empty())
+}
+
+/// Picks the highest version among the answers of several manifests and returns its index.
+/// Versions that do not parse are skipped.
+#[cfg(any(test, feature = "real-engine"))]
+pub fn newest_candidate<'a>(versions: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+    versions
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| Some((i, Version::parse(v.trim().trim_start_matches('v')).ok()?)))
+        .reduce(|best, next| if next.1 > best.1 { next } else { best })
+        .map(|(i, _)| i)
+}
 
 /// Allowed GitHub repository path prefix for release asset downloads.
 #[cfg(any(test, feature = "real-engine"))]
@@ -82,11 +154,16 @@ pub struct UpdateInterrupts {
 ///
 /// Snapshot field names (`current`, `available`, `notes`,
 /// `state`, `progress`, `message`, `interrupts`), plus `configured` so the UI
-/// knows when a build still carries the placeholder signing key.
+/// knows when a build still carries the placeholder signing key, `channel` (this computer's
+/// update channel) and `prerelease` (the running build is a beta).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSnapshot {
     pub current: String,
+    #[serde(default)]
+    pub channel: UpdateChannel,
+    #[serde(default)]
+    pub prerelease: bool,
     pub configured: bool,
     pub available: Option<String>,
     pub notes: Option<String>,
@@ -170,20 +247,30 @@ pub fn is_pubkey_configured(pubkey: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
-/// Returns `true` only when `candidate` is strictly newer than `current` under SemVer.
+/// The one rule for what may be installed: `candidate` must be strictly newer than `current`
+/// under SemVer, and on the Stable channel it must not be a pre-release.
 ///
-/// Downgrades and equal versions are always refused. When running a stable release
-/// (`current.pre.is_empty()`), pre-release candidates are also refused so beta tags
-/// cannot accidentally reach stable installations.
-pub fn is_strictly_newer(current: &str, candidate: &str) -> Result<bool, String> {
+/// Downgrades and equal versions are refused on both channels. A beta sorts below its final
+/// version (`0.8.4-beta.2 < 0.8.4`), so a computer on a beta is offered the final version on
+/// either channel, and a computer that went back to Stable keeps its beta until then.
+pub fn channel_accepts(channel: UpdateChannel, current: &Version, candidate: &Version) -> bool {
+    if channel == UpdateChannel::Stable && !candidate.pre.is_empty() {
+        return false;
+    }
+    candidate > current
+}
+
+/// [`channel_accepts`] for version strings; a malformed version is an error, never an update.
+pub fn is_update_for_channel(
+    channel: UpdateChannel,
+    current: &str,
+    candidate: &str,
+) -> Result<bool, String> {
     let cur = Version::parse(current.trim().trim_start_matches('v'))
         .map_err(|e| format!("Invalid current version '{current}': {e}"))?;
     let cand = Version::parse(candidate.trim().trim_start_matches('v'))
         .map_err(|e| format!("Invalid candidate version '{candidate}': {e}"))?;
-    if cur.pre.is_empty() && !cand.pre.is_empty() {
-        return Ok(false);
-    }
-    Ok(cand > cur)
+    Ok(channel_accepts(channel, &cur, &cand))
 }
 
 /// Validates that an update artifact download URL uses HTTPS on an allowlisted
@@ -259,6 +346,7 @@ pub fn compute_interrupts(base_snapshot: &Value) -> UpdateInterrupts {
 #[derive(Debug, Clone)]
 pub struct UpdateMachine {
     current: String,
+    channel: UpdateChannel,
     configured: bool,
     state: UpdateState,
     available: Option<String>,
@@ -274,6 +362,7 @@ impl UpdateMachine {
     pub fn new(current: impl Into<String>, configured: bool) -> Self {
         Self {
             current: current.into(),
+            channel: UpdateChannel::Stable,
             configured,
             state: UpdateState::Idle,
             available: None,
@@ -284,6 +373,38 @@ impl UpdateMachine {
             message: None,
             updated_notice: false,
         }
+    }
+
+    pub fn channel(&self) -> UpdateChannel {
+        self.channel
+    }
+
+    /// Sets the channel read from the saved settings at start, before any check has run.
+    pub fn with_channel(mut self, channel: UpdateChannel) -> Self {
+        self.channel = channel;
+        self
+    }
+
+    /// Whether the channel may change now. It may not while an update is being downloaded or
+    /// waits for its restart: that update was chosen under the old channel.
+    pub fn can_switch_channel(&self) -> Result<(), String> {
+        if matches!(self.state, UpdateState::Downloading | UpdateState::Ready) {
+            return Err("An update is being installed. Change the channel after it finishes.".into());
+        }
+        Ok(())
+    }
+
+    /// Switches the channel. Whatever was offered or being checked belonged to the old channel
+    /// and is dropped, so a beta found on Beta is never left on offer after going back to Stable.
+    /// Returns `false` when nothing changed.
+    pub fn switch_channel(&mut self, channel: UpdateChannel) -> Result<bool, String> {
+        if channel == self.channel {
+            return Ok(false);
+        }
+        self.can_switch_channel()?;
+        self.channel = channel;
+        self.finish_check_up_to_date();
+        Ok(true)
     }
 
     pub fn set_updated_notice(&mut self, pending: bool) {
@@ -306,6 +427,7 @@ impl UpdateMachine {
                 .as_str()
                 .unwrap_or(fallback_version)
                 .to_string(),
+            channel: UpdateChannel::from_setting(v["channel"].as_str()),
             configured: v["configured"].as_bool().unwrap_or(true),
             state,
             available: v["available"].as_str().map(ToString::to_string),
@@ -400,6 +522,16 @@ impl UpdateMachine {
                 self.message = None;
                 self.updated_notice = true;
             }
+            // The running build itself is a beta, to preview the "Beta" tag in Settings.
+            "beta-build" => {
+                self.configured = true;
+                self.current = next_mock_version(&self.current, UpdateChannel::Beta);
+                self.state = UpdateState::Idle;
+                self.available = None;
+                self.notes = None;
+                self.progress_override = None;
+                self.message = None;
+            }
             "unconfigured" => {
                 self.configured = false;
                 self.state = UpdateState::Idle;
@@ -441,6 +573,8 @@ impl UpdateMachine {
         };
         UpdateSnapshot {
             current: self.current.clone(),
+            channel: self.channel,
+            prerelease: is_prerelease(&self.current),
             configured: self.configured,
             available: self.available.clone(),
             notes: self.notes.clone(),
@@ -485,7 +619,7 @@ impl UpdateMachine {
         version: String,
         notes: Option<String>,
     ) -> Result<(), String> {
-        if !is_strictly_newer(&self.current, &version)? {
+        if !is_update_for_channel(self.channel, &self.current, &version)? {
             self.finish_check_up_to_date();
             return Ok(());
         }
@@ -535,7 +669,7 @@ impl UpdateMachine {
         let Some(avail) = self.available.as_deref() else {
             return Err("No update is available to install.".into());
         };
-        if !is_strictly_newer(&self.current, avail)? {
+        if !is_update_for_channel(self.channel, &self.current, avail)? {
             return Err("Refusing to install a version that is not newer than the current one.".into());
         }
         self.state = UpdateState::Downloading;
@@ -606,10 +740,10 @@ pub struct UpdateController {
 
 impl UpdateController {
     #[cfg(feature = "real-engine")]
-    pub fn new(app: &AppHandle, show_updated_notice: bool) -> Self {
+    pub fn new(app: &AppHandle, show_updated_notice: bool, channel: UpdateChannel) -> Self {
         let current = app.package_info().version.to_string();
         let configured = configured_pubkey_from_config(app).is_some_and(|k| is_pubkey_configured(&k));
-        let mut machine = UpdateMachine::new(current, configured);
+        let mut machine = UpdateMachine::new(current, configured).with_channel(channel);
         machine.set_updated_notice(show_updated_notice);
         Self {
             inner: Mutex::new(ControllerInner {
@@ -623,7 +757,8 @@ impl UpdateController {
     #[cfg(all(feature = "mock-engine", not(feature = "real-engine")))]
     pub fn new_mock(app: &AppHandle, initial_snapshot: &Value) -> Self {
         let fallback = app.package_info().version.to_string();
-        let mut machine = UpdateMachine::from_mock_value(initial_snapshot.get("update"), &fallback);
+        let mut machine = UpdateMachine::from_mock_value(initial_snapshot.get("update"), &fallback)
+            .with_channel(UpdateChannel::from_snapshot(initial_snapshot));
         if let Ok(preset) = std::env::var("SEAM_MOCK_UPDATE_STATE") {
             machine.apply_mock_preset(&preset);
         }
@@ -738,16 +873,14 @@ fn random_jitter_secs(max_inclusive: u64) -> u64 {
     sample % (max_inclusive + 1)
 }
 
-/// Configures the official `tauri-plugin-updater` plugin with Seam's strict upgrade-only
-/// comparator. Only compiled when `real-engine` is enabled.
+/// Configures the official `tauri-plugin-updater` plugin. The default comparator is the Stable
+/// rule; every updater Seam builds replaces it with the rule of the chosen channel
+/// (see `build_updater`). Only compiled when `real-engine` is enabled.
 #[cfg(feature = "real-engine")]
 pub fn build_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry, tauri_plugin_updater::Config> {
     tauri_plugin_updater::Builder::new()
         .default_version_comparator(|current, release| {
-            if current.pre.is_empty() && !release.version.pre.is_empty() {
-                return false;
-            }
-            release.version > current
+            channel_accepts(UpdateChannel::Stable, &current, &release.version)
         })
         .build()
 }
@@ -780,11 +913,25 @@ fn describe_updater_error(err: &tauri_plugin_updater::Error) -> String {
 }
 
 #[cfg(feature = "real-engine")]
-fn build_updater(app: &AppHandle, timeout: Duration) -> Reply<tauri_plugin_updater::Updater> {
+/// Builds an updater that reads one manifest and applies the rule of `channel`. The public key
+/// and `requireSignedVersion` come from `tauri.conf.json` and are the same for every channel.
+fn build_updater(
+    app: &AppHandle,
+    timeout: Duration,
+    channel: UpdateChannel,
+    endpoint: &str,
+) -> Reply<tauri_plugin_updater::Updater> {
     use tauri_plugin_updater::UpdaterExt;
 
+    let endpoint =
+        tauri::Url::parse(endpoint).map_err(|_| "Invalid update endpoint.".to_string())?;
     let builder = app
         .updater_builder()
+        .endpoints(vec![endpoint])
+        .map_err(|e| describe_updater_error(&e))?
+        .version_comparator(move |current, release| {
+            channel_accepts(channel, &current, &release.version)
+        })
         .timeout(timeout)
         // Enforce HTTPS on every request and every HTTP redirect hop.
         .configure_client(|client| client.https_only(true));
@@ -803,122 +950,116 @@ fn build_updater(app: &AppHandle, timeout: Duration) -> Reply<tauri_plugin_updat
     builder.build().map_err(|e| describe_updater_error(&e))
 }
 
+/// Records a failed check and returns what the caller should get: the error for a manual check,
+/// the unchanged snapshot for a background one.
 #[cfg(feature = "real-engine")]
-pub async fn run_check(app: &AppHandle, manual: bool) -> Reply<UpdateSnapshot> {
-    let should_run = {
+fn check_failed(app: &AppHandle, manual: bool, msg: String) -> Reply<UpdateSnapshot> {
+    {
         let ctrl = app.state::<UpdateController>();
         let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.installing {
-            false
-        } else {
-            inner.machine.begin_check(manual)?
-        }
-    };
-    if !should_run {
-        return current_update_snapshot(app);
+        inner.pending = None;
+        inner.machine.finish_check_error(manual, msg.clone());
     }
     crate::bridge::emit_snapshot(app);
-
-    let updater = match build_updater(app, CHECK_TIMEOUT) {
-        Ok(u) => u,
-        Err(msg) => {
-            let ctrl = app.state::<UpdateController>();
-            ctrl.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .machine
-                .finish_check_error(manual, msg.clone());
-            crate::bridge::emit_snapshot(app);
-            return if manual {
-                Err(msg)
-            } else {
-                current_update_snapshot(app)
-            };
-        }
-    };
-
-    let check_result = updater.check().await;
-
-    match check_result {
-        Ok(Some(update)) => {
-            if let Err(msg) = validate_download_url(update.download_url.as_str()) {
-                let ctrl = app.state::<UpdateController>();
-                ctrl.inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .machine
-                    .finish_check_error(manual, msg.clone());
-                crate::bridge::emit_snapshot(app);
-                return if manual {
-                    Err(msg)
-                } else {
-                    current_update_snapshot(app)
-                };
-            }
-            let version = update.version.clone();
-            let notes = update.body.clone();
-            let outcome = {
-                let ctrl = app.state::<UpdateController>();
-                let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-                match inner.machine.finish_check_available(version, notes) {
-                    Ok(()) => {
-                        if inner.machine.state() == UpdateState::Available {
-                            inner.pending = Some(update);
-                        } else {
-                            inner.pending = None;
-                        }
-                        Ok(())
-                    }
-                    Err(msg) => {
-                        inner.pending = None;
-                        inner.machine.finish_check_error(manual, msg.clone());
-                        Err(msg)
-                    }
-                }
-            };
-            crate::bridge::emit_snapshot(app);
-            if let Err(msg) = outcome {
-                return if manual {
-                    Err(msg)
-                } else {
-                    current_update_snapshot(app)
-                };
-            }
-            current_update_snapshot(app)
-        }
-        Ok(None) => {
-            {
-                let ctrl = app.state::<UpdateController>();
-                let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.machine.finish_check_up_to_date();
-                inner.pending = None;
-            }
-            crate::bridge::emit_snapshot(app);
-            current_update_snapshot(app)
-        }
-        Err(err) => {
-            let msg = describe_updater_error(&err);
-            {
-                let ctrl = app.state::<UpdateController>();
-                ctrl.inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .machine
-                    .finish_check_error(manual, msg.clone());
-            }
-            crate::bridge::emit_snapshot(app);
-            if manual {
-                Err(msg)
-            } else {
-                current_update_snapshot(app)
-            }
-        }
+    if manual {
+        Err(msg)
+    } else {
+        current_update_snapshot(app)
     }
 }
 
 #[cfg(feature = "real-engine")]
+pub async fn run_check(app: &AppHandle, manual: bool) -> Reply<UpdateSnapshot> {
+    let channel = {
+        let ctrl = app.state::<UpdateController>();
+        let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.installing || !inner.machine.begin_check(manual)? {
+            None
+        } else {
+            Some(inner.machine.channel())
+        }
+    };
+    let Some(channel) = channel else {
+        return current_update_snapshot(app);
+    };
+    crate::bridge::emit_snapshot(app);
+
+    // Every manifest of the channel is read on its own. One answer is enough: a manifest that is
+    // missing or unreachable only counts as a failure when no other manifest answered.
+    let mut found = Vec::new();
+    let mut answered = false;
+    let mut last_error = None;
+    for endpoint in channel.endpoints() {
+        let updater = match build_updater(app, CHECK_TIMEOUT, channel, endpoint) {
+            Ok(u) => u,
+            Err(msg) => {
+                last_error = Some(msg);
+                continue;
+            }
+        };
+        match updater.check().await {
+            Ok(Some(update)) => {
+                answered = true;
+                found.push(update);
+            }
+            Ok(None) => answered = true,
+            Err(err) => last_error = Some(describe_updater_error(&err)),
+        }
+    }
+
+    // The channel was switched while the manifests were being read: this answer belongs to the
+    // old channel. The switch already cleared the state, so leave everything alone.
+    if app
+        .state::<UpdateController>()
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .machine
+        .channel()
+        != channel
+    {
+        return current_update_snapshot(app);
+    }
+
+    let newest = newest_candidate(found.iter().map(|u| u.version.as_str()));
+    let Some(update) = newest.map(|i| found.swap_remove(i)) else {
+        if !answered {
+            let msg = last_error.unwrap_or_else(|| "Could not reach the update server.".into());
+            return check_failed(app, manual, msg);
+        }
+        {
+            let ctrl = app.state::<UpdateController>();
+            let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.machine.finish_check_up_to_date();
+            inner.pending = None;
+        }
+        crate::bridge::emit_snapshot(app);
+        return current_update_snapshot(app);
+    };
+
+    if let Err(msg) = validate_download_url(update.download_url.as_str()) {
+        return check_failed(app, manual, msg);
+    }
+    let version = update.version.clone();
+    let notes = update.body.clone();
+    let outcome = {
+        let ctrl = app.state::<UpdateController>();
+        let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = inner.machine.finish_check_available(version, notes);
+        inner.pending = (outcome.is_ok() && inner.machine.state() == UpdateState::Available)
+            .then_some(update);
+        outcome
+    };
+    if let Err(msg) = outcome {
+        return check_failed(app, manual, msg);
+    }
+    crate::bridge::emit_snapshot(app);
+    current_update_snapshot(app)
+}
+
+#[cfg(feature = "real-engine")]
 pub async fn run_install(app: &AppHandle) -> Reply<()> {
-    let mut update = {
+    let (mut update, channel) = {
         let ctrl = app.state::<UpdateController>();
         let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.installing {
@@ -933,13 +1074,13 @@ pub async fn run_install(app: &AppHandle) -> Reply<()> {
             return Err(msg);
         };
         inner.installing = true;
-        pending
+        (pending, inner.machine.channel())
     };
 
     // Re-verify upgrade monotonicity and HTTPS host before touching the network.
     if let Err(msg) = validate_download_url(update.download_url.as_str()).and_then(|()| {
         let cur = app.package_info().version.to_string();
-        if is_strictly_newer(&cur, &update.version)? {
+        if is_update_for_channel(channel, &cur, &update.version)? {
             Ok(())
         } else {
             Err("Refusing to install a version that is not newer than the current one.".into())
@@ -1049,14 +1190,14 @@ fn finish_install_error(app: &AppHandle, msg: String) {
 
 #[cfg(all(feature = "mock-engine", not(feature = "real-engine")))]
 pub async fn run_check(app: &AppHandle, manual: bool) -> Reply<UpdateSnapshot> {
-    let should_run = {
+    let channel = {
         let ctrl = app.state::<UpdateController>();
         let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.machine.begin_check(manual)?
+        if !inner.machine.begin_check(manual)? {
+            return current_update_snapshot(app);
+        }
+        inner.machine.channel()
     };
-    if !should_run {
-        return current_update_snapshot(app);
-    }
     crate::bridge::emit_snapshot(app);
 
     tokio::time::sleep(Duration::from_millis(450)).await;
@@ -1064,7 +1205,12 @@ pub async fn run_check(app: &AppHandle, manual: bool) -> Reply<UpdateSnapshot> {
     {
         let ctrl = app.state::<UpdateController>();
         let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let next_version = next_mock_patch_version(inner.machine.current());
+        if inner.machine.channel() != channel {
+            drop(inner);
+            return current_update_snapshot(app);
+        }
+        // The fake server has a beta of the next version for Beta, the next version for Stable.
+        let next_version = next_mock_version(inner.machine.current(), channel);
         let _ = inner.machine.finish_check_available(
             next_version,
             Some(
@@ -1132,10 +1278,19 @@ pub async fn run_install(app: &AppHandle) -> Reply<()> {
 
 #[cfg(any(test, all(feature = "mock-engine", not(feature = "real-engine"))))]
 fn next_mock_patch_version(current: &str) -> String {
+    next_mock_version(current, UpdateChannel::Stable)
+}
+
+/// The version the fake update server offers: the next patch on Stable, its first beta on Beta.
+#[cfg(any(test, all(feature = "mock-engine", not(feature = "real-engine"))))]
+fn next_mock_version(current: &str, channel: UpdateChannel) -> String {
     match Version::parse(current.trim_start_matches('v')) {
         Ok(mut v) => {
             v.patch += 1;
-            v.pre = semver::Prerelease::EMPTY;
+            v.pre = match channel {
+                UpdateChannel::Stable => semver::Prerelease::EMPTY,
+                UpdateChannel::Beta => semver::Prerelease::new("beta.1").expect("valid pre-release"),
+            };
             v.build = semver::BuildMetadata::EMPTY;
             v.to_string()
         }
@@ -1159,6 +1314,40 @@ pub async fn install_update(app: AppHandle) -> Reply<()> {
     run_install(&app).await
 }
 
+/// Saves this computer's update channel (`"stable"` or `"beta"`) and drops whatever the old
+/// channel had on offer. The UI asks for a check afterwards. Nothing is downloaded or installed
+/// here, and a version that is already installed is never replaced by an older one.
+#[tauri::command]
+pub async fn set_update_channel(channel: String, app: AppHandle) -> Reply<()> {
+    let channel = match channel.as_str() {
+        "stable" => UpdateChannel::Stable,
+        "beta" => UpdateChannel::Beta,
+        other => return Err(format!("Unknown update channel: {other}")),
+    };
+    {
+        let ctrl = app.state::<UpdateController>();
+        let inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "real-engine")]
+        if inner.installing {
+            return Err("An update is being installed. Change the channel after it finishes.".into());
+        }
+        inner.machine.can_switch_channel()?;
+    }
+    crate::bridge::save_update_channel(&app, channel.as_setting()).await?;
+    {
+        let ctrl = app.state::<UpdateController>();
+        let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.machine.switch_channel(channel)? {
+            #[cfg(feature = "real-engine")]
+            {
+                inner.pending = None;
+            }
+        }
+    }
+    crate::bridge::emit_snapshot(&app);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1177,25 +1366,204 @@ mod tests {
     }
 
     #[test]
-    fn version_comparison_refuses_downgrades_equal_and_prereleases_on_stable() {
-        assert!(is_strictly_newer("0.8.0", "0.8.1").unwrap());
-        assert!(is_strictly_newer("0.8.0", "v0.9.0").unwrap());
-        assert!(is_strictly_newer("0.8.9", "0.10.0").unwrap());
-        assert!(is_strictly_newer("0.8.0", "1.0.0").unwrap());
+    fn version_rule_refuses_downgrades_and_equal_versions_on_both_channels() {
+        for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+            let newer = |cur: &str, cand: &str| is_update_for_channel(channel, cur, cand);
+            assert!(newer("0.8.0", "0.8.1").unwrap());
+            assert!(newer("0.8.0", "v0.9.0").unwrap());
+            assert!(newer("0.8.9", "0.10.0").unwrap());
+            assert!(newer("0.8.0", "1.0.0").unwrap());
 
-        // Equal and older versions are strictly refused.
-        assert!(!is_strictly_newer("0.8.0", "0.8.0").unwrap());
-        assert!(!is_strictly_newer("0.8.1", "0.8.0").unwrap());
-        assert!(!is_strictly_newer("1.0.0", "0.9.9").unwrap());
+            // Equal and older versions are refused.
+            assert!(!newer("0.8.0", "0.8.0").unwrap());
+            assert!(!newer("0.8.1", "0.8.0").unwrap());
+            assert!(!newer("1.0.0", "0.9.9").unwrap());
 
-        // Stable installs refuse pre-releases; pre-release installs may upgrade to newer pre-releases or stable.
-        assert!(!is_strictly_newer("0.8.0", "0.8.1-beta.1").unwrap());
-        assert!(is_strictly_newer("0.8.1-beta.1", "0.8.1-beta.2").unwrap());
-        assert!(is_strictly_newer("0.8.1-beta.1", "0.8.1").unwrap());
+            // A beta build is offered its final version, and never the release before it.
+            assert!(newer("0.8.4-beta.2", "0.8.4").unwrap());
+            assert!(!newer("0.8.4-beta.2", "0.8.3").unwrap());
+            assert!(!newer("0.8.4-beta.2", "0.8.4-beta.2").unwrap());
+            assert!(!newer("0.8.4-beta.2", "0.8.4-beta.1").unwrap());
 
-        // Malformed versions fail explicitly.
-        assert!(is_strictly_newer("0.8.0", "not-a-version").is_err());
-        assert!(is_strictly_newer("bad", "0.8.1").is_err());
+            // Malformed versions fail explicitly.
+            assert!(newer("0.8.0", "not-a-version").is_err());
+            assert!(newer("bad", "0.8.1").is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_beta_channel_is_offered_pre_releases() {
+        let stable = |cur: &str, cand: &str| {
+            is_update_for_channel(UpdateChannel::Stable, cur, cand).unwrap()
+        };
+        let beta =
+            |cur: &str, cand: &str| is_update_for_channel(UpdateChannel::Beta, cur, cand).unwrap();
+
+        assert!(!stable("0.8.3", "0.8.4-beta.1"));
+        assert!(beta("0.8.3", "0.8.4-beta.1"));
+
+        // Back on Stable with a beta installed: no newer beta, only a higher stable version.
+        assert!(!stable("0.8.4-beta.1", "0.8.4-beta.2"));
+        assert!(beta("0.8.4-beta.1", "0.8.4-beta.2"));
+        assert!(stable("0.8.4-beta.1", "0.8.4"));
+        assert!(!stable("0.8.4-beta.1", "0.8.3"));
+
+        // Beta numbers compare as numbers, not as text.
+        assert!(beta("0.8.4-beta.9", "0.8.4-beta.10"));
+        assert!(!beta("0.8.4-beta.10", "0.8.4-beta.9"));
+        // The next version's beta is above this version's release.
+        assert!(beta("0.8.4", "0.8.5-beta.1"));
+        assert!(!beta("0.8.5", "0.8.5-beta.3"));
+    }
+
+    #[test]
+    fn channel_setting_is_stable_unless_it_says_beta() {
+        assert_eq!(UpdateChannel::default(), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::from_setting(None), UpdateChannel::Stable);
+        for unknown in ["", "stable", "Beta", "BETA", " beta", "nightly", "alpha"] {
+            assert_eq!(UpdateChannel::from_setting(Some(unknown)), UpdateChannel::Stable, "{unknown:?}");
+        }
+        assert_eq!(UpdateChannel::from_setting(Some("beta")), UpdateChannel::Beta);
+
+        // What is saved is what is read back.
+        for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+            assert_eq!(UpdateChannel::from_setting(Some(channel.as_setting())), channel);
+            assert_eq!(json!(channel), json!(channel.as_setting()));
+        }
+
+        // A snapshot from a version without the setting, or with a damaged one, is Stable.
+        assert_eq!(UpdateChannel::from_snapshot(&json!({})), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::from_snapshot(&json!({ "options": {} })), UpdateChannel::Stable);
+        assert_eq!(
+            UpdateChannel::from_snapshot(&json!({ "options": { "updateChannel": 1 } })),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            UpdateChannel::from_snapshot(&json!({ "options": { "updateChannel": "beta" } })),
+            UpdateChannel::Beta
+        );
+    }
+
+    #[test]
+    fn each_channel_reads_its_own_manifests() {
+        // Stable reads exactly what 0.8.0 to 0.8.3 read: the latest released version.
+        assert_eq!(UpdateChannel::Stable.endpoints(), [STABLE_ENDPOINT]);
+        // Beta reads the beta manifest and the stable one, so it is never behind Stable.
+        assert_eq!(UpdateChannel::Beta.endpoints(), [BETA_ENDPOINT, STABLE_ENDPOINT]);
+
+        for endpoint in UpdateChannel::Beta.endpoints() {
+            let url = tauri::Url::parse(endpoint).unwrap();
+            assert_eq!(url.scheme(), "https");
+            assert_eq!(url.host_str(), Some("github.com"));
+            assert!(url.path().starts_with("/zrscom/Seam/releases/"));
+            assert!(url.query().is_none(), "no per-device parameters");
+        }
+        assert!(STABLE_ENDPOINT.ends_with("/releases/latest/download/latest.json"));
+        assert!(BETA_ENDPOINT.ends_with("/releases/download/update-channel/beta.json"));
+    }
+
+    #[test]
+    fn the_highest_version_among_the_manifests_wins() {
+        assert_eq!(newest_candidate([]), None);
+        assert_eq!(newest_candidate(["0.8.5-beta.1"]), Some(0));
+        // A beta of the next version beats the current release.
+        assert_eq!(newest_candidate(["0.8.5-beta.1", "0.8.4"]), Some(0));
+        // A release beats its own betas: a stale beta manifest cannot hold Beta users back.
+        assert_eq!(newest_candidate(["0.8.4-beta.3", "0.8.4"]), Some(1));
+        assert_eq!(newest_candidate(["0.8.4-beta.9", "0.8.4-beta.10"]), Some(1));
+        // The same version in both manifests: the first one.
+        assert_eq!(newest_candidate(["0.8.4", "v0.8.4"]), Some(0));
+        // Unreadable versions are never picked.
+        assert_eq!(newest_candidate(["latest", "0.8.4"]), Some(1));
+        assert_eq!(newest_candidate(["latest"]), None);
+    }
+
+    #[test]
+    fn switching_the_channel_drops_what_the_old_channel_offered() {
+        let base = json!({ "space": null });
+        let mut m = UpdateMachine::new("0.8.4", true);
+        assert_eq!(m.channel(), UpdateChannel::Stable);
+        assert_eq!(m.snapshot(&base).channel, UpdateChannel::Stable);
+        assert!(!m.snapshot(&base).prerelease);
+
+        // On Stable a beta is not an update at all.
+        assert_eq!(m.begin_check(true), Ok(true));
+        m.finish_check_available("0.8.5-beta.1".into(), None).unwrap();
+        assert_eq!(m.state(), UpdateState::Idle);
+        assert_eq!(m.available(), None);
+
+        // On Beta it is.
+        assert_eq!(m.switch_channel(UpdateChannel::Beta), Ok(true));
+        assert_eq!(m.switch_channel(UpdateChannel::Beta), Ok(false));
+        assert_eq!(m.snapshot(&base).channel, UpdateChannel::Beta);
+        assert_eq!(m.begin_check(true), Ok(true));
+        m.finish_check_available("0.8.5-beta.1".into(), Some("Test build".into()))
+            .unwrap();
+        assert_eq!(m.state(), UpdateState::Available);
+
+        // Going back to Stable withdraws the offer, and it cannot be installed any more.
+        assert_eq!(m.switch_channel(UpdateChannel::Stable), Ok(true));
+        assert_eq!(m.state(), UpdateState::Idle);
+        assert_eq!(m.available(), None);
+        assert!(m.begin_download().is_err());
+
+        // A check that was running when the channel changed is forgotten as well.
+        assert_eq!(m.begin_check(true), Ok(true));
+        assert_eq!(m.state(), UpdateState::Checking);
+        assert_eq!(m.switch_channel(UpdateChannel::Beta), Ok(true));
+        assert_eq!(m.state(), UpdateState::Idle);
+
+        // Not while an update is being downloaded or waits for its restart.
+        assert_eq!(m.begin_check(true), Ok(true));
+        m.finish_check_available("0.8.5-beta.1".into(), None).unwrap();
+        m.begin_download().unwrap();
+        assert!(m.switch_channel(UpdateChannel::Stable).is_err());
+        assert_eq!(m.channel(), UpdateChannel::Beta);
+        m.record_download_progress(10, Some(10));
+        m.mark_ready();
+        assert!(m.switch_channel(UpdateChannel::Stable).is_err());
+        assert_eq!(m.available(), Some("0.8.5-beta.1"));
+        // Choosing the channel that is already set is always fine.
+        assert_eq!(m.switch_channel(UpdateChannel::Beta), Ok(false));
+    }
+
+    #[test]
+    fn a_beta_build_on_stable_waits_for_a_higher_stable_version() {
+        let base = json!({ "space": null });
+        let mut m = UpdateMachine::new("0.8.5-beta.2", true);
+        assert!(m.snapshot(&base).prerelease);
+        assert_eq!(m.channel(), UpdateChannel::Stable);
+
+        // The newest stable version is older than the installed beta: nothing is offered.
+        assert_eq!(m.begin_check(true), Ok(true));
+        m.finish_check_available("0.8.4".into(), None).unwrap();
+        assert_eq!(m.state(), UpdateState::Idle);
+        assert_eq!(m.available(), None);
+
+        // A newer beta is not offered on Stable either.
+        assert_eq!(m.begin_check(true), Ok(true));
+        m.finish_check_available("0.8.5-beta.3".into(), None).unwrap();
+        assert_eq!(m.available(), None);
+
+        // The final version is.
+        assert_eq!(m.begin_check(true), Ok(true));
+        m.finish_check_available("0.8.5".into(), None).unwrap();
+        assert_eq!(m.state(), UpdateState::Available);
+        assert_eq!(m.available(), Some("0.8.5"));
+    }
+
+    #[test]
+    fn mock_update_server_offers_a_beta_only_on_the_beta_channel() {
+        assert_eq!(next_mock_version("0.8.4", UpdateChannel::Stable), "0.8.5");
+        assert_eq!(next_mock_version("0.8.4", UpdateChannel::Beta), "0.8.5-beta.1");
+        assert!(is_prerelease("0.8.5-beta.1"));
+        assert!(is_prerelease("v0.8.5-beta.1"));
+        assert!(!is_prerelease("0.8.5"));
+        assert!(!is_prerelease("not-a-version"));
+        for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+            let offered = next_mock_version("0.8.4", channel);
+            assert!(is_update_for_channel(channel, "0.8.4", &offered).unwrap());
+        }
     }
 
     #[test]
@@ -1490,10 +1858,29 @@ mod tests {
         let updater = &conf["plugins"]["updater"];
         assert_eq!(
             updater["endpoints"],
-            json!([UPDATE_ENDPOINT]),
+            json!([STABLE_ENDPOINT]),
             "updater endpoint must point to the public repository latest.json"
         );
+        // One key and one signature rule for every channel: nothing channel-specific is in the
+        // config, and the runtime only replaces the endpoint and the version comparator.
         assert_eq!(updater["requireSignedVersion"], json!(true));
+        assert!(is_pubkey_configured(updater["pubkey"].as_str().unwrap()));
+        for unsafe_key in [
+            "dangerousInsecureTransportProtocol",
+            "dangerousAcceptInvalidCerts",
+            "dangerousAcceptInvalidHostnames",
+        ] {
+            assert!(updater.get(unsafe_key).is_none(), "{unsafe_key} must stay unset");
+        }
+        // The version in the config must be one the release workflow accepts:
+        // `X.Y.Z` or `X.Y.Z-beta.N`.
+        let version = Version::parse(conf["version"].as_str().unwrap()).expect("valid SemVer");
+        assert!(version.build.is_empty());
+        if !version.pre.is_empty() {
+            let pre = version.pre.as_str();
+            let number = pre.strip_prefix("beta.").expect("pre-release must be beta.N");
+            assert!(number.parse::<u32>().is_ok_and(|n| n > 0), "pre-release must be beta.N");
+        }
         assert_eq!(updater["windows"]["installMode"], json!("passive"));
         assert_eq!(conf["bundle"]["windows"]["nsis"]["installMode"], json!("currentUser"));
 
@@ -1503,7 +1890,10 @@ mod tests {
             .expect("mock-space.json update block matches UpdateSnapshot contract");
         assert!(update_snap.configured);
         assert_eq!(update_snap.state, UpdateState::Available);
-        assert!(is_strictly_newer(
+        assert_eq!(update_snap.channel, UpdateChannel::Stable);
+        assert!(!update_snap.prerelease);
+        assert!(is_update_for_channel(
+            UpdateChannel::Stable,
             &update_snap.current,
             update_snap.available.as_deref().unwrap()
         )
@@ -1525,6 +1915,7 @@ mod tests {
             ("error", UpdateState::Error),
             ("check-error", UpdateState::Error),
             ("updated", UpdateState::Idle),
+            ("beta-build", UpdateState::Idle),
             ("unconfigured", UpdateState::Idle),
         ] {
             m.apply_mock_preset(preset);
@@ -1538,6 +1929,9 @@ mod tests {
             }
             if preset == "updated" {
                 assert!(m.has_updated_notice());
+            }
+            if preset == "beta-build" {
+                assert!(snap.prerelease);
             }
             if preset == "unconfigured" {
                 assert!(!snap.configured);

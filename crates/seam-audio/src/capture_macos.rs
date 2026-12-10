@@ -7,7 +7,7 @@
 //! Requires the "System Audio Recording Only" TCC permission (`NSAudioCaptureUsageDescription` in
 //! `Info.plist`). Permission denial is detected and reported as [`AudioError::PermissionNeeded`].
 
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 use std::process::Command;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -129,8 +129,8 @@ type CreateProcessTapFn = unsafe extern "C" fn(
 type DestroyProcessTapFn = unsafe extern "C" fn(in_tap_id: AudioObjectID) -> OSStatus;
 
 unsafe fn resolve_process_tap_fns() -> Option<(CreateProcessTapFn, DestroyProcessTapFn)> {
-    let create_sym = CStr::from_bytes_with_nul(b"AudioHardwareCreateProcessTap\0").ok()?;
-    let destroy_sym = CStr::from_bytes_with_nul(b"AudioHardwareDestroyProcessTap\0").ok()?;
+    let create_sym = c"AudioHardwareCreateProcessTap";
+    let destroy_sym = c"AudioHardwareDestroyProcessTap";
     let create_ptr = libc::dlsym(libc::RTLD_DEFAULT, create_sym.as_ptr());
     let destroy_ptr = libc::dlsym(libc::RTLD_DEFAULT, destroy_sym.as_ptr());
     if create_ptr.is_null() || destroy_ptr.is_null() {
@@ -211,9 +211,9 @@ unsafe extern "C" fn io_proc_callback(
             l
         };
         st.interleaved.reserve(frames * 2);
-        for i in 0..frames {
-            st.interleaved.push(l[i]);
-            st.interleaved.push(r.get(i).copied().unwrap_or(l[i]));
+        for (i, left) in l.iter().copied().enumerate().take(frames) {
+            st.interleaved.push(left);
+            st.interleaved.push(r.get(i).copied().unwrap_or(left));
         }
     }
 
@@ -352,7 +352,7 @@ fn query_device_sample_rate(device_id: AudioDeviceID) -> Option<u32> {
             (&mut rate as *mut f64).cast(),
         )
     };
-    if status == 0 && rate.is_finite() && rate >= 8_000.0 && rate <= 384_000.0 {
+    if status == 0 && rate.is_finite() && (8_000.0..=384_000.0).contains(&rate) {
         Some(rate.round() as u32)
     } else {
         None

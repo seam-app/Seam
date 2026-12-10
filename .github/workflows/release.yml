@@ -4,6 +4,14 @@ name: Release
 # signs updater artifacts with the Tauri signing key, signs macOS with the persistent
 # self-signed certificate, generates latest.json, and publishes a GitHub release in this repository.
 #
+# Two kinds of tag:
+#   vX.Y.Z          a stable release: published as "latest", as before.
+#   vX.Y.Z-beta.N   a beta: the same signed artifacts, published as a pre-release, never "latest".
+# Stable installations read releases/latest/download/latest.json, which GitHub never points at a
+# pre-release. Installations on the Beta channel also read beta.json, the one asset of the fixed
+# "update-channel" release. Every release of either kind replaces it, unless it already announces
+# a newer version.
+#
 # Required repository secrets:
 #   TAURI_SIGNING_PRIVATE_KEY          - Tauri updater minisign private key
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD - Password for the Tauri private key (empty string if none)
@@ -46,6 +54,7 @@ jobs:
     outputs:
       tag: ${{ steps.validate.outputs.tag }}
       version: ${{ steps.validate.outputs.version }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
       notes: ${{ steps.notes.outputs.notes }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -98,8 +107,14 @@ jobs:
             exit 1
           fi
 
-          if ! printf '%s' "$TAURI_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "::error::Version '$TAURI_VER' is not valid SemVer"
+          # Only X.Y.Z and X.Y.Z-beta.N: the app and scripts/release-version-compare.py order
+          # exactly these, and a numeric beta number keeps beta.9 below beta.10.
+          if printf '%s' "$TAURI_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            PRERELEASE=false
+          elif printf '%s' "$TAURI_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*$'; then
+            PRERELEASE=true
+          else
+            echo "::error::Version '$TAURI_VER' must be X.Y.Z or X.Y.Z-beta.N"
             exit 1
           fi
 
@@ -130,6 +145,7 @@ jobs:
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$TAURI_VER" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Extract release notes from CHANGELOG.md
         id: notes
@@ -137,13 +153,21 @@ jobs:
           VERSION: ${{ steps.validate.outputs.version }}
         run: |
           set -euo pipefail
-          NOTES=""
-          if [ -f CHANGELOG.md ]; then
-            NOTES="$(awk -v ver="$VERSION" '
+          # A beta uses its own "## X.Y.Z-beta.N" section when there is one, otherwise the
+          # section of the version it leads to ("## X.Y.Z ...").
+          notes_for() {
+            awk -v ver="$1" '
               $0 ~ "^## \\[?" ver "\\]?([[:space:]]|$)" { found=1; next }
               found && /^## / { exit }
               found { print }
-            ' CHANGELOG.md | sed '/./,$!d')"
+            ' CHANGELOG.md | sed '/./,$!d'
+          }
+          NOTES=""
+          if [ -f CHANGELOG.md ]; then
+            NOTES="$(notes_for "$VERSION")"
+            if [ -z "$NOTES" ] && [ "${VERSION%%-*}" != "$VERSION" ]; then
+              NOTES="$(notes_for "${VERSION%%-*}")"
+            fi
           fi
           if [ -z "$NOTES" ]; then
             NOTES="Seam v${VERSION}"
@@ -282,7 +306,22 @@ jobs:
 
       - name: Build universal macOS app bundle once
         working-directory: app/src-tauri
-        run: cargo tauri build --target universal-apple-darwin --bundles app
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          case "$VERSION" in
+            *-*)
+              # CFBundleVersion has to be numeric, so a beta carries the X.Y.Z it leads to there.
+              # CFBundleShortVersionString and the app's own version keep the full X.Y.Z-beta.N.
+              CFG="$RUNNER_TEMP/bundle-version.json"
+              printf '{"bundle":{"macOS":{"bundleVersion":"%s"}}}' "${VERSION%%-*}" > "$CFG"
+              cargo tauri build --target universal-apple-darwin --bundles app --config "$CFG"
+              ;;
+            *)
+              cargo tauri build --target universal-apple-darwin --bundles app
+              ;;
+          esac
 
       - name: Sign Seam.app, pack updater tarball, and create DMG
         env:
@@ -304,6 +343,16 @@ jobs:
 
           # Verify Core Audio usage description is embedded.
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSAudioCaptureUsageDescription' "$APP_PATH/Contents/Info.plist")"
+
+          # Log the bundle versions. For a beta, CFBundleVersion must be the numeric X.Y.Z set in
+          # the build step. A stable build is not checked here, so that it builds exactly as before.
+          SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
+          BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
+          echo "CFBundleShortVersionString='$SHORT_VER' CFBundleVersion='$BUNDLE_VER'"
+          if [ "${VERSION%%-*}" != "$VERSION" ] && [ "$BUNDLE_VER" != "${VERSION%%-*}" ]; then
+            echo "::error::Beta bundle has CFBundleVersion='$BUNDLE_VER', expected '${VERSION%%-*}'"
+            exit 1
+          fi
 
           # Sign with persistent self-signed certificate (no --timestamp: Apple TSA rejects self-signed certs).
           KEYCHAIN_PATH="$RUNNER_TEMP/seam-codesign.keychain-db"
@@ -360,7 +409,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # One publish at a time, so two releases cannot interleave their writes to beta.json.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     steps:
+      # Only for scripts/release-version-compare.py. Must come first: checkout empties the workspace.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
       - name: Download Windows artifacts
         uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
         with:
@@ -439,6 +498,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
           NOTES: ${{ needs.preflight.outputs.notes }}
         run: |
           set -euo pipefail
@@ -447,6 +507,16 @@ jobs:
           MAC_DMG="dist/Seam_${VERSION}_universal.dmg"
           MAC_TAR="dist/Seam_${VERSION}_universal.app.tar.gz"
           MAC_SIG="${MAC_TAR}.sig"
+
+          # A stable release becomes "latest", exactly as before. A beta is a pre-release and
+          # must never become "latest": releases/latest/download/latest.json is what every
+          # installation on the Stable channel reads.
+          if [ "$PRERELEASE" = "true" ]; then
+            PUBLISH_FLAGS=(--draft=false --prerelease --latest=false)
+            NOTES="$(printf 'Beta version for testing. Some things may work worse than in the latest release, or break. Seam offers it only to computers set to the Beta update channel.\n\n%s' "$NOTES")"
+          else
+            PUBLISH_FLAGS=(--draft=false --latest)
+          fi
 
           # Create as draft (or update existing release) and upload binaries BEFORE latest.json
           # so clients never observe a new latest.json pointing to an asset still uploading.
@@ -457,8 +527,7 @@ jobs:
             gh release edit "$TAG" --repo "$RELEASES_REPO" \
               --title "Seam ${TAG}" \
               --notes "$NOTES" \
-              --draft=false \
-              --latest
+              "${PUBLISH_FLAGS[@]}"
           else
             gh release create "$TAG" --repo "$RELEASES_REPO" \
               --draft \
@@ -467,6 +536,47 @@ jobs:
               "$WIN_FILE" "$WIN_SIG" "$MAC_DMG" "$MAC_TAR" "$MAC_SIG"
             gh release upload "$TAG" --repo "$RELEASES_REPO" --clobber dist/latest.json
             gh release edit "$TAG" --repo "$RELEASES_REPO" \
-              --draft=false \
-              --latest
+              "${PUBLISH_FLAGS[@]}"
           fi
+
+      # Runs only after the release above is public, so beta.json never points at a draft.
+      - name: Refresh the Beta channel manifest (beta.json)
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          CHANNEL_TAG="update-channel"
+          mkdir -p channel
+
+          # The fixed release that holds beta.json. It is a pre-release so it can never become
+          # "latest", and its tag does not start with "v", so it never starts this workflow.
+          CURRENT=""
+          if gh release view "$CHANNEL_TAG" --repo "$RELEASES_REPO" >/dev/null 2>&1; then
+            if gh release download "$CHANNEL_TAG" --repo "$RELEASES_REPO" \
+                 --pattern beta.json --dir channel --clobber 2>/dev/null; then
+              CURRENT="$(jq -r '.version // ""' channel/beta.json 2>/dev/null || true)"
+            fi
+          else
+            gh release create "$CHANNEL_TAG" --repo "$RELEASES_REPO" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --latest=false \
+              --title "Update channel manifests" \
+              --notes "Not a version of Seam. This entry holds beta.json, which Seam reads when its update channel is set to Beta. Download Seam from the latest release."
+          fi
+
+          # Never move the channel backwards: a fix for an older version must not hide a newer beta.
+          # The same version is written again, because a re-run produces new signatures.
+          if [ -n "$CURRENT" ]; then
+            ORDER="$(python3 scripts/release-version-compare.py "$VERSION" "$CURRENT")"
+            if [ "$ORDER" = "older" ]; then
+              echo "beta.json already announces $CURRENT; leaving it (this release is $VERSION)."
+              exit 0
+            fi
+          fi
+
+          cp dist/latest.json channel/beta.json
+          gh release upload "$CHANNEL_TAG" --repo "$RELEASES_REPO" --clobber channel/beta.json
+          echo "beta.json now announces $VERSION."

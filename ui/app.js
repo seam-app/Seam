@@ -605,7 +605,8 @@ function openModal(type, opener) {
   modalPassword.value = '';
   setPasswordVisibility(modalPassword,false);
   toggleModalPassword(type === 'password' && !!snapshot?.space?.hasPassword);
-  (type === 'create' ? modalName : modalPwOn() ? modalPassword : modalToggle).focus();
+  // The beta question opens on Cancel, so Enter or Space pressed by habit changes nothing.
+  (type === 'beta' ? $('#m-cancel') : type === 'create' ? modalName : modalPwOn() ? modalPassword : modalToggle).focus();
 }
 function closeModal(restoreFocus = true) {
   if (!win.hasAttribute('data-modal')) return;
@@ -622,15 +623,19 @@ modalToggle.onclick = () => {
 modalName.oninput = modalPassword.oninput = validateModal;
 $('#m-ok').onclick = async () => {
   if ($('#m-ok').disabled) return;
-  const create = win.dataset.modal === 'create';
+  const create = win.dataset.modal === 'create', beta = win.dataset.modal === 'beta';
   const password = modalPwOn() ? modalPassword.value : null;
   modalBusy = true;
   const controls = [...$('#modal').querySelectorAll('input,button')];
   controls.forEach(el => el.disabled = true);
   try {
-    await invoke(create ? 'create_space' : 'change_password',create ? {name:modalName.value.trim(),password} : {password});
-    hideSpacePassword();
-    closeModal(!create); await refresh();
+    // Only this confirmed click saves the Beta channel.
+    if (beta) { await applyChannel('beta'); closeModal(); }
+    else {
+      await invoke(create ? 'create_space' : 'change_password',create ? {name:modalName.value.trim(),password} : {password});
+      hideSpacePassword();
+      closeModal(!create); await refresh();
+    }
   } catch(e) { toast(String(e)); }
   finally { modalBusy = false; controls.forEach(el => el.disabled = false); validateModal(); }
 };

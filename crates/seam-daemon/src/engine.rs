@@ -60,6 +60,8 @@ use crate::types::{
 mod profiles;
 mod availability;
 mod motion_replay;
+#[cfg(test)]
+pub(crate) mod test_link;
 use availability::InputStatus;
 use seam_platform::InputBlock;
 use seam_proto::InputAvailability;
@@ -269,6 +271,9 @@ pub struct EngineStartOptions {
     /// Where the owner's Space password is kept for looking it up later. Default: memory only,
     /// so that tests and tools never write to the OS store. [`Engine::start`] uses the OS store.
     pub password_vault: PasswordVaultKind,
+    /// Test only: hold what arrives from the network the way a weak link would.
+    #[cfg(test)]
+    pub(crate) inbound_link: Option<test_link::LinkShape>,
 }
 
 impl Default for EngineStartOptions {
@@ -286,6 +291,8 @@ impl Default for EngineStartOptions {
             host_name: None,
             permission_poll_interval: DEFAULT_PERMISSION_POLL_INTERVAL,
             password_vault: PasswordVaultKind::Memory,
+            #[cfg(test)]
+            inbound_link: None,
         }
     }
 }
@@ -2472,6 +2479,11 @@ impl Engine {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_set_reverse_lunge_guard(&self, on: bool) {
+        self.shared.hot.lock().expect("hot lock").session.set_reverse_lunge_guard(on);
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_focus_epoch(&self) -> u64 {
         self.shared.hot.lock().expect("hot lock").session.focus().epoch
     }
@@ -2645,6 +2657,12 @@ impl Engine {
         // `seam-inject` queue!
         let clipboard = Arc::clone(&self.shared.clipboard);
         let inject_tx = self.shared.inject_tx.clone();
+        #[cfg(test)]
+        let inbound_link = self
+            .shared
+            .start_opts
+            .inbound_link
+            .map(|shape| test_link::InboundLink::spawn(shape, inject_tx.clone()));
         let (node, mut net_rx) = self
             .net_io
             .handle()
@@ -2663,11 +2681,23 @@ impl Engine {
                     }
                     NetInputEvent::Motion(motion) => {
                         clipboard.notify_input_activity();
-                        enqueue_inject(&inject_tx, InjectJob::Motion { from, motion, at: Instant::now() });
+                        let job = InjectJob::Motion { from, motion, at: Instant::now() };
+                        #[cfg(test)]
+                        if let Some(link) = &inbound_link {
+                            link.deliver(true, job);
+                            return;
+                        }
+                        enqueue_inject(&inject_tx, job);
                     }
                     NetInputEvent::Message(message) => {
                         if !matches!(message, Message::Availability { .. }) { clipboard.notify_input_activity(); }
-                        enqueue_inject(&inject_tx, InjectJob::Message { from, message });
+                        let job = InjectJob::Message { from, message };
+                        #[cfg(test)]
+                        if let Some(link) = &inbound_link {
+                            link.deliver(false, job);
+                            return;
+                        }
+                        enqueue_inject(&inject_tx, job);
                     }
                     NetInputEvent::ConnectionLost => {
                         enqueue_inject(&inject_tx, InjectJob::PeerConnectionLost { peer_id: from });

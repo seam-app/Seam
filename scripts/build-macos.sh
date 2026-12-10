@@ -49,16 +49,25 @@ fi
 
 # 4. Build Seam.app once
 cd "$REPO_ROOT/app/src-tauri"
+# CFBundleVersion has to be numeric, so a beta (X.Y.Z-beta.N) carries X.Y.Z there.
+BUNDLE_VERSION_CFG=""
+case "$VERSION" in
+  *-*)
+    BUNDLE_VERSION_CFG="$(mktemp -t seam-bundle-version).json"
+    printf '{"bundle":{"macOS":{"bundleVersion":"%s"}}}' "${VERSION%%-*}" > "$BUNDLE_VERSION_CFG"
+    ;;
+esac
 if [ "${1:-}" = "universal" ]; then
   ARCH_LABEL="universal"
   rustup target add aarch64-apple-darwin x86_64-apple-darwin
-  cargo tauri build --target universal-apple-darwin --bundles app
+  cargo tauri build --target universal-apple-darwin --bundles app ${BUNDLE_VERSION_CFG:+--config "$BUNDLE_VERSION_CFG"}
   OUT="$REPO_ROOT/target/universal-apple-darwin/release/bundle"
 else
   ARCH_LABEL="$(uname -m)"
-  cargo tauri build --bundles app
+  cargo tauri build --bundles app ${BUNDLE_VERSION_CFG:+--config "$BUNDLE_VERSION_CFG"}
   OUT="$REPO_ROOT/target/release/bundle"
 fi
+[ -z "$BUNDLE_VERSION_CFG" ] || rm -f "$BUNDLE_VERSION_CFG"
 
 APP_PATH="$OUT/macos/Seam.app"
 if [ ! -d "$APP_PATH" ]; then

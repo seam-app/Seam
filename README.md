@@ -61,6 +61,9 @@ curl -fsSL https://raw.githubusercontent.com/zrscom/Seam/main/scripts/install-ma
 
 All computers in a Space should run the same version. After the first install Seam updates itself.
 
+Want to try changes early? **Settings → Version → Update channel → Beta** gives that computer test versions before they are
+released. They may work worse or break, so choose it on every computer in the Space, at your own risk. Stable is the default.
+
 ### After installing
 
 **Windows.** When Windows Firewall asks, allow Seam on **private** networks.

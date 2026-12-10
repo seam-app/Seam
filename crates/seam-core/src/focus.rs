@@ -29,6 +29,10 @@ pub const FOCUS_TAKE_MOTION_WINDOW_MS: u64 = 200;
 /// moves inward by [`CROSSING_INWARD_CLEAR_PX`]. Prevents edge-seam ping-pong / oscillation.
 pub const CROSSING_REVERSE_COOLDOWN_MS: u64 = 150;
 
+/// A single device report this long, straight back towards the border the cursor has just
+/// crossed, is not a hand: see [`FocusSession::without_reverse_lunge`].
+pub const REVERSE_LUNGE_UNITS: f64 = 120.0;
+
 /// Inward movement distance (logical units away from the entry edge) that immediately clears the
 /// post-crossing reverse cooldown so deliberate quick returns remain responsive.
 pub const CROSSING_INWARD_CLEAR_PX: f64 = 8.0;
@@ -372,6 +376,10 @@ pub struct FocusSession {
     last_local_cursor: (u32, f64, f64),
     // Post-crossing reverse-bounce guard on the focus host.
     entry_guard: Option<EntryEdgeGuard>,
+    /// This host's own device has just taken the cursor across this edge and has not reported
+    /// since: when, and how far beyond the edge the crossing move reached.
+    own_crossing: Option<(Edge, u64, f64)>,
+    reverse_lunge_guard: bool,
     // Who granted this host the cursor, for which epoch and when. See `accepts_handoff_motion`.
     granted_by: Option<(HostId, u64, u64)>,
     // Per-epoch cumulative motion state while forwarding.
@@ -421,6 +429,8 @@ impl FocusSession {
             corner_deadzone: DEFAULT_CORNER_DEADZONE,
             last_local_cursor: (1, 100.0, 100.0),
             entry_guard: None,
+            own_crossing: None,
+            reverse_lunge_guard: true,
             granted_by: None,
             motion_seq: 0,
             cum_dx: 0.0,
@@ -935,12 +945,21 @@ impl FocusSession {
             // to the other side: without it every crossing costs the hand up to one whole event.
             let (rest_dx, rest_dy) =
                 blocked_remainder(previous, (display_id, local_x, local_y), dx, dy, edge);
+            self.own_crossing = Some((
+                edge,
+                now_ms,
+                match edge {
+                    Edge::Left | Edge::Right => rest_dx.abs(),
+                    Edge::Top | Edge::Bottom => rest_dy.abs(),
+                },
+            ));
             actions.extend(self.carry_handoff_motion(self.local_host, rest_dx, rest_dy));
             return (true, actions);
         }
 
         // Non-focus host (grabbed).
         if self.should_forward_while_grabbed() {
+            let (dx, dy) = self.without_reverse_lunge(dx, dy, now_ms);
             if dx == 0.0 && dy == 0.0 {
                 return (true, Vec::new());
             }
@@ -990,6 +1009,49 @@ impl FocusSession {
         }
 
         (true, Vec::new())
+    }
+
+    /// The last defence against a device report that is not hand motion right after this host's
+    /// own device took the cursor across a border, such as the displacement of the cursor park
+    /// that a platform backend failed to remove. Forwarded as it is, one such report walks the
+    /// cursor back out of the screen it has just entered and focus bounces home.
+    ///
+    /// Only the first report after the crossing is looked at, and only within
+    /// [`CROSSING_REVERSE_COOLDOWN_MS`]: if it goes back towards the border by
+    /// [`REVERSE_LUNGE_UNITS`] or more and further than the crossing move reached beyond it, it
+    /// loses that part. A hand cannot do this: it would have to turn round at full speed
+    /// between two reports. The motion along the border is kept.
+    fn without_reverse_lunge(&mut self, dx: f64, dy: f64, now_ms: u64) -> (f64, f64) {
+        if dx == 0.0 && dy == 0.0 {
+            return (dx, dy);
+        }
+        let Some((edge, at_ms, inward)) = self.own_crossing.take() else {
+            return (dx, dy);
+        };
+        if !self.reverse_lunge_guard
+            || now_ms.saturating_sub(at_ms) > CROSSING_REVERSE_COOLDOWN_MS
+        {
+            return (dx, dy);
+        }
+        let step = match edge {
+            Edge::Right => dx,
+            Edge::Left => -dx,
+            Edge::Bottom => dy,
+            Edge::Top => -dy,
+        };
+        if -step >= REVERSE_LUNGE_UNITS && -step > inward {
+            return match edge {
+                Edge::Left | Edge::Right => (0.0, dy),
+                Edge::Top | Edge::Bottom => (dx, 0.0),
+            };
+        }
+        (dx, dy)
+    }
+
+    /// Tests only: forward everything, as 0.8.3 did.
+    #[doc(hidden)]
+    pub fn set_reverse_lunge_guard(&mut self, on: bool) {
+        self.reverse_lunge_guard = on;
     }
 
     /// Forward travel made by `from`'s devices that the hand-off cut off to the new focus host, in
@@ -4445,5 +4507,67 @@ mod tests {
         assert!(rx.hold_early_motion(driver, motion(8, 1, 3.0, 0.0), 7, 400));
         assert_eq!(rx.take_early_motion(9, 401), vec![]);
         assert_eq!(rx.take_early_motion(8, 402), vec![]);
+    }
+
+    /// The 0.8.3 bounce at its last line of defence: the report after the park warp carries
+    /// the warp displacement, and the platform backend has not removed it.
+    #[test]
+    fn one_report_that_lunges_back_right_after_a_crossing_does_not_walk_the_cursor_home() {
+        let a = h(1);
+        let b = h(2);
+        let layout = Layout::new(1, a, vec![p(a, 1, 0, 0, 800, 600), p(b, 2, 800, 0, 800, 600)]);
+        let online = |peer: HostId| peer == b;
+        let sent = |actions: &[FocusAction]| {
+            actions.iter().rev().find_map(|act| match act {
+                FocusAction::SendMotion { motion, .. }
+                | FocusAction::SendTcp { message: Message::Motion(motion), .. } => {
+                    Some((motion.cum_dx, motion.cum_dy))
+                }
+                _ => None,
+            })
+        };
+        // A 300-unit report takes the cursor from x = 650 across the right border at 799.
+        let cross = |guard: bool| {
+            let mut sa = FocusSession::new(a, Os::MacOs);
+            let _ = sa.enter_space_as_creator();
+            sa.set_reverse_lunge_guard(guard);
+            sa.set_last_local_cursor(1, 650.0, 300.0);
+            let (suppress, actions) =
+                sa.on_local_move_at(&layout, Some(1), 799.0, 300.0, 300.0, 0.0, 1000, online);
+            assert!(suppress && sa.is_grabbed());
+            assert_eq!(sent(&actions), Some((151.0, 0.0)), "the rest of the crossing move");
+            sa
+        };
+        // Parked at x = 400: the next report is the jump from 799 plus 150 units of hand.
+        let lunge = (400.0 - 799.0) + 150.0;
+
+        let mut old = cross(false);
+        let (_, actions) = old.on_local_move_at(&layout, None, 400.0, 300.0, lunge, 2.0, 1008, online);
+        assert_eq!(sent(&actions), Some((-98.0, 2.0)), "0.8.3: back out through the border");
+
+        let mut sa = cross(true);
+        let (suppress, actions) =
+            sa.on_local_move_at(&layout, None, 400.0, 300.0, lunge, 2.0, 1008, online);
+        assert!(suppress);
+        assert_eq!(sent(&actions), Some((151.0, 2.0)), "the way back is cut, the rest stays");
+        // Once per crossing: whatever follows is the hand's.
+        let (_, actions) = sa.on_local_move_at(&layout, None, 400.0, 300.0, 150.0, 0.0, 1016, online);
+        assert_eq!(sent(&actions), Some((301.0, 2.0)));
+        let (_, actions) = sa.on_local_move_at(&layout, None, 400.0, 300.0, -400.0, 0.0, 1024, online);
+        assert_eq!(sent(&actions), Some((-99.0, 2.0)));
+
+        // A hand that turns round is not touched: a small report, or not the first one.
+        let mut sa = cross(true);
+        let (_, actions) = sa.on_local_move_at(&layout, None, 400.0, 300.0, -100.0, 0.0, 1008, online);
+        assert_eq!(sent(&actions), Some((51.0, 0.0)));
+        let mut sa = cross(true);
+        let _ = sa.on_local_move_at(&layout, None, 400.0, 300.0, 200.0, 0.0, 1008, online);
+        let (_, actions) = sa.on_local_move_at(&layout, None, 400.0, 300.0, -340.0, 0.0, 1016, online);
+        assert_eq!(sent(&actions), Some((11.0, 0.0)));
+        // Nor anything after the cooldown.
+        let mut sa = cross(true);
+        let late = 1000 + CROSSING_REVERSE_COOLDOWN_MS + 1;
+        let (_, actions) = sa.on_local_move_at(&layout, None, 400.0, 300.0, lunge, 0.0, late, online);
+        assert_eq!(sent(&actions), Some((-98.0, 0.0)));
     }
 }

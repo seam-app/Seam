@@ -359,7 +359,8 @@ fn main() {
             bridge::request_audio_permission,
             bridge::restart_audio,
             updater::check_update,
-            updater::install_update
+            updater::install_update,
+            updater::set_update_channel
         ])
         .build(tauri::generate_context!())
         .expect("could not build Seam")

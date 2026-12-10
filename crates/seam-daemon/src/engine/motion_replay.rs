@@ -13,8 +13,9 @@
 //! and coming back for about as long), catching up after each one only alternates freezes and
 //! sweeps. From the third stall of 50 ms or more in a row the queue stops catching up: every bunch is
 //! released over the time its stall lasted and the motion that follows keeps its own spacing
-//! behind it. The pointer then moves evenly, as late as the longest stall, still at most
-//! [`MAX_DELAY`], until the stalls stop for [`EPISODE_QUIET`] and the queue catches up as usual.
+//! behind it. The pointer then moves evenly, as late as the longest stall but at most
+//! [`STEADY_DELAY`]: a stall longer than that shows as a freeze of the difference. This lasts
+//! until the stalls stop for [`EPISODE_QUIET`] and the queue catches up as usual.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -59,12 +60,25 @@ pub(crate) fn speed_from_env() -> Option<u32> {
     }
 }
 
-/// `SEAM_MOTION_STEADY=off` keeps catching up after every stall, as 0.8.2 did.
-pub(crate) fn steady_from_env() -> bool {
-    !matches!(
-        std::env::var("SEAM_MOTION_STEADY").ok().as_deref(),
-        Some("off" | "0")
-    )
+/// How late the pointer may run while recurring stalls are played out evenly. 0.8.3 used
+/// [`MAX_DELAY`] (80 ms); the owner asked for less delay on hardware. Stalls longer than this
+/// show as a short freeze again, so it is the trade between delay and evenness.
+pub(crate) const STEADY_DELAY: Duration = Duration::from_millis(60);
+
+/// `SEAM_MOTION_STEADY=off` keeps catching up after every stall, as 0.8.2 did. A number from 20
+/// to 80 sets the delay limit of the even playout in milliseconds, for experiments.
+pub(crate) fn steady_from_env() -> Option<Duration> {
+    match std::env::var("SEAM_MOTION_STEADY").ok().as_deref() {
+        Some("off" | "0") => None,
+        Some(value) => Some(
+            value
+                .parse()
+                .ok()
+                .filter(|ms| (20..=80).contains(ms))
+                .map_or(STEADY_DELAY, Duration::from_millis),
+        ),
+        None => Some(STEADY_DELAY),
+    }
 }
 
 /// The bunch that is arriving: where its replay starts and ends, and its packets so far.
@@ -77,8 +91,8 @@ struct Bunch {
 
 pub(crate) struct MotionReplay {
     speed: Option<u32>,
-    /// Whether recurring stalls switch from catching up to even, late playout.
-    steady: bool,
+    /// The delay limit of the even, late playout that recurring stalls switch to, if enabled.
+    steady: Option<Duration>,
     /// The delivery gap of a stall whose bunch has not begun yet.
     stall_gap: Option<Duration>,
     /// Stalls in a row and when the latest one ended.
@@ -100,7 +114,7 @@ impl MotionReplay {
     pub(crate) fn new(speed: Option<u32>) -> Self {
         Self {
             speed,
-            steady: true,
+            steady: Some(STEADY_DELAY),
             stall_gap: None,
             stalls: 0,
             last_stall: None,
@@ -115,7 +129,7 @@ impl MotionReplay {
         }
     }
 
-    pub(crate) fn steady(mut self, steady: bool) -> Self {
+    pub(crate) fn steady(mut self, steady: Option<Duration>) -> Self {
         self.steady = steady;
         self
     }
@@ -150,7 +164,8 @@ impl MotionReplay {
             self.stalls = if linked { self.stalls + 1 } else { 1 };
             self.last_stall = Some(at);
         }
-        let episode = self.steady
+        let steady_delay = self.steady.unwrap_or(MAX_DELAY).min(MAX_DELAY);
+        let episode = self.steady.is_some()
             && self.stalls >= EPISODE_STALLS
             && self
                 .last_stall
@@ -179,7 +194,7 @@ impl MotionReplay {
                     let bunch = self.bunch.get_or_insert(Bunch {
                         start: tail,
                         end: (tail + stall.unwrap_or(self.natural))
-                            .min(at + MAX_DELAY)
+                            .min(at + steady_delay)
                             .max(tail),
                         packets: 0,
                     });
@@ -195,7 +210,7 @@ impl MotionReplay {
                 } else {
                     // Motion behind the queue keeps the spacing it arrived with.
                     let spacing = gap.filter(|gap| *gap < STALL_GAP).unwrap_or(self.natural);
-                    release = (tail + spacing).min(at + MAX_DELAY).max(at);
+                    release = (tail + spacing).min(at + steady_delay).max(at);
                 }
             } else if let Some(prev) = self.last_release {
                 let mut spacing = (self.natural / speed).clamp(MIN_SPACING, MAX_SPACING);
@@ -410,12 +425,13 @@ mod tests {
         let third_stall_over = 300_000 + 2 * 135_000 + 80_000;
         let episode_over = 300_000 + 10 * 135_000;
 
-        let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(false);
+        let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(None);
         let before = run(&mut catch_up, start, &arrivals);
         // Catching up after every stall: the pointer stands still for most of each stall.
         assert!(longest_pause(&before, third_stall_over) >= 70_000);
 
-        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        // A delay limit as long as the stalls hides them completely.
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED)).steady(Some(MAX_DELAY));
         let released = run(&mut replay, start, &arrivals);
         // The first two stalls are handled as before.
         let early = arrivals.iter().take_while(|at| **at < third_stall_over).count();
@@ -426,6 +442,19 @@ mod tests {
         assert!(released.windows(2).all(|w| w[0] <= w[1]), "order kept");
         let delay: Vec<u64> = released.iter().zip(&arrivals).map(|(out, at)| out - at).collect();
         assert!(delay.iter().all(|d| *d <= MAX_DELAY.as_micros() as u64));
+
+        // The default limit is shorter than these stalls: the pointer is never later than the
+        // limit and stands still only for what the limit does not cover.
+        let limit = STEADY_DELAY.as_micros() as u64;
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let released = run(&mut replay, start, &arrivals);
+        assert_eq!(released[..early - 30], before[..early - 30]);
+        let pause = longest_pause(&released, third_stall_over);
+        assert!(pause <= 80_000 - limit + 4_000, "longest pause {pause} us");
+        assert!(released.windows(2).all(|w| w[0] <= w[1]), "order kept");
+        let delay: Vec<u64> = released.iter().zip(&arrivals).map(|(out, at)| out - at).collect();
+        let late = arrivals.iter().position(|at| *at >= third_stall_over).unwrap();
+        assert!(delay[late..].iter().all(|d| *d <= limit), "never later than the limit");
         // Once the stalls stop the queue catches up and motion passes straight through again.
         let settled = arrivals.iter().position(|at| *at >= episode_over + 450_000).unwrap();
         assert!(delay[settled..].iter().all(|d| *d == 0), "{:?}", &delay[settled..]);
@@ -435,7 +464,7 @@ mod tests {
     fn two_stalls_in_a_row_or_stalls_far_apart_still_catch_up() {
         let start = Instant::now();
         let arrivals = recurring_stalls(2);
-        let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(false);
+        let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(None);
         let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
         assert_eq!(run(&mut replay, start, &arrivals), run(&mut catch_up, start, &arrivals));
 
@@ -447,7 +476,7 @@ mod tests {
                 if phase < 90_000 { sent - phase + 90_000 + phase / 3_000 * 20 } else { sent }
             })
             .collect();
-        let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(false);
+        let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(None);
         let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
         assert_eq!(run(&mut replay, start, &far), run(&mut catch_up, start, &far));
     }

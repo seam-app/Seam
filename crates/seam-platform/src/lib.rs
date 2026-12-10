@@ -25,6 +25,8 @@ mod windows;
 #[cfg(any(test, target_os = "macos"))]
 mod macos;
 
+pub mod warp;
+
 /// Marker value attached to events injected by Seam so the capture backend can ignore its own
 /// synthetic events (`dwExtraInfo` on Windows, `kCGEventSourceUserData` on macOS).
 pub const SEAM_MAGIC: u32 = 0x5345_414D;

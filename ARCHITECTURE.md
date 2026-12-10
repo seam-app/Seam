@@ -1,4 +1,4 @@
-# Architecture (0.8.3, protocol 8)
+# Architecture (0.8.4, protocol 8)
 
 How the current code works.
 
@@ -74,9 +74,22 @@ stream for the new epoch, over TCP right behind the grant. Later samples go over
 receiver keeps the newest one per peer for 500 ms (`ReceiverTracker::hold_early_motion`) and applies it right after the grant is placed
 (`take_early_motion`), through the normal path, so the sender's permission is checked then.
 
-**Placement.** The hidden cursor is parked near the centre of a display while grabbed. A late park must never overwrite the entry warp:
+**Placement.** The hidden cursor is parked at the centre of a display while grabbed (macOS: the display the cursor is on, see
+`park_display_center`). A late park must never overwrite the entry warp:
 on release the platform orders in-flight parks first, and grab generations invalidate stale ones. Any new code that moves the
 real cursor must respect that ordering.
+
+**The park warp and the next report.** A park is a warp, and the first device report after a warp can carry the warp's displacement on
+top of the hand's motion. On macOS `seam_platform::warp::ParkWarpFilter` remembers the displacement at warp time and subtracts it from
+the first report that contains it; it tells "displacement plus hand" from "hand only" by the hand's motion just before the grab, so it
+works at any speed and also when the system adds nothing. Behind it the focus session has one more check
+(`FocusSession::without_reverse_lunge`): the first report after this computer's own device took the cursor across a border may not go
+back towards that border by 120 units or more and further than the crossing move reached beyond it.
+
+**Crossing bench.** `crates/seam-daemon/src/tests/crossing_bench.rs` drives real engines with scripted hands through mock hosts that
+park, warp and drop samples like macOS and Windows do (`mock::OsPointerModel`), over clean, delayed and bursty links
+(`engine/test_link.rs`), and compares the result with a model of one wide desktop. Any change to crossings, parking, the hand-off or
+the motion stream must keep it green; a new platform quirk belongs in the model first.
 
 **Pointer overlay.** Windows draws no pointer when no pointing device is attached, and injected motion does not bring it back. The engine calls
 `Inject::set_pointer_overlay_armed(true)` while this computer holds the cursor, is not blocked and has a connected peer, and `false` otherwise
@@ -106,7 +119,8 @@ OS hook thread → focus state → UDP motion (or TCP for keys, buttons, scroll)
   (click, key, scroll, focus change) flushes the queue first, so it sees the pointer where the motion left it. `SEAM_MOTION_REPLAY=off` disables it.
   From the third stall of 50 ms or more in a row (each within 2 s of the previous one) it stops catching up: each bunch is released over the
   time its stall lasted and the motion behind it keeps its own spacing, so the pointer moves evenly, as late as the longest stall and never
-  more than 80 ms. 300 ms after the last stall the queue catches up again. `SEAM_MOTION_STEADY=off` keeps catching up after every stall.
+  more than 60 ms (`STEADY_DELAY`; a longer stall shows as a freeze of the difference). 300 ms after the last stall the queue catches up
+  again. `SEAM_MOTION_STEADY=off` keeps catching up after every stall; a number from 20 to 80 sets the limit in milliseconds.
 - Injected events are tagged with `SEAM_MAGIC`, so capture ignores our own events.
 - Keys are USB HID usages. `ModifierLayout` converts between operating systems: positional (default), Ctrl/Cmd swap, or none.
 - `ScrollEvent` keeps the device class and gesture phases, so a mouse looks like a mouse and a trackpad like a trackpad.
@@ -173,8 +187,18 @@ writers (`seam-link-log`, `seam-overlay-log`) and, on Windows once needed, `seam
 ## App and UI
 **Updates (0.8).** `app/src-tauri/src/updater.rs` wraps `tauri-plugin-updater`: it checks `latest.json` in the latest GitHub release of the public repository at start and about every
 six hours, installs only a strictly newer, signed version from allowlisted GitHub hosts, and stops the engine through the normal shutdown path before restarting.
-State reaches the UI as `snapshot.update`; commands are `check_update` and `install_update`; `ui/update.js` renders it. Releases are built by
+State reaches the UI as `snapshot.update`; commands are `check_update`, `install_update` and `set_update_channel`; `ui/update.js` renders it. Releases are built by
 `.github/workflows/release.yml` on a `v*` tag.
+
+**Update channels (0.8.4).** Each computer has a channel, `options.updateChannel` in `config.json`: `stable` (default; anything that is not
+exactly `beta` reads as stable) or `beta`. It is local: it is in the UI snapshot and never in a message to other computers. The updater builds
+a `tauri-plugin-updater` updater per manifest at check time. Stable reads `releases/latest/download/latest.json` (GitHub's "latest" is never a
+pre-release). Beta reads that and `releases/download/update-channel/beta.json`, each on its own, and takes the highest version, so one
+missing or stale manifest costs only the beta. One rule decides what is an update, `channel_accepts`: strictly newer, and on Stable not a
+pre-release. A beta is `X.Y.Z-beta.N` and sorts below `X.Y.Z`, so a beta computer gets the final version on either channel and is never moved
+to an older one. Switching the channel drops what the old channel had on offer; it is refused while an update downloads or waits for its
+restart. The public key and `requireSignedVersion` are the same for both channels. The release workflow publishes a `-beta.N` tag as a GitHub
+pre-release and rewrites `beta.json` on every release of either kind, unless it already announces a newer version.
 
 `Engine` exposes a JSON `Snapshot`. The app pushes it as a `snapshot` event, and `ui/` renders from it with no other state source.
 A saved Space whose network failed to start at launch is reported as `snapshot.networkError`, because that happens before the app can subscribe to events.

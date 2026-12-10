@@ -206,13 +206,27 @@
           <h2>General</h2>
           <div class="list">
             <div class="row"><span class="lbl">Start at login</span><button class="switch" role="switch" aria-checked="true" aria-label="Start at login" data-option="startAtLogin"></button></div>
-            <div class="row" id="ver-row">
-              <span class="lbl">Version<small id="ver-sub"></small></span>
-              <span class="val mono" id="ver">0.8.3</span>
-              <button class="btn btn-secondary" id="ver-go" type="button">Check for updates</button>
-            </div>
           </div>
           <p class="note">Closing the window keeps Seam running in the <span class="k-win">tray</span><span class="k-mac">menu bar</span>.</p>
+        </div>
+
+        <div class="group" id="version-group">
+          <h2>Version</h2>
+          <div class="list">
+            <div class="row" id="ver-row">
+              <span class="lbl">Current version<small id="ver-sub" role="status" aria-live="polite"></small></span>
+              <span class="badge" id="ver-beta" hidden>Beta</span>
+              <span class="val mono" id="ver"></span>
+              <button class="btn btn-secondary" id="ver-go" type="button">Check for updates</button>
+            </div>
+            <div class="row" id="channel-row">
+              <span class="lbl" id="channel-lbl">Update channel</span>
+              <div class="seg sm txt" role="radiogroup" aria-labelledby="channel-lbl" aria-describedby="channel-note" id="channel">
+                <button role="radio" aria-checked="true" data-v="stable">Stable</button><button role="radio" aria-checked="false" data-v="beta">Beta</button>
+              </div>
+            </div>
+          </div>
+          <p class="note" id="channel-note"></p>
         </div>
       </div>
     </main>
@@ -221,14 +235,17 @@
   <!-- ===== Dialog: Create space / Change password (same component) ===== -->
   <div class="modal-back" id="modal-back">
     <div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-      <h3 id="modal-title"><span class="m-create">Create space</span><span class="m-pass">Change password</span></h3>
+      <h3 id="modal-title"><span class="m-create">Create space</span><span class="m-pass">Change password</span><span class="m-beta">Use beta versions?</span></h3>
+      <p class="mtext m-beta">Beta versions are for testing. Some things may work worse than before, or break.</p>
+      <p class="mtext m-beta">All computers in a Space should run the same version, so choose Beta on each of them.</p>
+      <p class="mtext m-beta">By continuing you accept this risk.</p>
       <label class="flabel m-create" for="m-name">Name</label>
       <input class="input m-create" id="m-name"  spellcheck="false" autocomplete="off">
       <div class="mrow"><span>Password</span><button class="switch" role="switch" aria-checked="false" aria-label="Password" id="m-pw-toggle"></button></div>
       <div class="pw"><input class="input" id="m-pw" type="password" placeholder="Password" autocomplete="new-password" aria-label="Password"><button class="icon-btn eye" type="button" aria-label="Show password"></button></div>
       <div class="mactions">
         <button class="btn btn-ghost" id="m-cancel">Cancel</button>
-        <button class="btn btn-primary" id="m-ok"><span class="m-create">Create</span><span class="m-pass">Save</span></button>
+        <button class="btn btn-primary" id="m-ok"><span class="m-create">Create</span><span class="m-pass">Save</span><span class="m-beta">Use beta versions</span></button>
       </div>
     </div>
   </div>

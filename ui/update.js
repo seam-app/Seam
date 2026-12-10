@@ -12,6 +12,7 @@ let updatePopoverOpener = null;
 let installBusy = false;
 let installBusyState = null;
 let checkBusy = false;
+let channelBusy = false;
 let manualUpToDate = false;
 let lastPctText = null;
 let lastPctTime = 0;
@@ -248,6 +249,63 @@ function renderUpdatePopover(u, force = false) {
   }
 }
 
+const channelOf = u => u?.channel === 'beta' ? 'beta' : 'stable';
+
+// What the chosen channel means for this computer, under the Version list.
+function channelNoteText(u) {
+  if (!u || !u.configured) return '';
+  if (channelOf(u) === 'beta') {
+    return 'Beta gets test versions before they are released. Some things may work worse or break. All computers in a Space should run the same version.';
+  }
+  if (u.prerelease) {
+    return 'This computer runs a beta version. It stays on it until a newer stable version is released: Seam does not go back to an older version.';
+  }
+  return 'Stable gets released versions only. Beta also gets test versions before they are released.';
+}
+
+function renderChannel(u) {
+  const group = $('#channel');
+  const row = $('#channel-row');
+  const note = $('#channel-note');
+  if (!group || !row || !note) return;
+  row.hidden = !u || !u.configured;
+  note.textContent = channelNoteText(u);
+  const channel = channelOf(u);
+  // An update that is downloading or waiting for its restart was chosen on the current channel.
+  const locked = channelBusy || u?.state === 'downloading' || u?.state === 'ready';
+  group.setAttribute('aria-disabled', locked);
+  for (const b of group.children) {
+    const on = b.dataset.v === channel;
+    b.setAttribute('aria-checked', on);
+    b.tabIndex = on ? 0 : -1;
+    b.disabled = locked;
+  }
+}
+
+// Saves the channel, then looks for updates on it. Throws when the app refuses the change.
+async function applyChannel(channel) {
+  if (channelBusy) return;
+  channelBusy = true;
+  renderChannel(updateData);
+  try {
+    await invoke('set_update_channel', {channel});
+    await refresh();
+  } finally {
+    channelBusy = false;
+    renderChannel(updateData);
+  }
+  runCheckUpdate();
+}
+
+function chooseChannel(channel, opener) {
+  if (channelBusy || !updateData?.configured || channel === channelOf(updateData)) return;
+  // Beta is saved only after the question is answered (see the dialog's OK handler in app.js).
+  if (channel === 'beta') { openModal('beta', opener); return; }
+  // Back to Stable needs no question: nothing is installed or removed. The note under the list
+  // says what happens to a beta that is already installed.
+  applyChannel('stable').catch(e => toast(String(e)));
+}
+
 function renderVersionRow(u) {
   const ver = $('#ver');
   const sub = $('#ver-sub');
@@ -255,6 +313,8 @@ function renderVersionRow(u) {
   if (!ver || !sub || !btn) return;
 
   ver.textContent = u?.current || '';
+  $('#ver-beta').hidden = !u?.prerelease;
+  renderChannel(u);
   if (!u || !u.configured) {
     sub.textContent = '';
     sub.removeAttribute('title');
@@ -372,6 +432,8 @@ function wireUpdate() {
   const pop = $('#upop');
   const wrap = $('#updwrap');
   const verGo = $('#ver-go');
+
+  for (const b of $('#channel')?.children || []) b.onclick = () => chooseChannel(b.dataset.v, b);
 
   if (pill) {
     pill.onclick = () => {

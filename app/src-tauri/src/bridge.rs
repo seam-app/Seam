@@ -888,6 +888,20 @@ pub async fn set_options(options: Value, app: AppHandle) -> Reply<()> {
     with_engine(app, move |bridge| bridge.options(options)).await
 }
 
+/// Saves the update channel with the rest of this computer's options. Called by the updater,
+/// which owns the rule for when the channel may change.
+pub async fn save_update_channel(app: &AppHandle, channel: &'static str) -> Reply<()> {
+    with_engine(app.clone(), move |bridge| {
+        let mut options = bridge.snapshot()?["options"].take();
+        if !options.is_object() {
+            return Err("Settings are not available".into());
+        }
+        options["updateChannel"] = serde_json::json!(channel);
+        bridge.options(options)
+    })
+    .await
+}
+
 #[tauri::command]
 pub fn request_permissions(app: AppHandle, bridge: State<'_, Bridge>) -> Reply<()> {
     bridge.permissions()?;
@@ -956,7 +970,11 @@ pub fn attach(app: &AppHandle, show_updated_notice: bool) -> Reply<()> {
         eprintln!("Could not update Seam login item: {err}");
     }
     #[cfg(feature = "real-engine")]
-    let updater = crate::updater::UpdateController::new(app, show_updated_notice);
+    let updater = crate::updater::UpdateController::new(
+        app,
+        show_updated_notice,
+        crate::updater::UpdateChannel::from_snapshot(&initial_snapshot),
+    );
     #[cfg(all(feature = "mock-engine", not(feature = "real-engine")))]
     let updater = {
         let _ = show_updated_notice;

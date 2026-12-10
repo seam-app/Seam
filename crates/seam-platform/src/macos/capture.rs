@@ -65,7 +65,7 @@ use seam_proto::Button;
 use super::displays::active_display_rects;
 use super::ffi;
 use super::logic::{
-    decode_mac_scroll, largest_display_center, EmergencyBypass, FlagsDecoder,
+    decode_mac_scroll, park_display_center, EmergencyBypass, FlagsDecoder,
     LocalPassThroughTracker, PassThroughDecision, CG_FLAG_MASK_ALPHA_SHIFT,
     CG_FLAG_MASK_ALTERNATE, CG_FLAG_MASK_COMMAND, CG_FLAG_MASK_CONTROL, CG_FLAG_MASK_NUMERIC_PAD,
     CG_FLAG_MASK_SHIFT, CG_MOMENTUM_PHASE_BEGIN, CG_MOMENTUM_PHASE_CONTINUE, CG_MOMENTUM_PHASE_END,
@@ -206,6 +206,9 @@ struct TapContext {
     local_held: LocalPassThroughTracker,
     emergency_bypass: EmergencyBypass,
     degraded: bool,
+    /// The hand's last delta while this Mac held its own cursor, and when it was seen. It tells
+    /// the park warp's displacement apart from the hand's motion in the event after a crossing.
+    last_hand: Option<(f64, f64, u64)>,
 }
 
 impl TapContext {
@@ -267,7 +270,7 @@ const CAPTURE_EVENT_MASK: CGEventMask = event_mask_bit(CGEventType::LeftMouseDow
 #[inline]
 fn current_park_point() -> Option<(f64, f64)> {
     let rects = active_display_rects();
-    largest_display_center(&rects)
+    park_display_center(&rects, ffi::cursor_location())
 }
 
 impl Capture for MacCapture {
@@ -334,6 +337,7 @@ impl Capture for MacCapture {
                     local_held,
                     emergency_bypass: EmergencyBypass::new(),
                     degraded: false,
+                    last_hand: None,
                 });
 
                 let ctx_ptr: *mut TapContext = &mut *ctx;
@@ -843,10 +847,14 @@ fn handle_tap_event(
             let loc = CGEvent::location(Some(event));
             let dx = CGEvent::double_value_field(Some(event), CGEventField::MouseEventDeltaX);
             let dy = CGEvent::double_value_field(Some(event), CGEventField::MouseEventDeltaY);
-            if grabbed {
-                if ffi::should_drop_grabbed_warp_move(loc.x, loc.y, dx, dy) {
+            let (dx, dy) = if grabbed {
+                // The event after the park warp carries the warp's displacement on top of the
+                // hand's motion. Only the hand's part may reach the other computer.
+                let Some(hand) =
+                    ffi::filter_grabbed_move(loc.x, loc.y, dx, dy, ctx.last_hand.take())
+                else {
                     return ptr::null_mut();
-                }
+                };
                 if let Some(max_gap_ms) = ffi::longest_pause_after_park_ms() {
                     if crate::trace_focus_enabled() {
                         tracing::info!(
@@ -857,7 +865,11 @@ fn handle_tap_event(
                     }
                 }
                 ffi::check_and_reassert_grab_drift(loc.x, loc.y, current_park_point);
-            }
+                hand
+            } else {
+                ctx.last_hand = Some((dx, dy, ffi::capture_clock_ms()));
+                (dx, dy)
+            };
             let sink_suppress = (ctx.sink)(CapturedEvent::Move {
                 x: loc.x,
                 y: loc.y,
