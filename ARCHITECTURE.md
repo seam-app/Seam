@@ -1,4 +1,4 @@
-# Architecture (0.8.4, protocol 8)
+# Architecture (0.8.5, protocol 8)
 
 How the current code works.
 

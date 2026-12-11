@@ -1,6 +1,6 @@
 {
   "productName": "Seam",
-  "version": "0.8.5-beta.1",
+  "version": "0.8.5",
   "identifier": "app.seam.desktop",
   "build": {
     "frontendDist": "../../ui"

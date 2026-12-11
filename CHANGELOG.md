@@ -10,7 +10,7 @@ notice in the app show, so it must be readable in fifteen seconds:
 - No Markdown beyond the bullets (no bold, code or links): the app shows this text as it is.
 - Everything else, with every number and caveat, goes under `### Details` in the same section.
 
-## 0.8.5 (unreleased)
+## 0.8.5 (2026-12-11, protocol 8)
 - Fixed: a security weakness in how a space is found by its join code. Update every computer, then create a new join code.
 - Better: "Allow new computers" turns itself off after a computer joins, or after 10 minutes.
 - Better: removing a computer creates a new join code, so it cannot come back with the old one.
