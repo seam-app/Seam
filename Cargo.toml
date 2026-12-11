@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/seam-proto",
+    "crates/seam-core",
+    "crates/seam-net",
+    "crates/seam-platform",
+    "crates/seam-clipboard",
+    "crates/seam-audio",
+    "crates/seam-daemon",
+    "app/src-tauri",
+]
+
+[workspace.package]
+version = "0.8.5-beta.1"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+bytes = "1"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokio = "1"
+tokio-util = { version = "0.7", features = ["codec"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+
+seam-proto = { path = "crates/seam-proto", default-features = false }
+seam-core = { path = "crates/seam-core" }
+seam-net = { path = "crates/seam-net" }
+seam-platform = { path = "crates/seam-platform" }
+seam-clipboard = { path = "crates/seam-clipboard" }
+seam-audio = { path = "crates/seam-audio" }
+
+# Argon2id runs for every Space a test creates or joins; unoptimised it is many times slower
+# than in the app and eats the tests' time bounds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.test.package.argon2]
+opt-level = 3
+
+[profile.test.package.blake2]
+opt-level = 3
+
+# Loopback tests exercise the real Noise cipher under concurrent input and disk I/O.
+# Keep the timed transfers representative while retaining debug assertions.
+[profile.test.package.chacha20]
+opt-level = 2
+
+[profile.test.package.poly1305]
+opt-level = 2
+
+[profile.test.package.chacha20poly1305]
+opt-level = 2

@@ -1,0 +1,2 @@
+# Never convert line endings: scripts must stay LF and hashes in docs refer to exact bytes.
+* -text

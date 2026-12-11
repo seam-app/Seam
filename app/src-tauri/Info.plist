@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>Seam uses Accessibility to control the pointer and keyboard on this Mac when you share input with your space.</string>
+    <key>NSInputMonitoringUsageDescription</key>
+    <string>Seam uses Input Monitoring to share your mouse and keyboard with the computers in your space.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Seam uses System Audio Recording to stream this Mac's audio to another computer in your space.</string>
+</dict>
+</plist>

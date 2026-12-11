@@ -1,0 +1,28 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Never post your join code, password or configuration files.
+  - type: input
+    id: version
+    attributes:
+      label: Seam version
+      description: Settings → Version
+    validations:
+      required: true
+  - type: textarea
+    id: systems
+    attributes:
+      label: Computers in the Space
+      description: Operating system and version of each computer, and whether it is on Wi-Fi or Ethernet
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead
+    validations:
+      required: true

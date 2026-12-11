@@ -1,0 +1,623 @@
+name: Release
+
+# Builds Windows (NSIS) and universal macOS (DMG + .app.tar.gz) release artifacts,
+# signs updater artifacts with the Tauri signing key, signs macOS with the persistent
+# self-signed certificate, generates the update manifests, and publishes a GitHub release in this
+# repository.
+#
+# Two kinds of tag:
+#   vX.Y.Z          a stable release: published as "latest", as before.
+#   vX.Y.Z-beta.N   a beta: the same signed artifacts, published as a pre-release, never "latest".
+# Stable installations read the manifest at releases/latest/download/, which GitHub never points
+# at a pre-release. Installations on the Beta channel also read the manifest in the fixed
+# "update-channel" release. Every release of either kind replaces it, unless it already announces
+# a newer version.
+#
+# Two generations of manifests (scripts/release-manifests.py writes both from the same artifacts):
+#   latest-v2.json, beta-v2.json   read by Seam 0.8.5 and newer; links into this repository.
+#   latest.json, beta.json         read by Seam 0.8.4 and older; links under LEGACY_RELEASES_REPO.
+#
+# Required repository secrets:
+#   TAURI_SIGNING_PRIVATE_KEY          - Tauri updater minisign private key
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD - Password for the Tauri private key (empty string if none)
+#   MACOS_CODESIGN_P12                 - Base64-encoded PKCS#12 self-signed code-signing certificate
+#   MACOS_CODESIGN_P12_PASSWORD        - Password for MACOS_CODESIGN_P12
+#   MACOS_CODESIGN_IDENTITY            - Certificate Common Name (e.g. "Seam Code Signing")
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to validate and publish (e.g. v0.8.0). Defaults to v<tauri.conf.json version>.'
+        required: false
+        type: string
+      dry_run:
+        description: 'Build, sign, and generate latest.json without publishing a release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASES_REPO: ${{ github.repository }}
+  # DO NOT CHANGE OR REMOVE while copies of Seam 0.8.4 or older are still in use.
+  # This is the address the repository had when 0.8.0 to 0.8.4 were built. Those versions accept
+  # an update download only from github.com/<this value>/releases/download/, and installed copies
+  # cannot be changed. GitHub redirects that address to this repository, so latest.json and
+  # beta.json keep their download links under it. With any other value here, every such copy
+  # refuses all future updates.
+  LEGACY_RELEASES_REPO: zrscom/Seam
+  TAURI_CLI_VERSION: '2.12.6'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Validate tag, versions, and updater key
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      version: ${{ steps.validate.outputs.version }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
+      notes: ${{ steps.notes.outputs.notes }}
+      release_body: ${{ steps.notes.outputs.release_body }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Validate version alignment, updater config, and required secrets
+        id: validate
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          HAS_TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_MACOS_P12: ${{ secrets.MACOS_CODESIGN_P12 != '' }}
+          HAS_MACOS_P12_PASS: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD != '' }}
+          HAS_MACOS_ID: ${{ secrets.MACOS_CODESIGN_IDENTITY != '' }}
+        run: |
+          set -euo pipefail
+
+          # Fail early, before the long builds, if any secret is missing.
+          for pair in \
+            "TAURI_SIGNING_PRIVATE_KEY:$HAS_TAURI_KEY" \
+            "MACOS_CODESIGN_P12:$HAS_MACOS_P12" \
+            "MACOS_CODESIGN_P12_PASSWORD:$HAS_MACOS_P12_PASS" \
+            "MACOS_CODESIGN_IDENTITY:$HAS_MACOS_ID"; do
+            name="${pair%%:*}"
+            ok="${pair##*:}"
+            if [ "$ok" != "true" ]; then
+              echo "::error::Required repository secret '$name' is not set."
+              exit 1
+            fi
+          done
+
+          TAURI_VER="$(jq -r '.version' app/src-tauri/tauri.conf.json)"
+          WS_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          APP_VER="$(sed -n '/^\[package\]/,/^\[/ s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/src-tauri/Cargo.toml | head -n 1)"
+
+          if [ -z "$TAURI_VER" ] || [ "$TAURI_VER" != "$WS_VER" ] || [ "$TAURI_VER" != "$APP_VER" ]; then
+            echo "::error::Version mismatch: Cargo.toml='$WS_VER', app/src-tauri/Cargo.toml='$APP_VER', app/src-tauri/tauri.conf.json='$TAURI_VER'"
+            exit 1
+          fi
+
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${TAURI_VER}"
+          fi
+
+          if [ "$TAG" != "v${TAURI_VER}" ]; then
+            echo "::error::Tag '$TAG' does not match repository version 'v${TAURI_VER}'"
+            exit 1
+          fi
+
+          # Only X.Y.Z and X.Y.Z-beta.N: the app and scripts/release-version-compare.py order
+          # exactly these, and a numeric beta number keeps beta.9 below beta.10.
+          if printf '%s' "$TAURI_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            PRERELEASE=false
+          elif printf '%s' "$TAURI_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*$'; then
+            PRERELEASE=true
+          else
+            echo "::error::Version '$TAURI_VER' must be X.Y.Z or X.Y.Z-beta.N"
+            exit 1
+          fi
+
+          PUBKEY="$(jq -r '.plugins.updater.pubkey // ""' app/src-tauri/tauri.conf.json)"
+          if [ -z "$PUBKEY" ] || printf '%s' "$PUBKEY" | grep -q '^REPLACE_WITH_'; then
+            echo "::error::app/src-tauri/tauri.conf.json still contains the placeholder updater pubkey"
+            exit 1
+          fi
+
+          DECODED_PUBKEY="$(printf '%s' "$PUBKEY" | base64 -d 2>/dev/null || true)"
+          if ! printf '%s' "$DECODED_PUBKEY" | grep -q 'minisign public key'; then
+            echo "::error::plugins.updater.pubkey is not a valid base64-encoded minisign public key"
+            exit 1
+          fi
+
+          ENDPOINT="$(jq -r '.plugins.updater.endpoints[0] // ""' app/src-tauri/tauri.conf.json)"
+          EXPECTED_ENDPOINT="https://github.com/${RELEASES_REPO}/releases/latest/download/latest-v2.json"
+          if [ "$ENDPOINT" != "$EXPECTED_ENDPOINT" ]; then
+            echo "::error::Unexpected updater endpoint '$ENDPOINT' (expected '$EXPECTED_ENDPOINT')"
+            exit 1
+          fi
+
+          REQ_SIGNED_VER="$(jq -r '.plugins.updater.requireSignedVersion // false' app/src-tauri/tauri.conf.json)"
+          if [ "$REQ_SIGNED_VER" != "true" ]; then
+            echo "::error::plugins.updater.requireSignedVersion must be true"
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$TAURI_VER" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      # Before the long builds: the script that writes the manifests must still produce both
+      # generations, each with the links its readers accept.
+      - name: Test the manifest generator
+        run: python3 scripts/release-manifests-test.py
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+          TAG: ${{ steps.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # A beta uses its own "## X.Y.Z-beta.N" section when there is one, otherwise the
+          # section of the version it leads to ("## X.Y.Z ...").
+          # Only the short summary is published: the section up to its "### Details" line.
+          notes_for() {
+            awk -v ver="$1" '
+              $0 ~ "^## \\[?" ver "\\]?([[:space:]]|$)" { found=1; next }
+              found && /^## / { exit }
+              found && /^### Details[[:space:]]*$/ { exit }
+              found { print }
+            ' CHANGELOG.md | sed '/./,$!d'
+          }
+          NOTES=""
+          if [ -f CHANGELOG.md ]; then
+            NOTES="$(notes_for "$VERSION")"
+            if [ -z "$NOTES" ] && [ "${VERSION%%-*}" != "$VERSION" ]; then
+              NOTES="$(notes_for "${VERSION%%-*}")"
+            fi
+          fi
+          if [ -z "$NOTES" ]; then
+            NOTES="Seam v${VERSION}"
+          fi
+          # The GitHub release links to the full changelog of this tag. The app shows plain text
+          # that cannot open links, so its notes get round bullets and no link.
+          RELEASE_BODY="$(printf '%s\n\n[Full changelog](https://github.com/%s/blob/%s/CHANGELOG.md)' "$NOTES" "$RELEASES_REPO" "$TAG")"
+          APP_NOTES="$(printf '%s\n' "$NOTES" | sed 's/^- /• /')"
+          {
+            echo "notes<<EOF_NOTES"
+            printf '%s\n' "$APP_NOTES"
+            echo "EOF_NOTES"
+            echo "release_body<<EOF_NOTES"
+            printf '%s\n' "$RELEASE_BODY"
+            echo "EOF_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows NSIS
+    needs: preflight
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Ensure stable Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+
+      - name: Cache Tauri CLI
+        id: tauri-cli-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cargo/bin/cargo-tauri.exe
+          key: tauri-cli-windows-${{ env.TAURI_CLI_VERSION }}
+
+      - name: Install Tauri CLI
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: cargo install tauri-cli --version "=${{ env.TAURI_CLI_VERSION }}" --locked
+
+      - name: Build and sign Windows NSIS installer
+        shell: pwsh
+        working-directory: app/src-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw 'Secret TAURI_SIGNING_PRIVATE_KEY is missing.'
+          }
+          $cfg = Join-Path $env:RUNNER_TEMP 'updater-enable.json'
+          [System.IO.File]::WriteAllText($cfg, '{"bundle":{"createUpdaterArtifacts":true}}')
+          cargo tauri build --bundles nsis --config $cfg
+          if ($LASTEXITCODE -ne 0) { throw "cargo tauri build failed ($LASTEXITCODE)" }
+
+      - name: Verify Windows installer and version-bound signature
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nsis = "target/release/bundle/nsis"
+          $exe = Join-Path $nsis "Seam_${env:VERSION}_x64-setup.exe"
+          $sig = "$exe.sig"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          if (-not (Test-Path $sig)) { throw "Missing $sig" }
+          $decoded = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((Get-Content -Raw $sig).Trim()))
+          if ($decoded -notmatch "version:$([regex]::Escape($env:VERSION))") {
+            throw "Windows signature does not contain version:$($env:VERSION) in trusted comment"
+          }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-windows
+          if-no-files-found: error
+          path: |
+            target/release/bundle/nsis/Seam_${{ needs.preflight.outputs.version }}_x64-setup.exe
+            target/release/bundle/nsis/Seam_${{ needs.preflight.outputs.version }}_x64-setup.exe.sig
+
+  build-macos:
+    name: Build macOS universal
+    needs: preflight
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Ensure stable Rust toolchain with Apple targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+
+      - name: Cache Tauri CLI
+        id: tauri-cli-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: tauri-cli-macos-${{ env.TAURI_CLI_VERSION }}
+
+      - name: Install Tauri CLI
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --version "=${{ env.TAURI_CLI_VERSION }}" --locked
+
+      - name: Import macOS self-signed code-signing certificate into temporary keychain
+        env:
+          MACOS_CODESIGN_P12: ${{ secrets.MACOS_CODESIGN_P12 }}
+          MACOS_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_CODESIGN_P12" ] || [ -z "$MACOS_CODESIGN_P12_PASSWORD" ] || [ -z "$MACOS_CODESIGN_IDENTITY" ]; then
+            echo "::error::MACOS_CODESIGN_P12, MACOS_CODESIGN_P12_PASSWORD, and MACOS_CODESIGN_IDENTITY secrets are required."
+            exit 1
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/seam-codesign.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/seam-codesign.p12"
+
+          printf '%s' "$MACOS_CODESIGN_P12" | base64 -d > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CODESIGN_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+
+          # Omit `-v` because an untrusted self-signed certificate is excluded by `-v` even though `codesign --sign` accepts it.
+          if ! security find-identity -p codesigning "$KEYCHAIN_PATH" | grep -Fq "\"$MACOS_CODESIGN_IDENTITY\""; then
+            echo "::error::Imported keychain does not contain code-signing identity \"$MACOS_CODESIGN_IDENTITY\""
+            exit 1
+          fi
+
+      - name: Build universal macOS app bundle once
+        working-directory: app/src-tauri
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          case "$VERSION" in
+            *-*)
+              # CFBundleVersion has to be numeric, so a beta carries the X.Y.Z it leads to there.
+              # CFBundleShortVersionString and the app's own version keep the full X.Y.Z-beta.N.
+              CFG="$RUNNER_TEMP/bundle-version.json"
+              printf '{"bundle":{"macOS":{"bundleVersion":"%s"}}}' "${VERSION%%-*}" > "$CFG"
+              cargo tauri build --target universal-apple-darwin --bundles app --config "$CFG"
+              ;;
+            *)
+              cargo tauri build --target universal-apple-darwin --bundles app
+              ;;
+          esac
+
+      - name: Sign Seam.app, pack updater tarball, and create DMG
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is missing."
+            exit 1
+          fi
+
+          OUT="target/universal-apple-darwin/release/bundle"
+          APP_PATH="$OUT/macos/Seam.app"
+          DIST="$RUNNER_TEMP/macos-dist"
+          mkdir -p "$DIST"
+
+          # Verify Core Audio usage description is embedded.
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSAudioCaptureUsageDescription' "$APP_PATH/Contents/Info.plist")"
+
+          # Log the bundle versions. For a beta, CFBundleVersion must be the numeric X.Y.Z set in
+          # the build step. A stable build is not checked here, so that it builds exactly as before.
+          SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
+          BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
+          echo "CFBundleShortVersionString='$SHORT_VER' CFBundleVersion='$BUNDLE_VER'"
+          if [ "${VERSION%%-*}" != "$VERSION" ] && [ "$BUNDLE_VER" != "${VERSION%%-*}" ]; then
+            echo "::error::Beta bundle has CFBundleVersion='$BUNDLE_VER', expected '${VERSION%%-*}'"
+            exit 1
+          fi
+
+          # Sign with persistent self-signed certificate (no --timestamp: Apple TSA rejects self-signed certs).
+          KEYCHAIN_PATH="$RUNNER_TEMP/seam-codesign.keychain-db"
+          codesign --force --deep --keychain "$KEYCHAIN_PATH" --sign "$MACOS_CODESIGN_IDENTITY" --timestamp=none "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+
+          # Verify designated requirement binds to the certificate leaf (not volatile ad-hoc cdhash).
+          REQ_OUT="$(codesign -d -r- "$APP_PATH" 2>&1)"
+          if ! printf '%s\n' "$REQ_OUT" | grep -q 'certificate leaf'; then
+            echo "::error::Expected certificate leaf designated requirement, got: $REQ_OUT"
+            exit 1
+          fi
+
+          # Pack updater archive with Seam.app at archive root and no AppleDouble metadata.
+          TARBALL="$DIST/Seam_${VERSION}_universal.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$OUT/macos" Seam.app
+          cargo tauri signer sign --app-version "$VERSION" "$TARBALL"
+
+          # Verify trusted comment carries version:<VERSION>.
+          DECODED_SIG="$(tr -d '\r\n' < "${TARBALL}.sig" | base64 -d)"
+          if ! printf '%s' "$DECODED_SIG" | grep -Fq "version:${VERSION}"; then
+            echo "::error::macOS signature does not contain version:${VERSION} in trusted comment"
+            exit 1
+          fi
+
+          # Build DMG for first-time manual install from the exact same signed Seam.app.
+          DMG_STAGE="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_PATH" "$DMG_STAGE/Seam.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "Seam" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DIST/Seam_${VERSION}_universal.dmg"
+
+      - name: Clean up temporary keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/seam-codesign.p12"
+          security delete-keychain "$RUNNER_TEMP/seam-codesign.keychain-db" >/dev/null 2>&1 || true
+          security list-keychains -d user -s login.keychain-db >/dev/null 2>&1 || true
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-macos
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/macos-dist/Seam_${{ needs.preflight.outputs.version }}_universal.dmg
+            ${{ runner.temp }}/macos-dist/Seam_${{ needs.preflight.outputs.version }}_universal.app.tar.gz
+            ${{ runner.temp }}/macos-dist/Seam_${{ needs.preflight.outputs.version }}_universal.app.tar.gz.sig
+
+  publish:
+    name: Generate the update manifests and publish release
+    needs: [preflight, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One publish at a time, so two releases cannot interleave their writes to beta.json.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    steps:
+      # Only for scripts/release-version-compare.py. Must come first: checkout empties the workspace.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: release-windows
+          path: dist
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: release-macos
+          path: dist
+
+      - name: Generate and validate the update manifests
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          NOTES: ${{ needs.preflight.outputs.notes }}
+        run: |
+          set -euo pipefail
+          # Writes dist/latest-v2.json (links into this repository) and dist/latest.json (links
+          # under LEGACY_RELEASES_REPO), and refuses to write a manifest with any other link.
+          python3 scripts/release-manifests.py \
+            --dist dist \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --repo "$RELEASES_REPO" \
+            --legacy-repo "$LEGACY_RELEASES_REPO" \
+            --notes-env NOTES
+
+      - name: Upload the manifests as an artifact (always available for inspection)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-manifest
+          path: |
+            dist/latest.json
+            dist/latest-v2.json
+
+      - name: Publish GitHub release
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+          NOTES: ${{ needs.preflight.outputs.release_body }}
+        run: |
+          set -euo pipefail
+          WIN_FILE="dist/Seam_${VERSION}_x64-setup.exe"
+          WIN_SIG="${WIN_FILE}.sig"
+          MAC_DMG="dist/Seam_${VERSION}_universal.dmg"
+          MAC_TAR="dist/Seam_${VERSION}_universal.app.tar.gz"
+          MAC_SIG="${MAC_TAR}.sig"
+
+          # A stable release becomes "latest", exactly as before. A beta is a pre-release and
+          # must never become "latest": the manifests at releases/latest/download/ are what
+          # every installation on the Stable channel reads.
+          if [ "$PRERELEASE" = "true" ]; then
+            PUBLISH_FLAGS=(--draft=false --prerelease --latest=false)
+            NOTES="$(printf 'Beta version for testing. Some things may work worse than in the latest release, or break. Seam offers it only to computers set to the Beta update channel.\n\n%s' "$NOTES")"
+          else
+            PUBLISH_FLAGS=(--draft=false --latest)
+          fi
+
+          # Create as draft (or update existing release) and upload binaries BEFORE the manifests
+          # so clients never observe a new manifest pointing to an asset still uploading.
+          if gh release view "$TAG" --repo "$RELEASES_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$RELEASES_REPO" --clobber \
+              "$WIN_FILE" "$WIN_SIG" "$MAC_DMG" "$MAC_TAR" "$MAC_SIG"
+            gh release upload "$TAG" --repo "$RELEASES_REPO" --clobber \
+              dist/latest.json dist/latest-v2.json
+            gh release edit "$TAG" --repo "$RELEASES_REPO" \
+              --title "Seam ${TAG}" \
+              --notes "$NOTES" \
+              "${PUBLISH_FLAGS[@]}"
+          else
+            gh release create "$TAG" --repo "$RELEASES_REPO" \
+              --draft \
+              --title "Seam ${TAG}" \
+              --notes "$NOTES" \
+              "$WIN_FILE" "$WIN_SIG" "$MAC_DMG" "$MAC_TAR" "$MAC_SIG"
+            gh release upload "$TAG" --repo "$RELEASES_REPO" --clobber \
+              dist/latest.json dist/latest-v2.json
+            gh release edit "$TAG" --repo "$RELEASES_REPO" \
+              "${PUBLISH_FLAGS[@]}"
+          fi
+
+      # Runs only after the release above is public, so the channel never points at a draft.
+      - name: Refresh the Beta channel manifests (beta.json, beta-v2.json)
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          CHANNEL_TAG="update-channel"
+          mkdir -p channel
+
+          # The fixed release that holds the channel manifests. It is a pre-release so it can
+          # never become "latest", and its tag does not start with "v", so it never starts this
+          # workflow.
+          CHANNEL_EXISTS=true
+          if ! gh release view "$CHANNEL_TAG" --repo "$RELEASES_REPO" >/dev/null 2>&1; then
+            CHANNEL_EXISTS=false
+            gh release create "$CHANNEL_TAG" --repo "$RELEASES_REPO" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --latest=false \
+              --title "Update channel manifests" \
+              --notes "Not a version of Seam. This entry holds the files Seam reads when its update channel is set to Beta. Download Seam from the latest release."
+          fi
+
+          # One channel file per generation, each a copy of this release's manifest of the same
+          # generation: beta.json for Seam 0.8.4 and older, beta-v2.json for 0.8.5 and newer.
+          # Each file is judged on its own, so a file that is missing or damaged is written
+          # even when the other one is up to date.
+          for PAIR in "beta.json:latest.json" "beta-v2.json:latest-v2.json"; do
+            CHANNEL_FILE="${PAIR%%:*}"
+            SOURCE_FILE="${PAIR##*:}"
+
+            CURRENT=""
+            rm -f "channel/$CHANNEL_FILE"
+            if [ "$CHANNEL_EXISTS" = "true" ] && gh release download "$CHANNEL_TAG" --repo "$RELEASES_REPO" \
+                 --pattern "$CHANNEL_FILE" --dir channel --clobber 2>/dev/null; then
+              CURRENT="$(jq -r '.version // ""' "channel/$CHANNEL_FILE" 2>/dev/null || true)"
+            fi
+
+            # Never move the channel backwards: a fix for an older version must not hide a newer
+            # beta. The same version is written again, because a re-run produces new signatures.
+            if [ -n "$CURRENT" ]; then
+              ORDER="$(python3 scripts/release-version-compare.py "$VERSION" "$CURRENT")"
+              if [ "$ORDER" = "older" ]; then
+                echo "$CHANNEL_FILE already announces $CURRENT; leaving it (this release is $VERSION)."
+                continue
+              fi
+            fi
+
+            cp "dist/$SOURCE_FILE" "channel/$CHANNEL_FILE"
+            gh release upload "$CHANNEL_TAG" --repo "$RELEASES_REPO" --clobber "channel/$CHANNEL_FILE"
+            echo "$CHANNEL_FILE now announces $VERSION."
+          done
+
+      # Seam 0.8.4 and older reach this release only through GitHub's redirect from the
+      # repository's old address. The redirect ends for good if a repository with the old name is
+      # ever created under the old account. Nothing here can repair that, but a red run makes it
+      # known on the day it happens instead of when users report that updates stopped.
+      - name: Check that Seam 0.8.4 and older can still reach this release
+        if: ${{ inputs.dry_run != true }}
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          LEGACY="https://github.com/${LEGACY_RELEASES_REPO}/releases"
+          URLS=("$LEGACY/download/update-channel/beta.json" "$LEGACY/download/${TAG}/Seam_${VERSION}_x64-setup.exe")
+          if [ "$PRERELEASE" != "true" ]; then
+            URLS+=("$LEGACY/latest/download/latest.json")
+          fi
+          FAILED=0
+          for URL in "${URLS[@]}"; do
+            # The first byte is enough: this only asks whether the address still leads to the file.
+            if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                 --retry 3 --range 0-0 --output /dev/null "$URL"; then
+              echo "reachable: $URL"
+            else
+              echo "::error::Not reachable through the old repository address: $URL"
+              FAILED=1
+            fi
+          done
+          if [ "$FAILED" != "0" ]; then
+            echo "::error::Seam 0.8.4 and older can no longer update. The release itself is published and correct for 0.8.5 and newer."
+            exit 1
+          fi

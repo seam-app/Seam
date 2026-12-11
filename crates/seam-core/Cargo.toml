@@ -1,0 +1,11 @@
+[package]
+name = "seam-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+seam-proto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

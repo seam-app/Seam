@@ -1,0 +1,595 @@
+use super::*;
+use seam_core::availability::Availability;
+
+const LEASE: Duration = Duration::from_secs(7);
+
+pub(super) struct InputStatus {
+    pub(super) hosts: Arc<Availability>,
+    local: HostId,
+    blocks: u8,
+    serial: u64,
+    fence: Option<u64>,
+    last_seen: HashMap<HostId, Instant>,
+    pending: HashSet<HostId>,
+    /// Connected peers whose view of the focus has not been heard yet. Every computer sends
+    /// `Focus` when a link comes up; until it is processed this computer may wrongly believe
+    /// that it still holds the cursor.
+    focus_unheard: HashSet<HostId>,
+    last_tick: Option<Instant>,
+    last_service_ms: u64,
+    resumed: u8,
+    routes_before_sleep: HashSet<HostId>,
+}
+
+impl InputStatus {
+    pub(super) fn new(local: HostId, accessibility: bool) -> Self {
+        let mut s = Self {
+            hosts: Arc::default(),
+            local,
+            blocks: if accessibility {
+                0
+            } else {
+                InputBlock::Permission as u8
+            },
+            serial: 0,
+            fence: None,
+            last_seen: HashMap::new(),
+            pending: HashSet::new(),
+            focus_unheard: HashSet::new(),
+            last_tick: None,
+            last_service_ms: seam_platform::uptime_ms(),
+            resumed: 0,
+            routes_before_sleep: HashSet::new(),
+        };
+        s.reset_space();
+        s
+    }
+
+    pub(super) fn reset_space(&mut self) {
+        self.hosts = Arc::default();
+        self.last_seen.clear();
+        self.routes_before_sleep.clear();
+        self.pending.clear();
+        self.focus_unheard.clear();
+        self.fence = None;
+        let status = self.status();
+        Arc::make_mut(&mut self.hosts).report(self.local, self.serial, status, None);
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        self.blocks != 0
+    }
+
+    /// The `InputBlock` bits that are set, for the pointer overlay's diagnostic trail.
+    pub(super) fn block_bits(&self) -> u8 {
+        self.blocks
+    }
+
+    fn status(&self) -> InputAvailability {
+        if self.display_asleep() {
+            InputAvailability::Asleep
+        } else if self.blocked() {
+            InputAvailability::Unavailable
+        } else {
+            InputAvailability::Available
+        }
+    }
+
+    pub(super) fn display_asleep(&self) -> bool {
+        self.blocks & (InputBlock::System as u8 | InputBlock::Display as u8) != 0
+    }
+
+    pub(super) fn sleep_disconnect(
+        &self,
+        id: HostId,
+        timed_out: bool,
+    ) -> Option<InputAvailability> {
+        let remote = self.hosts.status(id);
+        (timed_out
+            || remote == InputAvailability::Asleep
+            || self.display_asleep()
+            || self.routes_before_sleep.contains(&id))
+        .then_some(remote)
+    }
+
+    pub(super) fn connected(&mut self, id: HostId) {
+        Arc::make_mut(&mut self.hosts).forget(id);
+        self.pending.insert(id);
+        self.focus_unheard.insert(id);
+        self.last_seen.insert(id, Instant::now());
+    }
+
+    /// The peer's `Focus` message is being processed under the same `hot` lock.
+    pub(super) fn focus_heard(&mut self, id: HostId) {
+        self.focus_unheard.remove(&id);
+    }
+
+    /// `true` once the peer has reported its availability and its view of the focus, so that
+    /// "this computer holds the cursor" is agreed with it and not a leftover from before the link.
+    pub(super) fn focus_settled_with(&self, id: HostId) -> bool {
+        !self.pending.contains(&id) && !self.focus_unheard.contains(&id)
+    }
+
+    pub(super) fn waiting_for(&self, f: FocusState) -> bool {
+        self.pending.contains(&f.host) || self.pending.contains(&f.driver)
+    }
+
+    pub(super) fn eligible(&self, host: HostId) -> bool {
+        !self.pending.contains(&host) && self.hosts.available(host)
+    }
+
+    pub(super) fn message(&mut self) -> Message {
+        self.serial += 1;
+        Message::Availability {
+            serial: self.serial,
+            status: self.status(),
+            fence: self.fence,
+        }
+    }
+}
+
+impl HotState {
+    /// A local scheduler gap can outlast both OS notifications. A heartbeat
+    /// from a reconnected peer must not erase this evidence before first input.
+    pub(super) fn resume_after_gap(&mut self, now_ms: u64) -> Vec<FocusAction> {
+        let elapsed = now_ms.saturating_sub(self.input.last_service_ms);
+        self.input.last_service_ms = now_ms;
+        if elapsed < LEASE.as_millis() as u64 || self.input.blocked() {
+            return Vec::new();
+        }
+        self.input.resumed |= InputBlock::System as u8 | InputBlock::Lock as u8;
+        self.resume_local_devices()
+    }
+
+    fn resume_local_devices(&mut self) -> Vec<FocusAction> {
+        let grabbed = self.session.is_grabbed();
+        let mut actions = self.session.keep_input_local();
+        self.session.resume_input();
+        if grabbed {
+            self.restore_cursor(&mut actions);
+        }
+        actions
+    }
+
+    pub(super) fn connect_route(&mut self, id: HostId, os: Os, sender: PeerHandle) {
+        if self
+            .peer_routes
+            .get(&id)
+            .is_some_and(|(_, cur)| cur.conn_id() >= sender.conn_id())
+        {
+            return;
+        }
+        self.peer_routes.insert(id, (os, sender));
+        self.input.connected(id);
+        self.filter_layout();
+    }
+
+    pub(super) fn set_layout(&mut self, layout: Layout) {
+        self.full_layout = layout;
+        self.filter_layout();
+    }
+
+    fn filter_layout(&mut self) {
+        self.effective_layout.clone_from(&self.full_layout);
+        self.effective_layout.placements.retain(|p| {
+            self.input.eligible(p.host)
+                && (p.host == self.session.local_host() || self.peer_routes.contains_key(&p.host))
+        });
+    }
+
+    fn repair(&mut self) -> Vec<FocusAction> {
+        let focus = self.session.focus();
+        let online = self.effective_layout.placements.iter().map(|p| p.host);
+        let Some(owner) = self.input.hosts.owner(focus, online) else {
+            return self.session.detach_input();
+        };
+        let was_grabbed = self.session.is_grabbed();
+        let mut actions = self.session.repair_focus(owner);
+        if was_grabbed && owner == self.session.local_host() {
+            self.restore_cursor(&mut actions);
+        }
+        actions
+    }
+
+    fn restore_cursor(&self, actions: &mut Vec<FocusAction>) {
+        let (display_id, x, y) = self.session.last_local_cursor();
+        if self.local_displays.iter().any(|d| d.id == display_id) {
+            actions.push(FocusAction::WarpLocal { display_id, x, y });
+        }
+    }
+
+    pub(super) fn lost_route(&mut self, id: HostId, timed_out: bool) -> Vec<FocusAction> {
+        self.input.last_seen.remove(&id);
+        self.input.routes_before_sleep.remove(&id);
+        self.input.pending.remove(&id);
+        self.input.focus_unheard.remove(&id);
+        Arc::make_mut(&mut self.input.hosts).forget(id);
+        self.deferred_focus = self
+            .deferred_focus
+            .filter(|f| f.host != id && f.driver != id);
+        let focus = self.session.focus();
+        let mut actions = if focus.host == id || focus.driver == id {
+            self.repair()
+        } else {
+            self.session.on_peer_disconnected(id)
+        };
+        if timed_out && self.peer_routes.is_empty() {
+            actions.extend(self.session.keep_input_local());
+        }
+        actions
+    }
+
+    fn status_changed(&mut self) -> Vec<FocusAction> {
+        self.filter_layout();
+        self.deferred_focus = self.deferred_focus.filter(|f| self.input.hosts.accepts(*f));
+        if self.input.hosts.accepts(self.session.focus()) {
+            Vec::new()
+        } else {
+            self.repair()
+        }
+    }
+}
+
+pub(super) fn set_block(shared: &Arc<SharedEngine>, reason: InputBlock, blocked: bool) {
+    update_block(shared, reason, blocked, None);
+}
+
+pub(super) fn entry_refused(shared: &Arc<SharedEngine>, receiver: &mut ReceiverTracker, grant: FocusState) {
+    update_block(shared, InputBlock::Injection, true, Some((grant, receiver)));
+}
+
+fn update_block(shared: &Arc<SharedEngine>, reason: InputBlock, blocked: bool, rejected: Option<(FocusState, &mut ReceiverTracker)>) {
+    let mut hot = shared.hot.lock().expect("hot lock");
+    if rejected.as_ref().is_some_and(|(grant, _)| *grant != hot.session.focus()) {
+        return;
+    }
+    let old_status = hot.input.status();
+    let was_asleep = hot.input.display_asleep();
+    let bit = reason as u8;
+    let resume_signal = matches!(reason, InputBlock::System | InputBlock::Lock);
+    let first_wake = resume_signal && !blocked && hot.input.resumed & bit == 0;
+    // A locked Mac with its display on still accepts Quartz input, so a peer may keep
+    // driving it. Its own devices come home now: the password belongs on this screen.
+    let lock_only = reason == InputBlock::Lock && hot.session.local_os() == Os::MacOs;
+    if reason == InputBlock::Lock {
+        hot.session.set_screen_locked(blocked);
+    }
+    if resume_signal {
+        if blocked { hot.input.resumed &= !bit; } else { hot.input.resumed |= bit; }
+    }
+    if blocked && !lock_only {
+        hot.input.blocks |= reason as u8;
+    } else {
+        hot.input.blocks &= !(reason as u8);
+    }
+    if !was_asleep && hot.input.display_asleep() {
+        let hot = &mut *hot;
+        hot.input
+            .routes_before_sleep
+            .extend(hot.peer_routes.keys().copied());
+    }
+    let refresh_displays = was_asleep && !hot.input.display_asleep();
+    if hot.input.status() == old_status {
+        if (first_wake || blocked && lock_only) && !hot.input.blocked() {
+            let actions = hot.resume_local_devices();
+            if !actions.is_empty() {
+                let effects = resolve_focus_actions(&mut hot, actions);
+                drop(hot);
+                effects.execute(shared);
+            }
+        }
+        return;
+    }
+    let local = hot.session.local_host();
+    let mut actions = Vec::new();
+    if old_status == InputAvailability::Available {
+        shared.input_activity.store(false, Ordering::Relaxed);
+        hot.input.fence = Some(hot.session.focus().epoch);
+        let grabbed = hot.session.is_grabbed();
+        actions.extend(hot.session.detach_input());
+        if grabbed {
+            hot.restore_cursor(&mut actions);
+        }
+    } else if !hot.input.blocked() {
+        let _ = shared.inject_tx.try_send(InjectJob::RestoreInputs);
+        hot.session.resume_input();
+        for seen in hot.input.last_seen.values_mut() {
+            *seen = Instant::now();
+        }
+    }
+    let msg = hot.input.message();
+    let serial = hot.input.serial;
+    let fence = hot.input.fence;
+    let status = hot.input.status();
+    Arc::make_mut(&mut hot.input.hosts).report(local, serial, status, fence);
+    for (_, peer) in hot.peer_routes.values() {
+        let _ = peer.send(msg.clone());
+    }
+    actions.extend(hot.status_changed());
+    let effects = resolve_focus_actions(&mut hot, actions);
+    drop(hot);
+    if let Some((_, receiver)) = rejected {
+        effects.execute_on_inject_thread(shared);
+        release_receiver_inputs(shared, receiver);
+    } else {
+        effects.execute(shared);
+        if old_status == InputAvailability::Available {
+            let _ = shared.inject_tx.send(InjectJob::ReleaseInputs);
+        }
+    }
+    let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
+    if refresh_displays {
+        let current = shared.displays.list();
+        if current != shared.state.lock().expect("state lock").local_host.displays {
+            handle_displays_changed(shared);
+        }
+    }
+}
+
+pub(super) fn heartbeat(shared: &SharedEngine) {
+    let mut hot = shared.hot.lock().expect("hot lock");
+    if !hot.input.blocked() {
+        drop(hot);
+        restore_inputs(shared);
+        hot = shared.hot.lock().expect("hot lock");
+    }
+    let msg = hot.input.message();
+    for (_, peer) in hot.peer_routes.values() {
+        let _ = peer.send(msg.clone());
+    }
+}
+
+pub(super) fn receive(
+    shared: &Arc<SharedEngine>,
+    receiver: &mut ReceiverTracker,
+    from: HostId,
+    serial: u64,
+    status: InputAvailability,
+    fence: Option<u64>,
+) {
+    let mut hot = shared.hot.lock().expect("hot lock");
+    if !hot.peer_routes.contains_key(&from)
+        || fence.is_some_and(|e| !hot.session.is_valid_wire_epoch(e))
+    {
+        return;
+    }
+    let changed = hot.input.hosts.status(from) != status;
+    if !Arc::make_mut(&mut hot.input.hosts).report(from, serial, status, fence) {
+        return;
+    }
+    if let Some(epoch) = fence {
+        hot.session.observe_sleep_fence(epoch);
+    }
+    if !hot.input.display_asleep() {
+        hot.input.routes_before_sleep.remove(&from);
+    }
+    let first = hot.input.pending.remove(&from);
+    hot.input.last_seen.insert(from, Instant::now());
+    if !first && !changed && hot.input.hosts.accepts(hot.session.focus()) {
+        return;
+    }
+    let mut actions = hot.status_changed();
+    if let Some(f) = hot.deferred_focus.filter(|f| {
+        !hot.input.waiting_for(*f)
+            && (f.host == hot.session.local_host() || hot.peer_routes.contains_key(&f.host))
+    }) {
+        hot.deferred_focus = None;
+        let hot = &mut *hot;
+        actions.extend(
+            hot.session
+                .on_focus_message(f, |id| hot.peer_routes.contains_key(&id)),
+        );
+    }
+    let headless = status == InputAvailability::Available
+        && hot.local_displays.is_empty()
+        && hot.session.is_focus();
+    let effects = resolve_focus_actions(&mut hot, actions);
+    drop(hot);
+    if status != InputAvailability::Available {
+        let (local, relayed) = receiver.on_peer_release_or_disconnect(from);
+        inject_releases(shared, &local);
+        for (to, rel) in relayed {
+            relay_tcp(shared, to, rel.into_message(1));
+        }
+    }
+    effects.execute_on_inject_thread(shared);
+    if headless {
+        profiles::hand_off_headless_focus(shared);
+    }
+    let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
+}
+
+pub(super) fn tick(shared: &Arc<SharedEngine>) {
+    let now = Instant::now();
+    let mut hot = shared.hot.lock().expect("hot lock");
+    let resumed = hot.resume_after_gap(seam_platform::uptime_ms());
+    if !resumed.is_empty() {
+        let effects = resolve_focus_actions(&mut hot, resumed);
+        drop(hot);
+        effects.execute(shared);
+        hot = shared.hot.lock().expect("hot lock");
+    }
+    if hot
+        .input
+        .last_tick
+        .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+    {
+        return;
+    }
+    hot.input.last_tick = Some(now);
+    let interactive = !hot.input.blocked();
+    if !hot.peer_routes.is_empty() {
+        let _ = shared.inject_tx.try_send(InjectJob::Heartbeat);
+    }
+    let epoch = hot.session.focus().epoch;
+    let expired: Vec<_> = hot
+        .input
+        .last_seen
+        .iter()
+        .filter_map(|(&host, &seen)| {
+            (interactive && hot.input.hosts.available(host) && now.duration_since(seen) >= LEASE)
+                .then_some(host)
+        })
+        .collect();
+    if !expired.is_empty() {
+        for &target in &expired {
+            Arc::make_mut(&mut hot.input.hosts).expire(target, epoch);
+            hot.input.pending.remove(&target);
+        }
+        let mut actions = hot.status_changed();
+        if hot.effective_layout.placements.iter().all(|p| p.host == hot.session.local_host()) {
+            actions.extend(hot.session.keep_input_local());
+        }
+        let effects = resolve_focus_actions(&mut hot, actions);
+        drop(hot);
+        effects.execute(shared);
+        for peer_id in expired {
+            let _ = shared
+                .inject_tx
+                .send(InjectJob::PeerConnectionLost { peer_id });
+        }
+        let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
+    } else {
+        drop(hot);
+    }
+    if shared.input_activity.swap(false, Ordering::Relaxed) && interactive {
+        if let Ok(cap) = shared.capture.try_read() {
+            cap.note_activity();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missed_suspend_with_a_live_or_replaced_link_keeps_the_first_input_home() {
+        let local = HostId::from_u128(11);
+        let peer = HostId::from_u128(12);
+        let layout = Layout::new(1, local, vec![]);
+        for os in [Os::MacOs, Os::Windows] {
+            for replace in [false, true] {
+                let mut hot = HotState {
+                    session: FocusSession::new(local, os),
+                    local_displays: vec![],
+                    full_layout: layout.clone(),
+                    effective_layout: layout.clone(),
+                    input: InputStatus::new(local, true),
+                    peer_routes: HashMap::new(),
+                    deferred_focus: None,
+                    last_active_host: local,
+                    shutting_down: false,
+                };
+                hot.input.last_service_ms = 10;
+                hot.session
+                    .on_focus_message(FocusState::new(peer, 4), |_| true);
+                assert!(hot.resume_after_gap(100).is_empty());
+                assert!(hot.session.is_grabbed());
+                if replace {
+                    hot.input.connected(peer);
+                    hot.session
+                        .on_focus_message(FocusState::new(peer, 7), |_| true);
+                }
+                assert!(hot
+                    .resume_after_gap(7100)
+                    .contains(&FocusAction::SetGrab(false)));
+                hot.session
+                    .on_focus_message(FocusState::new(peer, 9), |_| true);
+                assert!(!hot.session.is_grabbed());
+                assert!(hot.resume_after_gap(7101).is_empty());
+                assert_eq!(hot.session.active_host(), peer);
+                assert!(!hot.session.on_local_key(4, true, |_| Some(os)).0);
+            }
+        }
+    }
+
+    /// The flaky `pointer_overlay` tests: a computer that has just connected still has the focus
+    /// it had alone, so "I hold the cursor and have a peer" was true for a moment on the computer
+    /// that was about to be grabbed, and the safety loop armed its overlay if it ran right then.
+    #[test]
+    fn a_peer_counts_for_the_overlay_only_after_its_report_and_its_focus() {
+        let local = HostId::from_u128(41);
+        let peer = HostId::from_u128(42);
+        let mut input = InputStatus::new(local, true);
+        assert!(input.focus_settled_with(peer), "nothing is awaited from an unknown peer");
+
+        input.connected(peer);
+        assert!(!input.focus_settled_with(peer));
+        // Its availability report alone is not enough: its `Focus` follows as a second message.
+        input.pending.remove(&peer);
+        assert!(!input.focus_settled_with(peer));
+        input.focus_heard(peer);
+        assert!(input.focus_settled_with(peer));
+
+        // The other order: `Focus` first (deferred), then the report that applies it.
+        input.connected(peer);
+        input.focus_heard(peer);
+        assert!(!input.focus_settled_with(peer));
+        input.pending.remove(&peer);
+        assert!(input.focus_settled_with(peer));
+
+        // A new link to the same peer starts over, and leaving the Space forgets everything.
+        input.connected(peer);
+        assert!(!input.focus_settled_with(peer));
+        input.reset_space();
+        assert!(input.focus_settled_with(peer));
+    }
+
+    #[test]
+    fn overlay_arms_only_on_settled_focus_and_stays_armed_while_a_link_is_replaced() {
+        let holding = OverlayFacts {
+            shutting_down: false,
+            block_bits: 0,
+            holds_cursor: true,
+            peers: 1,
+            focus_settled: true,
+        };
+        assert_eq!(overlay_obstacle(holding, false), None);
+        assert_eq!(overlay_obstacle(holding, true), None);
+
+        // Just connected, the peer's focus not heard yet: not armed (this was the flash)...
+        let unsettled = OverlayFacts { focus_settled: false, ..holding };
+        assert_eq!(overlay_obstacle(unsettled, false), Some(("focus_unsettled", 0)));
+        // ...but an armed overlay does not blink when the link to the peer is replaced.
+        assert_eq!(overlay_obstacle(unsettled, true), None);
+
+        // Every way out disarms, armed or not, and names its reason.
+        for armed in [false, true] {
+            let gone = OverlayFacts { peers: 0, ..holding };
+            assert_eq!(overlay_obstacle(gone, armed), Some(("no_peer", 0)));
+            let elsewhere = OverlayFacts { holds_cursor: false, ..holding };
+            assert_eq!(overlay_obstacle(elsewhere, armed), Some(("cursor_elsewhere", 0)));
+            let locked = OverlayFacts { block_bits: InputBlock::Lock as u8, ..holding };
+            assert_eq!(
+                overlay_obstacle(locked, armed),
+                Some(("input_blocked", InputBlock::Lock as u32))
+            );
+            let stopping = OverlayFacts { shutting_down: true, ..locked };
+            assert_eq!(overlay_obstacle(stopping, armed), Some(("shutdown", 0)));
+        }
+    }
+
+    #[test]
+    fn silent_timeout_and_resume_before_socket_close_retain_the_topology() {
+        let local = HostId::from_u128(31);
+        let peer = HostId::from_u128(32);
+        let mut input = InputStatus::new(local, true);
+        input.connected(peer);
+        assert_eq!(input.sleep_disconnect(peer, false), None);
+        assert_eq!(
+            input.sleep_disconnect(peer, true),
+            Some(InputAvailability::Available)
+        );
+        input.routes_before_sleep.insert(peer);
+        assert_eq!(
+            input.sleep_disconnect(peer, false),
+            Some(InputAvailability::Available)
+        );
+        Arc::make_mut(&mut input.hosts).report(peer, 2, InputAvailability::Asleep, Some(5));
+        assert_eq!(
+            input.sleep_disconnect(peer, false),
+            Some(InputAvailability::Asleep)
+        );
+    }
+}
