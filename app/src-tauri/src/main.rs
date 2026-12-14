@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
@@ -15,6 +15,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 pub(crate) struct TrayController {
     menu: Menu<tauri::Wry>,
     active: MenuItem<tauri::Wry>,
+    stay: CheckMenuItem<tauri::Wry>,
     icon_normal: Image<'static>,
     icon_dot: Image<'static>,
     state: Mutex<TraySyncState>,
@@ -27,18 +28,22 @@ struct TraySyncState {
     last_label: Option<(String, bool)>,
     last_tooltip: String,
     last_dot: bool,
+    /// The "Stay here" item as last drawn: text, ticked, enabled.
+    last_stay: Option<(String, bool, bool)>,
 }
 
 impl TrayController {
     fn new(
         menu: Menu<tauri::Wry>,
         active: MenuItem<tauri::Wry>,
+        stay: CheckMenuItem<tauri::Wry>,
         icon_normal: Image<'static>,
     ) -> Self {
         let icon_dot = make_tray_dot_icon(&icon_normal);
         Self {
             menu,
             active,
+            stay,
             icon_normal,
             icon_dot,
             state: Mutex::new(TraySyncState {
@@ -72,10 +77,19 @@ impl TrayController {
             _ => None,
         };
 
+        // "Stay here": the cursor is kept on the computer it is on.
+        let staying = !snapshot["stay"].is_null();
+        let others = snapshot["peers"]
+            .as_array()
+            .is_some_and(|peers| peers.iter().any(|p| p["id"] != local["id"] && p["online"] == true));
+        let desired_stay = (format!("Stay on {host_name}"), staying, staying || others);
+        let staying_tooltip = format!("Seam · Staying on {host_name}");
+
         let desired_tooltip = match upd_state {
             "ready" => "Seam · Restart to update",
             "available" | "downloading" => "Seam · Update available",
             "error" if avail.is_some() => "Seam · Update available",
+            _ if staying => staying_tooltip.as_str(),
             _ => "Seam",
         };
 
@@ -87,6 +101,13 @@ impl TrayController {
             let _ = self.active.set_text(&active_text);
             st.last_active = active_text;
         }
+        // Always set the tick: a click on the item changes it before Seam has answered.
+        let _ = self.stay.set_checked(desired_stay.1);
+        if st.last_stay.as_ref() != Some(&desired_stay) {
+            let _ = self.stay.set_text(&desired_stay.0);
+            let _ = self.stay.set_enabled(desired_stay.2);
+            st.last_stay = Some(desired_stay);
+        }
 
         if st.last_label != desired_item {
             match (&desired_item, &st.update_item) {
@@ -96,8 +117,9 @@ impl TrayController {
                 }
                 (Some((text, enabled)), None) => {
                     if let Ok(item) = MenuItem::with_id(app, "update", text, *enabled, None::<&str>) {
-                        // Insert right after "Open Seam" (0) and "Active computer" (1).
-                        if self.menu.insert(&item, 2).is_ok() {
+                        // Insert right after "Open Seam" (0), "Active computer" (1) and
+                        // "Stay here" (2).
+                        if self.menu.insert(&item, 3).is_ok() {
                             st.update_item = Some(item);
                         }
                     }
@@ -206,9 +228,20 @@ fn show_fatal_error(message: &str) {
         .status();
 }
 
+/// Linux has no dialog of its own: ask whichever desktop helper is installed, and say it on the
+/// terminal too. The text is passed as an argument, so nothing in it is read as a command.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn show_fatal_error(message: &str) {
     eprintln!("{message}");
+    let helpers: [(&str, &[&str]); 2] = [
+        ("zenity", &["--error", "--no-markup", "--title", "Seam", "--text"]),
+        ("kdialog", &["--title", "Seam", "--error"]),
+    ];
+    for (program, args) in helpers {
+        if std::process::Command::new(program).args(args).arg(message).status().is_ok() {
+            return;
+        }
+    }
 }
 
 fn show_window(app: &AppHandle) {
@@ -247,6 +280,10 @@ pub(crate) fn shutdown_engine(app: &AppHandle) {
 }
 
 fn main() {
+    // Before anything else: a helper process of this same program does its one job and exits
+    // here, without a window, a tray icon or the single-instance check.
+    #[cfg(feature = "real-engine")]
+    seam_daemon::run_helper_process_if_asked();
     let login = tauri_plugin_autostart::Builder::new()
         .app_name("Seam")
         .arg("--background");
@@ -264,9 +301,11 @@ fn main() {
             let startup_effect = updater::consume_startup_effect(app.handle());
             let show = MenuItem::with_id(app, "show", "Open Seam", true, None::<&str>)?;
             let active = MenuItem::with_id(app, "active", "Active computer", false, None::<&str>)?;
+            let stay =
+                CheckMenuItem::with_id(app, "stay", "Stay on this computer", false, false, None::<&str>)?;
             let separator = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &active, &separator, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &active, &stay, &separator, &quit])?;
             let base_icon = app
                 .default_window_icon()
                 .expect("bundled Seam icon")
@@ -280,6 +319,7 @@ fn main() {
                 .show_menu_on_left_click(cfg!(target_os = "macos"))
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_window(app),
+                    "stay" => bridge::toggle_stay(app.clone()),
                     "update" => {
                         show_window(app);
                         if let Some(window) = app.get_webview_window("main") {
@@ -304,7 +344,7 @@ fn main() {
                     }
                 })
                 .build(app)?;
-            app.manage(TrayController::new(menu, active, base_icon));
+            app.manage(TrayController::new(menu, active, stay, base_icon));
             if let Err(message) = bridge::attach(app.handle(), startup_effect.show_updated_notice) {
                 // A release build has no console, so without this the app would just vanish.
                 show_fatal_error(&message);
@@ -344,6 +384,11 @@ fn main() {
             bridge::set_host_lock_arrangement,
             bridge::revert_layout,
             bridge::set_options,
+            bridge::set_hotkey,
+            bridge::reset_hotkey,
+            bridge::record_hotkeys,
+            bridge::set_stay,
+            bridge::get_shortcuts,
             bridge::cancel_transfer,
             bridge::request_permissions,
             bridge::request_permission,

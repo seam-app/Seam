@@ -614,6 +614,14 @@ impl Inject for WindowsInject {
         send_wheel_deltas(send_x, send_y);
     }
 
+    fn lock_screen(&self) {
+        // Win+L is handled by the system before any application and cannot be injected.
+        // SAFETY: no arguments; the call only asks the system to lock the session.
+        if let Err(error) = unsafe { windows::Win32::System::Shutdown::LockWorkStation() } {
+            tracing::warn!(%error, "the system refused to lock the screen");
+        }
+    }
+
     fn key(&self, usage: u16, down: bool) {
         let Some(sc) = hid_to_win_scancode(usage) else {
             tracing::trace!(usage, down, "Ignoring unmapped HID key usage");

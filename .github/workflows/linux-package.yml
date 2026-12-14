@@ -1,0 +1,417 @@
+name: Linux package
+
+# The Linux half of a release, without a release: builds the AppImage, the .deb and the .rpm the
+# way the Release workflow does, signs them with a key made for this run and thrown away, then
+# installs, upgrades, starts and removes them. Nothing is published. The files of the
+# "repository" build are kept as an artifact of the run, so a person with a Linux computer can
+# try the build before it is released; the in-app updater of such a build cannot update it,
+# because its signatures are not the real ones.
+#
+# Two builds, side by side:
+#   repository   the version in the repository, as a release tagged today would be.
+#   beta         the same source as "<next patch version>-beta.1" (nothing is committed), because
+#                a beta is where a package version can go wrong: the package managers order
+#                "X.Y.Z-beta.N" differently from Seam. This build also makes beta.2 and the
+#                release that follows and installs the three one over the other, with apt on
+#                this runner and with dnf and rpm in a Fedora container.
+#
+# Manual only. Keep the build steps in step with the build-linux job of release.yml.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-package-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TAURI_CLI_VERSION: '2.12.6'
+  CARGO_TERM_COLOR: always
+  # Where the .rpm is installed for real. A numbered release, so that the run says what it ran on.
+  FEDORA_IMAGE: 'quay.io/fedora/fedora:44'
+
+jobs:
+  package:
+    name: Build, install and start the Linux packages (${{ matrix.build }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [repository, beta]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev \
+            pkg-config patchelf file rpm xdg-utils xvfb dbus acl xdotool xinput
+
+      - name: Ensure stable Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+        with:
+          key: ${{ matrix.build }}
+
+      - name: Cache Tauri CLI
+        id: tauri-cli-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: tauri-cli-linux-${{ env.TAURI_CLI_VERSION }}
+
+      - name: Install Tauri CLI
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --version "=${{ env.TAURI_CLI_VERSION }}" --locked
+
+      - name: Choose the version of this build
+        run: |
+          set -euo pipefail
+          VERSION="$(jq -r '.version' app/src-tauri/tauri.conf.json)"
+          BASE="${VERSION%%-*}"
+          # The release after this one, and the two betas before it.
+          NEXT="${BASE%.*}.$(( ${BASE##*.} + 1 ))"
+          if [ "${{ matrix.build }}" = "beta" ]; then
+            jq --arg v "$NEXT-beta.1" '.version = $v' app/src-tauri/tauri.conf.json > "$RUNNER_TEMP/conf.json"
+            cp "$RUNNER_TEMP/conf.json" app/src-tauri/tauri.conf.json
+            sed -i "s/^version = \"$VERSION\"$/version = \"$NEXT-beta.1\"/" Cargo.toml app/src-tauri/Cargo.toml
+            VERSION="$NEXT-beta.1"
+            grep -q "^version = \"$VERSION\"$" Cargo.toml
+            grep -q "^version = \"$VERSION\"$" app/src-tauri/Cargo.toml
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "NEXT=$NEXT" >> "$GITHUB_ENV"
+          echo "Building Seam $VERSION."
+
+      - name: Build the Linux bundles
+        working-directory: app/src-tauri
+        run: cargo tauri build --bundles appimage,deb,rpm
+
+      - name: Name, check and sign the artifacts with a throw-away key
+        run: |
+          set -euo pipefail
+          echo "as the bundler wrote them: deb $(dpkg-deb --field target/release/bundle/deb/*.deb Version), rpm $(rpm -qp --queryformat '%{VERSION}-%{RELEASE}' target/release/bundle/rpm/*.rpm)"
+          cargo tauri signer generate --ci -p "" -w "$RUNNER_TEMP/throwaway.key" >/dev/null
+          export TAURI_SIGNING_PRIVATE_KEY="$(cat "$RUNNER_TEMP/throwaway.key")"
+          export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+          bash scripts/linux-release-artifacts.sh target/release/bundle "$RUNNER_TEMP/linux-dist" "$VERSION"
+          rm -f "$RUNNER_TEMP/throwaway.key" "$RUNNER_TEMP/throwaway.key.pub"
+          # The program does not link ALSA and the packages do not ask for it.
+          if ldd target/release/seam-app | grep -i asound; then
+            echo "::error::seam-app links ALSA"; exit 1
+          fi
+          if dpkg-deb --field "$RUNNER_TEMP/linux-dist/Seam_${VERSION}_amd64.deb" Depends | grep -i asound; then
+            echo "::error::the .deb depends on ALSA"; exit 1
+          fi
+
+      # The manifest generator against the real file names, with stand-ins for the other systems:
+      # once with Linux, and once as a release whose Linux build failed.
+      - name: Write the update manifests from these artifacts
+        run: |
+          set -euo pipefail
+          DIST="$RUNNER_TEMP/linux-dist"
+          for KIND in with-linux without-linux; do
+            MANIFESTS="$RUNNER_TEMP/manifests-$KIND"
+            mkdir -p "$MANIFESTS"
+            if [ "$KIND" = "with-linux" ]; then cp "$DIST"/* "$MANIFESTS/"; fi
+            for NAME in "Seam_${VERSION}_x64-setup.exe" "Seam_${VERSION}_universal.app.tar.gz"; do
+              echo stand-in > "$MANIFESTS/$NAME"
+              echo c3RhbmQtaW4= > "$MANIFESTS/$NAME.sig"
+            done
+            echo stand-in > "$MANIFESTS/Seam_${VERSION}_universal.dmg"
+            NOTES="test" python3 scripts/release-manifests.py --dist "$MANIFESTS" --version "$VERSION" \
+              --tag "v$VERSION" --repo example/current --legacy-repo example/legacy --linux auto
+            jq -e '.platforms | has("windows-x86_64") and has("darwin-universal")' "$MANIFESTS/latest-v2.json"
+            jq -e '.platforms | has("linux-x86_64") | not' "$MANIFESTS/latest.json"
+          done
+          jq -e '.platforms["linux-x86_64-deb"].url | endswith("_amd64.deb")' "$RUNNER_TEMP/manifests-with-linux/latest-v2.json"
+          jq -e '.platforms | keys | map(select(startswith("linux"))) | length == 0' "$RUNNER_TEMP/manifests-without-linux/latest-v2.json"
+          # Without --linux auto a release without Linux files is refused, as before.
+          if NOTES="test" python3 scripts/release-manifests.py --dist "$RUNNER_TEMP/manifests-without-linux" --version "$VERSION" \
+               --tag "v$VERSION" --repo example/current --legacy-repo example/legacy; then
+            echo "::error::a release without Linux files was accepted without being asked to"; exit 1
+          fi
+
+      # A beta must be older than the release it leads to, for apt and for rpm alike. The three
+      # packages are made by the bundler from the program just built; only their version differs.
+      - name: "Upgrade order: beta.1, beta.2, then the release (apt here, dnf and rpm on Fedora)"
+        if: matrix.build == 'beta'
+        run: |
+          set -euo pipefail
+          CHAIN="$RUNNER_TEMP/chain"
+          mkdir -p "$CHAIN"
+          for V in "$NEXT-beta.1" "$NEXT-beta.2" "$NEXT"; do
+            rm -rf target/release/bundle/deb target/release/bundle/rpm
+            (cd app/src-tauri && cargo tauri bundle --bundles deb,rpm --config "{\"version\":\"$V\"}")
+            cp target/release/bundle/deb/*.deb "$CHAIN/$V.deb"
+            cp target/release/bundle/rpm/*.rpm "$CHAIN/$V.rpm"
+            echo "$V as the bundler wrote it: deb $(dpkg-deb --field "$CHAIN/$V.deb" Version), rpm $(rpm -qp --queryformat '%{VERSION}-%{RELEASE}' "$CHAIN/$V.rpm")"
+            bash scripts/linux-deb-version.sh "$CHAIN/$V.deb" "$V"
+          done
+          chmod 755 "$CHAIN" && chmod 644 "$CHAIN"/*
+
+          # Why the .deb version is rewritten: as the bundler writes it, dpkg calls the beta
+          # newer than its release.
+          dpkg --compare-versions "$NEXT-beta.1" gt "$NEXT"
+          dpkg --compare-versions "$NEXT~beta.1" lt "$NEXT~beta.2"
+          dpkg --compare-versions "$NEXT~beta.2" lt "$NEXT"
+
+          PACKAGE="$(dpkg-deb --field "$CHAIN/$NEXT.deb" Package)"
+          installed() { dpkg-query -W -f '${Version}' "$PACKAGE"; }
+          RULE=/etc/udev/rules.d/60-seam-uinput.rules
+
+          echo "--- apt: beta.1"
+          sudo apt-get install -y "$CHAIN/$NEXT-beta.1.deb"
+          [ "$(installed)" = "$NEXT~beta.1" ]
+          # Installing switches nothing on.
+          test ! -e "$RULE"
+          test ! -e /usr/lib/udev/rules.d/60-seam-uinput.rules
+          [ "$(sh /usr/share/seam/wayland-control.sh status)" = "disabled" ]
+          sudo sh /usr/share/seam/wayland-control.sh enable
+          diff "$RULE" packaging/linux/60-seam-uinput.rules
+          [ "$(sh /usr/share/seam/wayland-control.sh status)" = "enabled" ]
+
+          echo "--- apt: beta.2 over beta.1"
+          sudo apt-get install -y "$CHAIN/$NEXT-beta.2.deb"
+          [ "$(installed)" = "$NEXT~beta.2" ]
+          test -e "$RULE"   # an update keeps the person's choice
+
+          echo "--- apt: the release over beta.2"
+          sudo apt-get install -y "$CHAIN/$NEXT.deb"
+          [ "$(installed)" = "$NEXT" ]
+          test -e "$RULE"
+
+          echo "--- apt: going back to a beta is refused"
+          if sudo apt-get install -y "$CHAIN/$NEXT-beta.2.deb"; then
+            echo "::error::apt installed a beta over its release without being asked to downgrade"; exit 1
+          fi
+          [ "$(installed)" = "$NEXT" ]
+
+          echo "--- apt: removing the package takes the permission away"
+          # Stand-in for what udev gives a signed-in person while the rule is on. The runner
+          # has no such session, so udev itself gives nothing here.
+          sudo setfacl -m "u:$(id -un):rw" /dev/uinput
+          test -w /dev/uinput
+          sudo apt-get remove -y "$PACKAGE"
+          test ! -e "$RULE"
+          if test -w /dev/uinput; then
+            echo "::error::/dev/uinput is still open to this user after the package was removed"; getfacl /dev/uinput; exit 1
+          fi
+          test ! -e /usr/bin/seam-app
+
+          echo "--- Fedora: dnf and rpm"
+          RPM_PACKAGE="$(rpm -qp --queryformat '%{NAME}' "$CHAIN/$NEXT.rpm")"
+          docker run --rm -v "$CHAIN:/chain:ro" -e NEXT="$NEXT" -e PACKAGE="$RPM_PACKAGE" "$FEDORA_IMAGE" bash -euc '
+            cat /etc/fedora-release; rpm --version
+            RULE=/etc/udev/rules.d/60-seam-uinput.rules
+            installed() { rpm -q --queryformat "%{VERSION}" "$PACKAGE"; }
+            cd /chain
+            # dnf finds what the package requires in Fedora itself, or fails here.
+            dnf install -y --nogpgcheck "./$NEXT-beta.1.rpm"
+            [ "$(installed)" = "$NEXT~beta.1" ]
+            test -x /usr/bin/seam-app
+            test ! -e "$RULE"
+            sh /usr/share/seam/wayland-control.sh enable
+            test -e "$RULE"
+            dnf install -y --nogpgcheck "./$NEXT-beta.2.rpm"
+            [ "$(installed)" = "$NEXT~beta.2" ]
+            test -e "$RULE"
+            dnf install -y --nogpgcheck "./$NEXT.rpm"
+            [ "$(installed)" = "$NEXT" ]
+            test -e "$RULE"
+            if rpm -U "./$NEXT-beta.2.rpm"; then echo "rpm installed a beta over its release"; exit 1; fi
+            [ "$(installed)" = "$NEXT" ]
+            # The program finds its libraries on Fedora (it is not started: no display here).
+            if ldd /usr/bin/seam-app | grep "not found"; then exit 1; fi
+            dnf remove -y "$PACKAGE"
+            test ! -e "$RULE"
+            test ! -e /usr/bin/seam-app
+            echo "Fedora: beta.1, beta.2, release, refusal to go back and removal are all as they should be."
+          '
+
+      # The install script, with the release replaced by the files just built: a stand-in `curl`
+      # answers the requests the script makes.
+      - name: Run the install script against these artifacts
+        run: |
+          set -euo pipefail
+          DIST="$RUNNER_TEMP/linux-dist"
+          STUB="$RUNNER_TEMP/stub"
+          SERVED="$RUNNER_TEMP/served"
+          SUMS="Seam_${VERSION}_linux.sha256"
+          mkdir -p "$STUB" "$SERVED"
+          cp "$DIST"/* "$SERVED/"
+          echo "https://github.com/seam-app/Seam/releases/tag/v$VERSION" > "$STUB/latest"
+          : > "$STUB/requests"
+          cat > "$STUB/curl" <<STUBCURL
+          #!/usr/bin/env bash
+          # Stand-in for curl: where "latest" leads, or one file of the release.
+          OUT=""; URL=""
+          while [ \$# -gt 0 ]; do
+            case "\$1" in
+              -o) OUT="\$2"; shift ;;
+              http*) URL="\$1" ;;
+            esac
+            shift
+          done
+          echo "\$URL" >> "$STUB/requests"
+          case "\$URL" in
+            https://github.com/seam-app/Seam/releases/latest) tr -d '\n' < "$STUB/latest" ;;
+            https://github.com/seam-app/Seam/releases/download/v$VERSION/*)
+              FILE="$SERVED/\$(basename "\$URL")"
+              [ -f "\$FILE" ] || exit 22
+              if [ -n "\$OUT" ]; then cp "\$FILE" "\$OUT"; else cat "\$FILE"; fi ;;
+            *) exit 22 ;;
+          esac
+          STUBCURL
+          sed -i 's/^          //' "$STUB/curl"
+          chmod +x "$STUB/curl"
+          run() { PATH="$STUB:$PATH" SEAM_INSTALL=appimage "$@" bash scripts/install-linux.sh; }
+          APP="$HOME/.local/bin/Seam.AppImage"
+          RULE=/etc/udev/rules.d/60-seam-uinput.rules
+
+          echo "--- AppImage, not a Wayland session: the udev rule is not offered"
+          run env
+          test -x "$APP"
+          cmp "$APP" "$DIST/Seam_${VERSION}_amd64.AppImage"
+          grep -q "^Exec=\"$APP\"$" "$HOME/.local/share/applications/seam.desktop"
+          test ! -e "$RULE"
+
+          echo "--- a Wayland session and nobody to ask: the answer is no"
+          run env WAYLAND_DISPLAY=wayland-0 < /dev/null
+          test ! -e "$RULE"
+          run env WAYLAND_DISPLAY=wayland-0 SEAM_UDEV_RULE=0
+          test ! -e "$RULE"
+
+          echo "--- asked for: the rule is written, and it is the rule the packages ship"
+          run env SEAM_UDEV_RULE=1
+          diff <(grep -v '^#' "$RULE") <(grep -v '^#' packaging/linux/60-seam-uinput.rules)
+          sudo rm "$RULE"
+
+          # Every case below must end with nothing installed.
+          refused() {
+            local why="$1"; shift
+            rm -f "$APP"
+            if run "$@"; then
+              echo "::error::the install script installed although $why"; exit 1
+            fi
+            test ! -e "$APP"
+            echo "refused: $why"
+          }
+          echo "--- refusals"
+          sed -i 's/^[0-9a-f]\{8\}/00000000/' "$SERVED/$SUMS"
+          refused "the download does not match its checksum" env
+          rm "$SERVED/$SUMS"
+          refused "the release publishes no checksums" env
+          grep -v 'AppImage' "$DIST/$SUMS" > "$SERVED/$SUMS"
+          refused "the checksums have no line for the file" env
+          sed 's/^[0-9a-f]\{64\}/null/' "$DIST/$SUMS" > "$SERVED/$SUMS"
+          refused "the checksum is not a SHA-256" env
+          sed 's/^\([0-9a-f]\{40\}\)[0-9a-f]*/\1/' "$DIST/$SUMS" > "$SERVED/$SUMS"
+          refused "the checksum is cut short" env
+          { cat "$DIST/$SUMS"; sed 's/^[0-9a-f]\{8\}/00000000/' "$DIST/$SUMS"; } > "$SERVED/$SUMS"
+          refused "two lines name the file" env
+          cp "$DIST/$SUMS" "$SERVED/$SUMS"
+          echo "https://example.invalid/seam-app/Seam/releases/tag/v$VERSION" > "$STUB/latest"
+          refused "'latest' leads to another site" env
+          echo "https://github.com/seam-app/Seam/releases/tag/v$VERSION/../../evil" > "$STUB/latest"
+          refused "'latest' leads to something that is not a version" env
+          echo "https://github.com/seam-app/Seam/releases/tag/v$VERSION" > "$STUB/latest"
+          refused "the version asked for is not a version" env SEAM_VERSION="$VERSION/../x"
+          # Not one request left the project's releases.
+          if grep -v '^https://github.com/seam-app/Seam/releases/' "$STUB/requests"; then
+            echo "::error::the install script asked another address"; exit 1
+          fi
+
+          echo "--- a version asked for by name"
+          run env SEAM_VERSION="$VERSION"
+          cmp "$APP" "$DIST/Seam_${VERSION}_amd64.AppImage"
+
+          echo "--- the .deb, through apt"
+          PATH="$STUB:$PATH" SEAM_INSTALL=deb bash scripts/install-linux.sh
+          dpkg -s seam | grep -E '^(Status|Version)'
+          test -x /usr/bin/seam-app
+          test -f /usr/share/seam/60-seam-uinput.rules
+          test ! -e "$RULE"
+          test ! -e /usr/lib/udev/rules.d/60-seam-uinput.rules
+          ls -l /dev/uinput
+
+      # Started for real on the runner: the engine, the window (on a throw-away X server) and a
+      # session bus. Twenty seconds without a crash is all this claims.
+      - name: Start the installed program and the AppImage
+        run: |
+          set -euo pipefail
+          # -noreset: the server must not start afresh when its last client leaves.
+          Xvfb :97 -screen 0 1280x800x24 -nolisten tcp -noreset &
+          sleep 2
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg" DISPLAY=:97
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          start() {
+            local label="$1"; shift
+            local log="$RUNNER_TEMP/start-$label.log"
+            local code=0
+            dbus-run-session -- timeout --signal=TERM 20 "$@" > "$log" 2>&1 || code=$?
+            tail -n 30 "$log"
+            if grep -q 'panicked' "$log"; then
+              echo "::error::$label panicked"; exit 1
+            fi
+            # 124: still running when the time was up, which is what a healthy start looks like.
+            if [ "$code" != 124 ]; then
+              echo "::error::$label exited on its own with code $code"; exit 1
+            fi
+            echo "$label ran for 20 seconds."
+          }
+          start deb /usr/bin/seam-app
+          # Whether this AppImage starts without the extract-and-run fallback (needs FUSE on the host).
+          "$RUNNER_TEMP/linux-dist/Seam_${VERSION}_amd64.AppImage" --appimage-version || echo "note: the AppImage runtime did not start directly on this runner"
+          APPIMAGE_EXTRACT_AND_RUN=1 start appimage "$RUNNER_TEMP/linux-dist/Seam_${VERSION}_amd64.AppImage"
+
+      # Never trap the user, with the program as it is shipped: a key pressed through the X test
+      # extension stays down when the program that pressed it dies, because the X server never
+      # lets go of it. Seam's watchdog process has to. xdotool presses the key here, so that
+      # nothing of Seam is in the way of the kill.
+      - name: A killed Seam leaves no key held down
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg" DISPLAY=:97
+          key_down() { xinput query-state "Virtual core XTEST keyboard" | grep -q 'key\[38\]=down'; }
+          wait_for() { local n=0; until "$@"; do n=$((n + 1)); [ "$n" -lt 200 ] || return 1; sleep 0.1; done; }
+          watchdog_runs() { pgrep -x seam-x11-watch >/dev/null; }
+          watchdog_gone() { ! watchdog_runs; }
+          key_up() { ! key_down; }
+
+          echo "--- control: nothing lets go of the key by itself"
+          xdotool keydown a
+          sleep 1
+          key_down || { echo "::error::the control key press was not seen"; exit 1; }
+
+          echo "--- the watchdog of the shipped program, started the way Seam starts it"
+          # Its input is at its end at once, which is what the watchdog sees when Seam dies.
+          timeout 10 /usr/bin/seam-app --x11-release-watchdog < /dev/null
+          key_up || { echo "::error::the watchdog did not let go of the key"; exit 1; }
+
+          echo "--- the whole program, killed with SIGKILL"
+          dbus-run-session -- /usr/bin/seam-app > "$RUNNER_TEMP/start-kill.log" 2>&1 &
+          wait_for watchdog_runs || { tail -n 30 "$RUNNER_TEMP/start-kill.log"; echo "::error::the running program has no watchdog process"; exit 1; }
+          xdotool keydown a
+          key_down
+          SEAM="$(pgrep -x seam-app)"
+          BEFORE="$(date +%s%N)"
+          kill -9 $SEAM
+          wait_for key_up || { echo "::error::a key is still down after Seam was killed"; exit 1; }
+          echo "The key was let go within $(( ($(date +%s%N) - BEFORE) / 1000000 )) ms of kill -9 (measured in steps of 100 ms)."
+          wait_for watchdog_gone || { echo "::error::the watchdog outlived its work"; exit 1; }
+          pkill -f WebKit || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.build == 'repository'
+        with:
+          name: Seam-linux-test-build
+          if-no-files-found: error
+          path: ${{ runner.temp }}/linux-dist/

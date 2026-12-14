@@ -615,11 +615,256 @@ pub const fn is_modifier(usage: u16) -> bool {
     matches!(usage, hid::KEY_LEFT_CONTROL..=hid::KEY_RIGHT_GUI)
 }
 
+/// Linux input event codes (`KEY_*` in `linux/input-event-codes.h`) against USB HID usages.
+///
+/// The same numbers serve three places: the kernel's event devices and `uinput`, libei, and the X
+/// server, whose keycode is the event code plus [`X11_KEYCODE_OFFSET`] under the `evdev` rules that
+/// every current X server and XWayland use. Like the other two tables this is a bijection; the one
+/// HID usage that shares a code (`KEY_NON_US_HASH`) is handled in [`hid_to_evdev`].
+pub const EVDEV_HID_TABLE: &[(u16, u16)] = &[
+    (1, hid::KEY_ESCAPE),
+    (2, hid::KEY_1),
+    (3, hid::KEY_2),
+    (4, hid::KEY_3),
+    (5, hid::KEY_4),
+    (6, hid::KEY_5),
+    (7, hid::KEY_6),
+    (8, hid::KEY_7),
+    (9, hid::KEY_8),
+    (10, hid::KEY_9),
+    (11, hid::KEY_0),
+    (12, hid::KEY_MINUS),
+    (13, hid::KEY_EQUAL),
+    (14, hid::KEY_BACKSPACE),
+    (15, hid::KEY_TAB),
+    (16, hid::KEY_Q),
+    (17, hid::KEY_W),
+    (18, hid::KEY_E),
+    (19, hid::KEY_R),
+    (20, hid::KEY_T),
+    (21, hid::KEY_Y),
+    (22, hid::KEY_U),
+    (23, hid::KEY_I),
+    (24, hid::KEY_O),
+    (25, hid::KEY_P),
+    (26, hid::KEY_LEFT_BRACKET),
+    (27, hid::KEY_RIGHT_BRACKET),
+    (28, hid::KEY_ENTER),
+    (29, hid::KEY_LEFT_CONTROL),
+    (30, hid::KEY_A),
+    (31, hid::KEY_S),
+    (32, hid::KEY_D),
+    (33, hid::KEY_F),
+    (34, hid::KEY_G),
+    (35, hid::KEY_H),
+    (36, hid::KEY_J),
+    (37, hid::KEY_K),
+    (38, hid::KEY_L),
+    (39, hid::KEY_SEMICOLON),
+    (40, hid::KEY_QUOTE),
+    (41, hid::KEY_GRAVE),
+    (42, hid::KEY_LEFT_SHIFT),
+    (43, hid::KEY_BACKSLASH),
+    (44, hid::KEY_Z),
+    (45, hid::KEY_X),
+    (46, hid::KEY_C),
+    (47, hid::KEY_V),
+    (48, hid::KEY_B),
+    (49, hid::KEY_N),
+    (50, hid::KEY_M),
+    (51, hid::KEY_COMMA),
+    (52, hid::KEY_PERIOD),
+    (53, hid::KEY_SLASH),
+    (54, hid::KEY_RIGHT_SHIFT),
+    (55, hid::KEY_KP_MULTIPLY),
+    (56, hid::KEY_LEFT_ALT),
+    (57, hid::KEY_SPACE),
+    (58, hid::KEY_CAPS_LOCK),
+    (59, hid::KEY_F1),
+    (60, hid::KEY_F2),
+    (61, hid::KEY_F3),
+    (62, hid::KEY_F4),
+    (63, hid::KEY_F5),
+    (64, hid::KEY_F6),
+    (65, hid::KEY_F7),
+    (66, hid::KEY_F8),
+    (67, hid::KEY_F9),
+    (68, hid::KEY_F10),
+    (69, hid::KEY_NUM_LOCK),
+    (70, hid::KEY_SCROLL_LOCK),
+    (71, hid::KEY_KP_7),
+    (72, hid::KEY_KP_8),
+    (73, hid::KEY_KP_9),
+    (74, hid::KEY_KP_MINUS),
+    (75, hid::KEY_KP_4),
+    (76, hid::KEY_KP_5),
+    (77, hid::KEY_KP_6),
+    (78, hid::KEY_KP_PLUS),
+    (79, hid::KEY_KP_1),
+    (80, hid::KEY_KP_2),
+    (81, hid::KEY_KP_3),
+    (82, hid::KEY_KP_0),
+    (83, hid::KEY_KP_DECIMAL),
+    (86, hid::KEY_NON_US_BACKSLASH), // KEY_102ND
+    (87, hid::KEY_F11),
+    (88, hid::KEY_F12),
+    (89, hid::KEY_INTERNATIONAL1),  // KEY_RO
+    (92, hid::KEY_INTERNATIONAL4),  // KEY_HENKAN
+    (93, hid::KEY_INTERNATIONAL2),  // KEY_KATAKANAHIRAGANA
+    (94, hid::KEY_INTERNATIONAL5),  // KEY_MUHENKAN
+    (96, hid::KEY_KP_ENTER),
+    (97, hid::KEY_RIGHT_CONTROL),
+    (98, hid::KEY_KP_DIVIDE),
+    (99, hid::KEY_PRINT_SCREEN),    // KEY_SYSRQ
+    (100, hid::KEY_RIGHT_ALT),
+    (102, hid::KEY_HOME),
+    (103, hid::KEY_UP_ARROW),
+    (104, hid::KEY_PAGE_UP),
+    (105, hid::KEY_LEFT_ARROW),
+    (106, hid::KEY_RIGHT_ARROW),
+    (107, hid::KEY_END),
+    (108, hid::KEY_DOWN_ARROW),
+    (109, hid::KEY_PAGE_DOWN),
+    (110, hid::KEY_INSERT),
+    (111, hid::KEY_DELETE),
+    (113, hid::KEY_MUTE),
+    (114, hid::KEY_VOLUME_DOWN),
+    (115, hid::KEY_VOLUME_UP),
+    (117, hid::KEY_KP_EQUAL),
+    (119, hid::KEY_PAUSE),
+    (121, hid::KEY_KP_COMMA),
+    (122, hid::KEY_LANG1),          // KEY_HANGEUL
+    (123, hid::KEY_LANG2),          // KEY_HANJA
+    (124, hid::KEY_INTERNATIONAL3), // KEY_YEN
+    (125, hid::KEY_LEFT_GUI),       // KEY_LEFTMETA
+    (126, hid::KEY_RIGHT_GUI),      // KEY_RIGHTMETA
+    (127, hid::KEY_APPLICATION),    // KEY_COMPOSE
+    (183, hid::KEY_F13),
+    (184, hid::KEY_F14),
+    (185, hid::KEY_F15),
+    (186, hid::KEY_F16),
+    (187, hid::KEY_F17),
+    (188, hid::KEY_F18),
+    (189, hid::KEY_F19),
+    (190, hid::KEY_F20),
+    (191, hid::KEY_F21),
+    (192, hid::KEY_F22),
+    (193, hid::KEY_F23),
+    (194, hid::KEY_F24),
+];
+
+/// An X11 keycode is the Linux event code plus this, under the `evdev` keycode rules.
+pub const X11_KEYCODE_OFFSET: u16 = 8;
+
+/// Convert a Linux input event code (`KEY_*`) to a USB HID Usage Page `0x07` code.
+pub fn evdev_to_hid(code: u16) -> Option<u16> {
+    EVDEV_HID_TABLE
+        .iter()
+        .find_map(|&(c, usage)| (c == code).then_some(usage))
+}
+
+/// Convert a USB HID Usage Page `0x07` code to a Linux input event code (`KEY_*`).
+pub fn hid_to_evdev(usage: u16) -> Option<u16> {
+    // The kernel gives ISO Non-US Hash the same code as Backslash, as Windows does.
+    if usage == hid::KEY_NON_US_HASH {
+        return Some(43);
+    }
+    EVDEV_HID_TABLE
+        .iter()
+        .find_map(|&(c, h)| (h == usage).then_some(c))
+}
+
+/// Convert an X11 keycode to a USB HID usage (see [`X11_KEYCODE_OFFSET`]).
+pub fn x11_keycode_to_hid(keycode: u8) -> Option<u16> {
+    evdev_to_hid(u16::from(keycode).checked_sub(X11_KEYCODE_OFFSET)?)
+}
+
+/// Convert a USB HID usage to an X11 keycode (see [`X11_KEYCODE_OFFSET`]).
+pub fn hid_to_x11_keycode(usage: u16) -> Option<u8> {
+    u8::try_from(hid_to_evdev(usage)? + X11_KEYCODE_OFFSET).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn linux_table_is_strict_bijection() {
+        let mut codes = HashSet::new();
+        let mut usages = HashSet::new();
+        for &(code, usage) in EVDEV_HID_TABLE {
+            assert!(codes.insert(code), "duplicate Linux event code in EVDEV_HID_TABLE: {code}");
+            assert!(usages.insert(usage), "duplicate HID usage in EVDEV_HID_TABLE: 0x{usage:02X}");
+            assert_eq!(evdev_to_hid(code), Some(usage));
+            assert_eq!(hid_to_evdev(usage), Some(code));
+            let keycode = hid_to_x11_keycode(usage).expect("every table entry fits an X11 keycode");
+            assert_eq!(u16::from(keycode), code + X11_KEYCODE_OFFSET);
+            assert_eq!(x11_keycode_to_hid(keycode), Some(usage));
+        }
+    }
+
+    /// Spot checks against `linux/input-event-codes.h`, so a slip in the table cannot hide behind
+    /// the round trip.
+    #[test]
+    fn linux_codes_match_the_kernel_header() {
+        let cases = [
+            (hid::KEY_A, 30),
+            (hid::KEY_Z, 44),
+            (hid::KEY_1, 2),
+            (hid::KEY_0, 11),
+            (hid::KEY_ENTER, 28),
+            (hid::KEY_ESCAPE, 1),
+            (hid::KEY_SPACE, 57),
+            (hid::KEY_F1, 59),
+            (hid::KEY_F12, 88),
+            (hid::KEY_LEFT_CONTROL, 29),
+            (hid::KEY_LEFT_SHIFT, 42),
+            (hid::KEY_LEFT_ALT, 56),
+            (hid::KEY_LEFT_GUI, 125),
+            (hid::KEY_RIGHT_CONTROL, 97),
+            (hid::KEY_RIGHT_SHIFT, 54),
+            (hid::KEY_RIGHT_ALT, 100),
+            (hid::KEY_RIGHT_GUI, 126),
+            (hid::KEY_UP_ARROW, 103),
+            (hid::KEY_DOWN_ARROW, 108),
+            (hid::KEY_LEFT_ARROW, 105),
+            (hid::KEY_RIGHT_ARROW, 106),
+            (hid::KEY_DELETE, 111),
+            (hid::KEY_PRINT_SCREEN, 99),
+            (hid::KEY_KP_ENTER, 96),
+            (hid::KEY_NON_US_BACKSLASH, 86),
+            (hid::KEY_VOLUME_UP, 115),
+            (hid::KEY_VOLUME_DOWN, 114),
+            (hid::KEY_F13, 183),
+        ];
+        for (usage, code) in cases {
+            assert_eq!(hid_to_evdev(usage), Some(code), "usage 0x{usage:02X}");
+        }
+        // The X server's well-known numbers: Escape 9, A 38, Return 36.
+        assert_eq!(hid_to_x11_keycode(hid::KEY_ESCAPE), Some(9));
+        assert_eq!(hid_to_x11_keycode(hid::KEY_A), Some(38));
+        assert_eq!(hid_to_x11_keycode(hid::KEY_ENTER), Some(36));
+        assert_eq!(x11_keycode_to_hid(7), None);
+    }
+
+    #[test]
+    fn linux_non_us_hash_shares_the_backslash_code() {
+        assert_eq!(hid_to_evdev(hid::KEY_NON_US_HASH), hid_to_evdev(hid::KEY_BACKSLASH));
+        assert_eq!(evdev_to_hid(43), Some(hid::KEY_BACKSLASH));
+    }
+
+    /// Every key Windows and macOS can both send must exist on Linux, or a key would work between
+    /// the two older systems and be lost on the way to the third.
+    #[test]
+    fn linux_covers_every_key_the_other_two_tables_share() {
+        for &(_, usage) in WIN_HID_TABLE {
+            if hid_to_mac_keycode(usage).is_some() {
+                assert!(hid_to_evdev(usage).is_some(), "usage 0x{usage:02X} has no Linux code");
+            }
+        }
+    }
 
     #[test]
     fn windows_table_is_strict_bijection() {

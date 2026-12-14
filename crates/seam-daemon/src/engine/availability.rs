@@ -3,6 +3,10 @@ use seam_core::availability::Availability;
 
 const LEASE: Duration = Duration::from_secs(7);
 
+/// Set to restore the rule before 0.8.6: a computer that loses the link to the driver or to
+/// the focus host repairs the focus even when it is neither of them.
+pub(crate) const BYSTANDER_REPAIR_ENV: &str = "SEAM_BYSTANDER_REPAIRS_FOCUS";
+
 pub(super) struct InputStatus {
     pub(super) hosts: Arc<Availability>,
     local: HostId,
@@ -166,6 +170,7 @@ impl HotState {
 
     pub(super) fn set_layout(&mut self, layout: Layout) {
         self.full_layout = layout;
+        self.renumber();
         self.filter_layout();
     }
 
@@ -198,6 +203,16 @@ impl HotState {
         }
     }
 
+    /// Losing the link to one of the two computers of the focus says nothing about the link
+    /// between them. While the other one is still connected here the focus is theirs to change:
+    /// if they did lose each other, each of them repairs it and says so. Repairing from here
+    /// would take a working cursor away from the user.
+    fn bystander_keeps_focus(&self, focus: FocusState, lost: HostId) -> bool {
+        std::env::var_os(BYSTANDER_REPAIR_ENV).is_none()
+            && other_end_for_bystander(self.session.local_host(), focus, lost)
+                .is_some_and(|other| self.peer_routes.contains_key(&other))
+    }
+
     pub(super) fn lost_route(&mut self, id: HostId, timed_out: bool) -> Vec<FocusAction> {
         self.input.last_seen.remove(&id);
         self.input.routes_before_sleep.remove(&id);
@@ -208,7 +223,9 @@ impl HotState {
             .deferred_focus
             .filter(|f| f.host != id && f.driver != id);
         let focus = self.session.focus();
-        let mut actions = if focus.host == id || focus.driver == id {
+        let mut actions = if self.bystander_keeps_focus(focus, id) {
+            Vec::new()
+        } else if focus.host == id || focus.driver == id {
             self.repair()
         } else {
             self.session.on_peer_disconnected(id)
@@ -228,6 +245,20 @@ impl HotState {
             self.repair()
         }
     }
+}
+
+/// For a computer that neither drives nor holds the cursor and has lost `lost`, one of the two
+/// that do: the other one. `None` when this computer is one of the two itself, when the focus
+/// is not shared between two computers, or when `lost` is neither of them.
+fn other_end_for_bystander(local: HostId, focus: FocusState, lost: HostId) -> Option<HostId> {
+    let other = if focus.host == lost {
+        focus.driver
+    } else if focus.driver == lost {
+        focus.host
+    } else {
+        return None;
+    };
+    (other != lost && local != focus.host && local != focus.driver).then_some(other)
 }
 
 pub(super) fn set_block(shared: &Arc<SharedEngine>, reason: InputBlock, blocked: bool) {
@@ -387,7 +418,7 @@ pub(super) fn receive(
     drop(hot);
     if status != InputAvailability::Available {
         let (local, relayed) = receiver.on_peer_release_or_disconnect(from);
-        inject_releases(shared, &local);
+        inject_remote_releases(shared, Some(from), &local, true);
         for (to, rel) in relayed {
             relay_tcp(shared, to, rel.into_message(1));
         }
@@ -480,6 +511,10 @@ mod tests {
                     deferred_focus: None,
                     last_active_host: local,
                     shutting_down: false,
+                    peer_displays: HashMap::new(),
+                    jump_order: Vec::new(),
+                    stay_told: seam_core::Stay::Off,
+                    stay_shown: None,
                 };
                 hot.input.last_service_ms = 10;
                 hot.session
@@ -502,6 +537,23 @@ mod tests {
                 assert!(!hot.session.on_local_key(4, true, |_| Some(os)).0);
             }
         }
+    }
+
+    /// The connection matrix, three computers: the user at one works on another over a whole
+    /// link, the third loses one of them, repairs the focus for everybody, and the pointer
+    /// stops for as long as that other link is down.
+    #[test]
+    fn a_bystander_leaves_the_focus_to_the_two_computers_that_share_it() {
+        let [driver, host, third] = [1, 2, 3].map(HostId::from_u128);
+        let shared = FocusState { host, driver, epoch: 5 };
+        assert_eq!(other_end_for_bystander(third, shared, driver), Some(host));
+        assert_eq!(other_end_for_bystander(third, shared, host), Some(driver));
+        // The two themselves repair it: they know that their own link is gone.
+        assert_eq!(other_end_for_bystander(driver, shared, host), None);
+        assert_eq!(other_end_for_bystander(host, shared, driver), None);
+        // A computer that holds its own cursor has no other end, and a stranger is nobody's.
+        assert_eq!(other_end_for_bystander(third, FocusState::new(host, 5), host), None);
+        assert_eq!(other_end_for_bystander(driver, shared, third), None);
     }
 
     /// The flaky `pointer_overlay` tests: a computer that has just connected still has the focus

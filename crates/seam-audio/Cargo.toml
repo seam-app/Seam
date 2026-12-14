@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cpal = "0.18"
 flume = "0.11"
 opus1 = "0.3"
 seam-proto.workspace = true
@@ -15,6 +14,10 @@ tracing.workspace = true
 [dev-dependencies]
 seam-net.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+# Playback on Windows and macOS. Linux plays through the sound server and is built without it.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 blake3 = "1"
@@ -35,3 +38,9 @@ objc2 = "0.6"
 objc2-core-audio-types = { version = "0.3", default-features = false, features = ["CoreAudioBaseTypes"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFNumber", "CFString", "CFArray"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSObject", "NSString", "NSUUID", "NSValue"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# System audio capture: the monitor of the default output, over the PulseAudio protocol that both
+# PulseAudio and PipeWire (pipewire-pulse) serve. Pure Rust: no libpulse, no libpipewire.
+pulseaudio = "0.3"
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }

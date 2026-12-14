@@ -26,7 +26,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -43,6 +43,7 @@ use zeroize::Zeroize;
 use crate::input_trace::{self, Stage};
 use crate::datagram::{DatagramHandler, DatagramLane, MAX_DATAGRAM_PAYLOAD};
 use crate::membership::IpBackoffTracker;
+use crate::multipath::{self, MultipathConfig, PathSet, ReliableRx, ReliableTx};
 use crate::priority::UdpThreadPriority;
 use crate::qos::{set_socket_dscp, DSCP_AF41, DSCP_EF};
 use crate::stats::{
@@ -78,6 +79,10 @@ const MAX_UDP_SEQ: u64 = (1u64 << 48) - 2;
 /// Maximum plaintext bytes for an input control/motion packet.
 const MAX_INPUT_PLAINTEXT: usize = 64;
 
+/// Maximum plaintext bytes on the input lane when multipath is on: a key datagram carries up
+/// to three events.
+const MAX_MULTIPATH_PLAINTEXT: usize = 256;
+
 /// Maximum application payload bytes for a [`DatagramLane::Audio`] datagram (fits comfortably
 /// inside 1280-byte IPv6 minimum MTU and 1500-byte Ethernet MTU without fragmentation).
 pub const MAX_AUDIO_DATAGRAM_PAYLOAD: usize = MAX_DATAGRAM_PAYLOAD;
@@ -110,6 +115,16 @@ const KIND_BENCH_PONG: u8 = 0x04;
 /// Compact lossless Motion encoding when `epoch`/`seq` fit in `u32` and `cum_dx`/`cum_dy` are
 /// exact in `f32`: 17 B plaintext → 44 B total UDP payload (32% smaller than v0.2's 65 B).
 const KIND_MOTION_COMPACT: u8 = 0x05;
+/// Multipath only (see [`crate::multipath`]): sent to a peer only after its hello.
+const KIND_PATH_OFFER: u8 = 0x06;
+const KIND_RELIABLE: u8 = 0x09;
+
+/// Multipath: wire lane of path probes and their answers. They travel to and from addresses
+/// that may not work, so they have their own sequence numbers and replay window: a probe
+/// that never arrives must not look like a lost input packet.
+const WIRE_LANE_PATH: u8 = 2;
+const PATH_PROBE: u8 = 0x01;
+const PATH_ECHO: u8 = 0x02;
 
 /// Optional deterministic fault injection for testing UDP loss, reordering, and firewall blocking.
 #[derive(Debug, Clone, Copy, Default)]
@@ -124,6 +139,10 @@ pub struct UdpFaultConfig {
     pub reorder_depth: usize,
     /// Non-zero PRNG seed for deterministic drops.
     pub seed: u64,
+    /// The multipath prototype's switch. Not a fault: it rides here because this is the one
+    /// UDP setting that already reaches the channel from every caller. Faults above apply to
+    /// the first path only.
+    pub multipath: MultipathConfig,
 }
 
 /// 1024-bit sliding replay-protection window for UDP datagram sequence numbers (`seq >= 1`).
@@ -317,6 +336,15 @@ pub enum UdpPacket {
     BenchPong { seq: u64, sent_us: u64 },
 }
 
+/// What an authenticated input-lane datagram held.
+pub(crate) enum InputDatagram {
+    Packet(UdpPacket),
+    /// Multipath: the peer's further addresses.
+    PathOffer(Vec<SocketAddr>),
+    /// Multipath: numbered key, button and scroll events (see [`ReliableRx`]).
+    Reliable(Vec<u8>),
+}
+
 #[inline]
 fn make_nonce(lane_byte: u8, seq: u64) -> Nonce {
     let mut n = [0u8; 12];
@@ -423,6 +451,81 @@ pub fn encrypt_udp_packet(
     UDP_HEADER_LEN + pt_len + UDP_TAG_LEN
 }
 
+/// Multipath: a path probe (`PATH_PROBE`) or its answer (`PATH_ECHO`) on the path lane.
+fn encrypt_path_packet(
+    cipher: &ChaCha20Poly1305,
+    session_id: u32,
+    seq: u64,
+    kind: u8,
+    token: u64,
+    out: &mut [u8; MAX_UDP_PACKET],
+) -> usize {
+    encode_header(session_id, WIRE_LANE_PATH, seq, out);
+    out[UDP_HEADER_LEN] = kind;
+    out[UDP_HEADER_LEN + 1..UDP_HEADER_LEN + 9].copy_from_slice(&token.to_le_bytes());
+    let nonce = make_nonce(WIRE_LANE_PATH, seq);
+    let mut aad = [0u8; UDP_HEADER_LEN];
+    aad.copy_from_slice(&out[..UDP_HEADER_LEN]);
+    let tag = cipher
+        .encrypt_in_place_detached(&nonce, &aad, &mut out[UDP_HEADER_LEN..UDP_HEADER_LEN + 9])
+        .expect("ChaCha20Poly1305 in-place encrypt");
+    out[UDP_HEADER_LEN + 9..UDP_HEADER_LEN + 9 + UDP_TAG_LEN].copy_from_slice(tag.as_slice());
+    UDP_HEADER_LEN + 9 + UDP_TAG_LEN
+}
+
+/// Multipath: verify and open a path-lane datagram: `(kind, token)`.
+fn decrypt_path_packet(
+    cipher: &ChaCha20Poly1305,
+    replay: &mut ReplayWindow,
+    datagram: &[u8],
+) -> Option<(u8, u64)> {
+    if datagram.len() != UDP_HEADER_LEN + 9 + UDP_TAG_LEN {
+        return None;
+    }
+    let (_sid, lane_byte, seq) = decode_header(datagram)?;
+    if lane_byte != WIRE_LANE_PATH || !replay.check(seq) {
+        return None;
+    }
+    let mut pt = [0u8; 9];
+    pt.copy_from_slice(&datagram[UDP_HEADER_LEN..UDP_HEADER_LEN + 9]);
+    let tag = Tag::from_slice(&datagram[UDP_HEADER_LEN + 9..]);
+    cipher
+        .decrypt_in_place_detached(&make_nonce(WIRE_LANE_PATH, seq), &datagram[..UDP_HEADER_LEN], &mut pt, tag)
+        .ok()?;
+    if !replay.accept(seq) {
+        return None;
+    }
+    matches!(pt[0], PATH_PROBE | PATH_ECHO)
+        .then(|| (pt[0], u64::from_le_bytes(pt[1..9].try_into().expect("8 bytes"))))
+}
+
+/// Multipath: AEAD-encrypt an input-lane datagram of `kind` with a variable `payload`.
+fn encrypt_input_payload(
+    cipher: &ChaCha20Poly1305,
+    session_id: u32,
+    seq: u64,
+    kind: u8,
+    payload: &[u8],
+    out: &mut [u8; MAX_UDP_PACKET],
+) -> Option<usize> {
+    if payload.len() + 1 > MAX_MULTIPATH_PLAINTEXT {
+        return None;
+    }
+    encode_header(session_id, WIRE_LANE_INPUT, seq, out);
+    let pt_len = payload.len() + 1;
+    out[UDP_HEADER_LEN] = kind;
+    out[UDP_HEADER_LEN + 1..UDP_HEADER_LEN + pt_len].copy_from_slice(payload);
+    let nonce = make_nonce(WIRE_LANE_INPUT, seq);
+    let mut aad = [0u8; UDP_HEADER_LEN];
+    aad.copy_from_slice(&out[..UDP_HEADER_LEN]);
+    let tag = cipher
+        .encrypt_in_place_detached(&nonce, &aad, &mut out[UDP_HEADER_LEN..UDP_HEADER_LEN + pt_len])
+        .ok()?;
+    out[UDP_HEADER_LEN + pt_len..UDP_HEADER_LEN + pt_len + UDP_TAG_LEN]
+        .copy_from_slice(tag.as_slice());
+    Some(UDP_HEADER_LEN + pt_len + UDP_TAG_LEN)
+}
+
 /// AEAD-encrypt a raw lane payload (e.g. [`DatagramLane::Audio`]) into `out`, returning wire length.
 pub fn encrypt_lane_datagram(
     cipher: &ChaCha20Poly1305,
@@ -463,7 +566,22 @@ pub fn decrypt_udp_packet(
     replay: &mut ReplayWindow,
     datagram: &[u8],
 ) -> Option<(u64, UdpPacket)> {
-    let max_input_wire = UDP_HEADER_LEN + MAX_INPUT_PLAINTEXT + UDP_TAG_LEN;
+    match decrypt_input_datagram(cipher, replay, datagram, false)? {
+        (seq, InputDatagram::Packet(packet)) => Some((seq, packet)),
+        _ => None,
+    }
+}
+
+/// [`decrypt_udp_packet`] that also understands the multipath kinds when `multipath` is on.
+/// With it off they are what they are to an older peer: unknown, and ignored.
+pub(crate) fn decrypt_input_datagram(
+    cipher: &ChaCha20Poly1305,
+    replay: &mut ReplayWindow,
+    datagram: &[u8],
+    multipath: bool,
+) -> Option<(u64, InputDatagram)> {
+    let max_plaintext = if multipath { MAX_MULTIPATH_PLAINTEXT } else { MAX_INPUT_PLAINTEXT };
+    let max_input_wire = UDP_HEADER_LEN + max_plaintext + UDP_TAG_LEN;
     if datagram.len() < UDP_HEADER_LEN + 1 + UDP_TAG_LEN || datagram.len() > max_input_wire {
         return None;
     }
@@ -474,7 +592,7 @@ pub fn decrypt_udp_packet(
     }
 
     let pt_len = datagram.len() - UDP_HEADER_LEN - UDP_TAG_LEN;
-    let mut pt_buf = [0u8; MAX_INPUT_PLAINTEXT];
+    let mut pt_buf = [0u8; MAX_MULTIPATH_PLAINTEXT];
     pt_buf[..pt_len].copy_from_slice(&datagram[UDP_HEADER_LEN..UDP_HEADER_LEN + pt_len]);
     let tag = Tag::from_slice(&datagram[UDP_HEADER_LEN + pt_len..]);
     let nonce = make_nonce(WIRE_LANE_INPUT, seq);
@@ -527,10 +645,16 @@ pub fn decrypt_udp_packet(
             seq: u64::from_le_bytes(pt_buf[1..9].try_into().ok()?),
             sent_us: u64::from_le_bytes(pt_buf[9..17].try_into().ok()?),
         },
+        KIND_PATH_OFFER if multipath => {
+            return Some((seq, InputDatagram::PathOffer(multipath::decode_offer(&pt_buf[1..pt_len])?)));
+        }
+        KIND_RELIABLE if multipath => {
+            return Some((seq, InputDatagram::Reliable(pt_buf[1..pt_len].to_vec())));
+        }
         _ => return None,
     };
 
-    Some((seq, packet))
+    Some((seq, InputDatagram::Packet(packet)))
 }
 
 /// Verify replay window and AEAD-decrypt a non-Input lane datagram (e.g. [`DatagramLane::Audio`]).
@@ -681,6 +805,51 @@ fn configure_udp_socket(socket: &Socket, is_ipv6: bool, dscp: u8, buf_bytes: usi
 /// datagram arrives.
 pub type UdpMotionCallback = Arc<dyn Fn(HostId, Motion) + Send + Sync>;
 
+/// Multipath: callback invoked on `seam-udp-rx` for a key, button or scroll event whose
+/// datagram copy arrived before its copy in the TCP stream.
+pub type UdpReliableCallback = Arc<dyn Fn(HostId, seam_proto::Message) + Send + Sync>;
+
+/// Callback invoked on `seam-udp-rx` for every keepalive of a live peer, with its arrival time
+/// minus the time its sender stamped on it, each on its own clock, in microseconds: the one-way
+/// delay plus a constant. Keepalives flow only while the peer sends nothing else, so this is
+/// the timing of the link while no motion crosses it.
+pub type UdpKeepaliveCallback = Arc<dyn Fn(HostId, i64) + Send + Sync>;
+
+/// Multipath: keep the list of this computer's addresses fresh without asking the system on a
+/// hot thread. Plugging in a cable shows up here within a few seconds.
+fn spawn_path_scanner(
+    announce: Arc<RwLock<Vec<SocketAddr>>>,
+    local_addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+) {
+    let scan = move || -> Vec<SocketAddr> {
+        // A socket bound to one address is reachable at that address only.
+        if !local_addr.ip().is_unspecified() {
+            return Vec::new();
+        }
+        multipath::local_path_addrs(local_addr.port())
+            .into_iter()
+            .filter(|a| local_addr.is_ipv6() || a.is_ipv4())
+            .collect()
+    };
+    *announce.write().unwrap_or_else(|e| e.into_inner()) = scan();
+    let _ = std::thread::Builder::new().name("seam-paths".into()).spawn(move || {
+        let mut since_scan = Duration::ZERO;
+        while !shutdown.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(200));
+            since_scan += Duration::from_millis(200);
+            if since_scan >= Duration::from_secs(5) {
+                since_scan = Duration::ZERO;
+                let addrs = scan();
+                let mut current = announce.write().unwrap_or_else(|e| e.into_inner());
+                if *current != addrs {
+                    *current = addrs;
+                }
+            }
+        }
+    });
+}
+
 /// Bench pong sample delivered to an active `seam-cli bench` session.
 #[derive(Debug, Clone, Copy)]
 pub struct BenchPongSample {
@@ -738,9 +907,113 @@ pub struct UdpPeerTx {
     pub udp_fallback: Arc<AtomicBool>,
     removed: AtomicBool,
     wake: Arc<(Mutex<bool>, Condvar)>,
+    /// Multipath (all unused while the switch is off).
+    pub(crate) multipath: bool,
+    pub(crate) paths: Mutex<PathSet>,
+    /// Further paths that answer probes right now. Updated by `seam-udp-tx`.
+    live_paths: AtomicUsize,
+    /// Numbering of key, button and scroll events in the TCP stream. Held locked by
+    /// [`crate::PeerHandle::send`] while it queues such a message.
+    pub(crate) reliable_tx: Mutex<ReliableTx>,
+    /// Key datagrams waiting for `seam-udp-tx`.
+    pending_reliable: Mutex<Vec<Vec<u8>>>,
+    path_tx_seq: AtomicU64,
+    /// Datagrams and bytes sent to further paths: the price of the copies.
+    path_tx_packets: AtomicU64,
+    path_tx_bytes: AtomicU64,
 }
 
 impl UdpPeerTx {
+    /// Further paths to this peer that answer probes right now. Zero while multipath is off,
+    /// when the peer does not take part, or when it has no other address that works.
+    #[inline]
+    pub fn live_paths(&self) -> usize {
+        self.live_paths.load(Ordering::Relaxed)
+    }
+
+    /// Datagrams and bytes sent to further paths so far.
+    #[inline]
+    pub fn path_tx_counters(&self) -> (u64, u64) {
+        (
+            self.path_tx_packets.load(Ordering::Relaxed),
+            self.path_tx_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Multipath: queue a key datagram (see [`ReliableTx::queued`]) for every path.
+    pub(crate) fn enqueue_reliable(&self, payload: Vec<u8>) {
+        {
+            let mut q = self.pending_reliable.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < 256 {
+                q.push(payload);
+            }
+        }
+        self.signal_tx();
+    }
+
+    /// Multipath: send a path probe or its answer to `addr`.
+    fn send_path_packet(
+        &self,
+        socket: &UdpSocket,
+        kind: u8,
+        token: u64,
+        addr: SocketAddr,
+        block_udp: bool,
+    ) {
+        if block_udp || self.removed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(seq) = alloc_bounded_seq(&self.path_tx_seq) else {
+            return;
+        };
+        let mut buf = [0u8; MAX_UDP_PACKET];
+        let len =
+            encrypt_path_packet(&self.tx_cipher, self.tx_session_id, seq, kind, token, &mut buf);
+        if socket.send_to(&buf[..len], addr).is_ok() {
+            self.record_path_tx(len);
+        }
+    }
+
+    #[inline]
+    fn record_path_tx(&self, len: usize) {
+        self.path_tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.path_tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+    }
+
+    /// Multipath: one input-lane datagram of `kind`, to the usual address and to `also`.
+    fn send_payload(
+        &self,
+        socket: &UdpSocket,
+        kind: u8,
+        payload: &[u8],
+        also: &[SocketAddr],
+        block_udp: bool,
+    ) {
+        if block_udp || self.removed.load(Ordering::Acquire) {
+            return;
+        }
+        let target = *self.target_addr.read().unwrap_or_else(|e| e.into_inner());
+        let (Some(addr), Some(seq)) = (target, self.next_seq()) else {
+            return;
+        };
+        let mut buf = [0u8; MAX_UDP_PACKET];
+        let Some(len) =
+            encrypt_input_payload(&self.tx_cipher, self.tx_session_id, seq, kind, payload, &mut buf)
+        else {
+            return;
+        };
+        if socket.send_to(&buf[..len], addr).is_ok() {
+            self.record_tx(len, Instant::now());
+        } else {
+            self.metrics.record_tx_drop();
+        }
+        for extra in also {
+            if socket.send_to(&buf[..len], *extra).is_ok() {
+                self.record_path_tx(len);
+            }
+        }
+    }
+
     /// Coalescing non-blocking motion enqueue: overwrites any unsent pending `Motion` (latest
     /// `cum_dx/cum_dy` wins!), updates the adaptive source-rate estimator, and wakes `seam-udp-tx`.
     #[inline]
@@ -1092,9 +1365,19 @@ pub struct UdpPeerRx {
     last_rx_ms: Arc<AtomicU64>,
     conn_start: Instant,
     alive: Arc<Mutex<bool>>,
+    /// Multipath: merges key datagrams with the TCP stream. Locked by the stream's reader
+    /// while it hands an input message on, and by `seam-udp-rx` for a key datagram.
+    pub(crate) reliable_rx: Mutex<ReliableRx>,
+    path_replay: Mutex<ReplayWindow>,
 }
 
 impl UdpPeerRx {
+    /// Whether this node runs the multipath prototype.
+    #[inline]
+    pub(crate) fn multipath(&self) -> bool {
+        self.tx_peer.multipath
+    }
+
     pub fn motion_stats(&self) -> MotionStatsSnapshot {
         self.jitter
             .lock()
@@ -1191,7 +1474,9 @@ pub struct UdpChannel {
     tx_peers_gen: Arc<AtomicU64>,
     datagram_handler: Arc<RwLock<Option<DatagramHandler>>>,
     default_datagram_handler: Option<DatagramHandler>,
+    keepalive_handler: Arc<RwLock<Option<UdpKeepaliveCallback>>>,
     audio_available: bool,
+    multipath: bool,
     tx_late_max_us: Arc<AtomicU64>,
     rx_busy_max_us: Arc<AtomicU64>,
     wake: Arc<(Mutex<bool>, Condvar)>,
@@ -1207,10 +1492,12 @@ impl UdpChannel {
         keepalive_interval: Duration,
         fault: UdpFaultConfig,
         on_motion: UdpMotionCallback,
+        on_reliable: Option<UdpReliableCallback>,
         default_datagram_handler: Option<DatagramHandler>,
     ) -> Result<Self, NetError> {
         let rx_socket = bind_udp_socket(tcp_local_addr, bind_addr)?;
         let local_addr = rx_socket.local_addr()?;
+        let multipath = fault.multipath.is_enabled();
         let tx_socket = rx_socket.try_clone()?;
         let audio_tx_socket = bind_audio_tx_socket(local_addr)
             .and_then(|socket| {
@@ -1234,6 +1521,14 @@ impl UdpChannel {
         let shutdown = Arc::new(AtomicBool::new(false));
         let tx_late_max_us = Arc::new(AtomicU64::new(0));
         let rx_busy_max_us = Arc::new(AtomicU64::new(0));
+        // Multipath: the addresses this computer tells its peers about.
+        let announce: Arc<RwLock<Vec<SocketAddr>>> = Arc::new(RwLock::new(Vec::new()));
+        if multipath {
+            match fault.multipath.announce {
+                Some(addr) => *announce.write().unwrap_or_else(|e| e.into_inner()) = vec![addr],
+                None => spawn_path_scanner(Arc::clone(&announce), local_addr, Arc::clone(&shutdown)),
+            }
+        }
 
         // Spawn dedicated high-priority UDP TX thread (adaptive coalesced motion + idle-only
         // keepalives + lower-priority audio lane).
@@ -1256,6 +1551,7 @@ impl UdpChannel {
                     tx_late_c,
                     keepalive_interval,
                     fault,
+                    multipath.then_some(announce),
                 );
             })
             .map_err(NetError::Io)?;
@@ -1264,6 +1560,8 @@ impl UdpChannel {
         let rx_table_c = Arc::clone(&rx_table);
         let rx_shutdown_c = Arc::clone(&shutdown);
         let rx_dg_handler = Arc::clone(&datagram_handler);
+        let keepalive_handler: Arc<RwLock<Option<UdpKeepaliveCallback>>> = Arc::default();
+        let rx_keepalive_handler = Arc::clone(&keepalive_handler);
         let rx_busy_c = Arc::clone(&rx_busy_max_us);
         let rx_thread = std::thread::Builder::new()
             .name("seam-udp-rx".into())
@@ -1277,6 +1575,9 @@ impl UdpChannel {
                     on_motion,
                     rx_dg_handler,
                     rx_busy_c,
+                    multipath,
+                    on_reliable,
+                    rx_keepalive_handler,
                 );
             })
             .map_err(NetError::Io)?;
@@ -1288,7 +1589,9 @@ impl UdpChannel {
             tx_peers_gen,
             datagram_handler,
             default_datagram_handler,
+            keepalive_handler,
             audio_available,
+            multipath,
             tx_late_max_us,
             rx_busy_max_us,
             wake,
@@ -1331,6 +1634,11 @@ impl UdpChannel {
             .datagram_handler
             .write()
             .unwrap_or_else(|e| e.into_inner()) = handler.or_else(|| self.default_datagram_handler.clone());
+    }
+
+    /// Install the callback for the timing of incoming keepalives ([`UdpKeepaliveCallback`]).
+    pub fn set_keepalive_handler(&self, handler: Option<UdpKeepaliveCallback>) {
+        *self.keepalive_handler.write().unwrap_or_else(|e| e.into_inner()) = handler;
     }
 
     /// Register a newly authenticated peer link on the UDP channel and trigger an immediate
@@ -1389,6 +1697,14 @@ impl UdpChannel {
             udp_fallback,
             removed: AtomicBool::new(false),
             wake: Arc::clone(&self.wake),
+            multipath: self.multipath,
+            paths: Mutex::new(PathSet::default()),
+            live_paths: AtomicUsize::new(0),
+            reliable_tx: Mutex::new(ReliableTx::default()),
+            pending_reliable: Mutex::new(Vec::new()),
+            path_tx_seq: AtomicU64::new(1),
+            path_tx_packets: AtomicU64::new(0),
+            path_tx_bytes: AtomicU64::new(0),
         });
 
         let peer_rx = Arc::new(UdpPeerRx {
@@ -1413,6 +1729,8 @@ impl UdpChannel {
             last_rx_ms,
             conn_start,
             alive,
+            reliable_rx: Mutex::new(ReliableRx::default()),
+            path_replay: Mutex::new(ReplayWindow::new()),
         });
 
         {
@@ -1431,6 +1749,12 @@ impl UdpChannel {
         peer_tx.signal_tx();
 
         Ok((peer_tx, peer_rx))
+    }
+
+    /// Sessions registered for receiving plus peers registered for sending. For leak tests.
+    pub(crate) fn session_count(&self) -> usize {
+        self.rx_table.read().unwrap_or_else(|e| e.into_inner()).len()
+            + self.tx_peers.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Unregister a dying or replaced peer link so stale datagrams are immediately rejected.
@@ -1521,7 +1845,12 @@ fn udp_tx_loop(
     tx_late_max_us: Arc<AtomicU64>,
     keepalive_interval: Duration,
     fault: UdpFaultConfig,
+    // Multipath: this computer's further addresses. `None` while the switch is off.
+    announce: Option<Arc<RwLock<Vec<SocketAddr>>>>,
 ) {
+    // Multipath scratch space, reused for every peer.
+    let mut live_paths: Vec<SocketAddr> = Vec::new();
+    let mut probes: Vec<(SocketAddr, u64)> = Vec::new();
     let mut rng = FaultRng::new(fault.seed);
     let mut cached_gen = u64::MAX;
     let mut peers: Vec<Arc<UdpPeerTx>> = Vec::new();
@@ -1565,6 +1894,52 @@ fn udp_tx_loop(
             };
             for pkt in controls {
                 peer.send_immediate(&socket, &pkt, fault.block_udp);
+            }
+
+            // Multipath: offer our addresses, probe the peer's, send waiting key datagrams.
+            live_paths.clear();
+            // Not before there is an address to send to: a hello or offer that could not leave
+            // would still use up its turn.
+            let reachable = !fault.block_udp
+                && peer.target_addr.read().unwrap_or_else(|e| e.into_inner()).is_some();
+            if announce.is_some() && !reachable {
+                peer.live_paths.store(0, Ordering::Relaxed);
+            }
+            if let Some(announce) = announce.as_ref().filter(|_| reachable) {
+                probes.clear();
+                let (hello_due, offer_due) = {
+                    let mut paths = peer.paths.lock().unwrap_or_else(|e| e.into_inner());
+                    paths.probes_due(now, &mut probes);
+                    paths.live(now, &mut live_paths);
+                    (paths.hello_due(now), paths.offer_due(now))
+                };
+                peer.live_paths.store(live_paths.len(), Ordering::Relaxed);
+                if hello_due {
+                    // A kind every version knows: an older peer answers with a pong.
+                    peer.send_immediate(
+                        &socket,
+                        &UdpPacket::BenchPing { seq: multipath::PATH_HELLO, sent_us: 0 },
+                        fault.block_udp,
+                    );
+                }
+                if offer_due {
+                    let mut payload = Vec::with_capacity(1 + multipath::MAX_PATHS * 19);
+                    multipath::encode_offer(
+                        &announce.read().unwrap_or_else(|e| e.into_inner()),
+                        &mut payload,
+                    );
+                    peer.send_payload(&socket, KIND_PATH_OFFER, &payload, &[], fault.block_udp);
+                }
+                for &(addr, token) in &probes {
+                    peer.send_path_packet(&socket, PATH_PROBE, token, addr, fault.block_udp);
+                }
+                let reliable = {
+                    let mut q = peer.pending_reliable.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) }
+                };
+                for payload in reliable {
+                    peer.send_payload(&socket, KIND_RELIABLE, &payload, &live_paths, fault.block_udp);
+                }
             }
 
             // 2. Drain single coalesced Motion slot with adaptive rate pacing (0 ms after idle,
@@ -1629,6 +2004,13 @@ fn udp_tx_loop(
                                     peer.record_tx(len, now);
                                 } else {
                                     peer.metrics.record_tx_drop();
+                                }
+                                // Multipath: the same datagram to every further live path.
+                                // The receiver's replay window keeps whichever comes first.
+                                for extra in &live_paths {
+                                    if socket.send_to(&buf[..len], *extra).is_ok() {
+                                        peer.record_path_tx(len);
+                                    }
                                 }
                             }
                         }
@@ -1756,6 +2138,24 @@ fn is_transient_udp_error(err: &io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(10054 | 10040 | 10035))
 }
 
+/// Whether a datagram whose source is a dialable address is tried against the session key.
+///
+/// From the address the peer's connection came from: always, as before multipath. From any
+/// other address only when all of this holds: the switch is on here, the peer has announced
+/// that it runs multipath too, and the lane is one that multipath sends over further paths
+/// (input and path probes; audio never leaves the first path). Everything else keeps the
+/// address check of a node without the switch (SEAM-09-01).
+fn source_may_reach_cipher(
+    lane_byte: u8,
+    from_peer_ip: bool,
+    multipath: bool,
+    peer_capable: impl FnOnce() -> bool,
+) -> bool {
+    from_peer_ip
+        || (multipath && matches!(lane_byte, WIRE_LANE_INPUT | WIRE_LANE_PATH) && peer_capable())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn udp_rx_loop(
     socket: UdpSocket,
     rx_table: Arc<RwLock<HashMap<u32, Arc<UdpPeerRx>>>>,
@@ -1764,7 +2164,11 @@ fn udp_rx_loop(
     on_motion: UdpMotionCallback,
     datagram_handler: Arc<RwLock<Option<DatagramHandler>>>,
     rx_busy_max_us: Arc<AtomicU64>,
+    multipath: bool,
+    on_reliable: Option<UdpReliableCallback>,
+    keepalive_handler: Arc<RwLock<Option<UdpKeepaliveCallback>>>,
 ) {
+    let local_addr = socket.local_addr().ok();
     let mut buf = [0u8; 2048];
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -1807,8 +2211,15 @@ fn udp_rx_loop(
         let Some(peer_rx) = peer_rx else {
             continue;
         };
+        // Multipath: the peer's datagrams may also come from its other addresses. They are
+        // authenticated by the session key like any other. The address check is kept wherever
+        // a further path cannot be the reason for another address (SEAM-09-01).
+        let from_peer_ip =
+            IpBackoffTracker::normalize_ip(src_addr.ip()) == peer_rx.expected_peer_ip;
         if !crate::discovery::is_dialable_peer_addr(src_addr)
-            || IpBackoffTracker::normalize_ip(src_addr.ip()) != peer_rx.expected_peer_ip
+            || !source_may_reach_cipher(lane_byte, from_peer_ip, multipath, || {
+                peer_rx.tx_peer.paths.lock().unwrap_or_else(|e| e.into_inner()).is_peer_capable()
+            })
         {
             continue;
         }
@@ -1816,7 +2227,8 @@ fn udp_rx_loop(
         if lane_byte == WIRE_LANE_INPUT {
             let decrypted = {
                 let mut replay = peer_rx.replay.lock().unwrap_or_else(|e| e.into_inner());
-                let res = decrypt_udp_packet(&peer_rx.rx_cipher, &mut replay, &buf[..len]);
+                let res =
+                    decrypt_input_datagram(&peer_rx.rx_cipher, &mut replay, &buf[..len], multipath);
                 if res.is_some() {
                     peer_rx
                         .input_lost_total
@@ -1824,14 +2236,25 @@ fn udp_rx_loop(
                 }
                 res
             };
-            let Some((seq, packet)) = decrypted else {
+            let Some((seq, datagram)) = decrypted else {
                 continue;
             };
+            // Multipath: a datagram that came over a further path delivers what it carries and
+            // nothing else. Whether the link is alive, and where to send, stay tied to the
+            // first path, as without multipath.
+            let further_path = multipath
+                && (!from_peer_ip
+                    || peer_rx
+                        .tx_peer
+                        .paths
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_candidate(src_addr));
 
             let now = Instant::now();
             peer_rx.rx_packets.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "input-bench")]
-            if let UdpPacket::Motion(m) = &packet {
+            if let InputDatagram::Packet(UdpPacket::Motion(m)) = &datagram {
                 input_trace::received(m.seq, received_at, now);
             }
             peer_rx.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
@@ -1851,7 +2274,7 @@ fn udp_rx_loop(
             // Only allow updating the UDP return port from authenticated Input-lane packets
             // whose normalized source IP matches the authenticated TCP peer IP (audio TX uses
             // a separate ephemeral port and must never overwrite `target_addr`).
-            {
+            if !further_path {
                 let mut target = peer_rx
                     .tx_peer
                     .target_addr
@@ -1862,7 +2285,9 @@ fn udp_rx_loop(
                 }
             }
 
-            peer_rx.tx_peer.record_inbound(&peer_rx.last_rx_ms, elapsed);
+            if !further_path {
+                peer_rx.tx_peer.record_inbound(&peer_rx.last_rx_ms, elapsed);
+            }
             // Avoid an atomic write on healthy packets.
             let recovery_requested = peer_rx.tx_peer.report_udp_recovery.load(Ordering::Acquire)
                 && peer_rx.tx_peer.report_udp_recovery.swap(false, Ordering::AcqRel);
@@ -1875,6 +2300,58 @@ fn udp_rx_loop(
                 );
             }
 
+            // Multipath: any of its own datagram kinds says the peer takes part.
+            if multipath
+                && !matches!(
+                    datagram,
+                    InputDatagram::Packet(
+                        UdpPacket::Motion(_)
+                            | UdpPacket::Keepalive { .. }
+                            | UdpPacket::BenchPing { .. }
+                            | UdpPacket::BenchPong { .. }
+                    )
+                )
+            {
+                peer_rx.tx_peer.paths.lock().unwrap_or_else(|e| e.into_inner()).peer_is_capable();
+            }
+            let packet = match datagram {
+                InputDatagram::Packet(packet) => packet,
+                InputDatagram::PathOffer(addrs) => {
+                    // Addresses in the form this socket sends to, nothing undialable and
+                    // nothing outside the local network (SEAM-09-03).
+                    let addrs: Vec<SocketAddr> = addrs
+                        .into_iter()
+                        .filter(|a| multipath::offered_addr_allowed(*a, peer_rx.expected_peer_ip))
+                        .filter_map(|a| match local_addr {
+                            Some(local) => normalize_udp_target(local, a.ip(), a.port()),
+                            None => Some(a),
+                        })
+                        .filter(|a| crate::discovery::is_dialable_peer_addr(*a))
+                        .collect();
+                    let primary =
+                        *peer_rx.tx_peer.target_addr.read().unwrap_or_else(|e| e.into_inner());
+                    peer_rx
+                        .tx_peer
+                        .paths
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_candidates(&addrs, primary, now);
+                    continue;
+                }
+                InputDatagram::Reliable(payload) => {
+                    if let Some(on_reliable) = &on_reliable {
+                        let alive_guard = peer_rx.alive.lock().unwrap_or_else(|e| e.into_inner());
+                        if *alive_guard {
+                            peer_rx
+                                .reliable_rx
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take_datagram(&payload, |msg| on_reliable(peer_rx.peer_id, msg));
+                        }
+                    }
+                    continue;
+                }
+            };
             match packet {
                 UdpPacket::Motion(motion) => {
                     let gap_us = {
@@ -1895,7 +2372,25 @@ fn udp_rx_loop(
                     // one-way delay plus a constant: its changes show delay in this direction.
                     let offset_us = (elapsed.as_micros() as i64).saturating_sub(t_us as i64);
                     peer_rx.metrics.record_keepalive_offset_us(offset_us);
+                    peer_rx.metrics.record_delay_sample(now, offset_us, true);
+                    let on_keepalive = keepalive_handler.read().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(on_keepalive) = on_keepalive {
+                        if *peer_rx.alive.lock().unwrap_or_else(|e| e.into_inner()) {
+                            on_keepalive(peer_rx.peer_id, offset_us);
+                        }
+                    }
                 }
+                UdpPacket::BenchPing { seq: multipath::PATH_HELLO, .. } if multipath => {
+                    // The peer's hello. No pong: it is not measuring anything.
+                    peer_rx
+                        .tx_peer
+                        .paths
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .peer_is_capable();
+                }
+                // An older peer's answer to our hello.
+                UdpPacket::BenchPong { seq: multipath::PATH_HELLO, .. } if multipath => {}
                 UdpPacket::BenchPing { seq, sent_us } => {
                     let allowed = peer_rx
                         .bench_ping_rl
@@ -1926,6 +2421,27 @@ fn udp_rx_loop(
                 }
             }
             rx_busy_max_us.fetch_max(received_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        } else if lane_byte == WIRE_LANE_PATH {
+            // Multipath: a probe is answered to wherever it came from; an answer marks the
+            // address its probe went to as a live path. Neither counts as link traffic.
+            if !multipath {
+                continue;
+            }
+            let opened = {
+                let mut replay = peer_rx.path_replay.lock().unwrap_or_else(|e| e.into_inner());
+                decrypt_path_packet(&peer_rx.rx_cipher, &mut replay, &buf[..len])
+            };
+            let Some((kind, token)) = opened else {
+                continue;
+            };
+            if kind == PATH_PROBE {
+                peer_rx.tx_peer.send_path_packet(&socket, PATH_ECHO, token, src_addr, block_udp);
+            }
+            let mut paths = peer_rx.tx_peer.paths.lock().unwrap_or_else(|e| e.into_inner());
+            paths.peer_is_capable();
+            if kind == PATH_ECHO {
+                paths.echoed(token, Instant::now());
+            }
         } else if let Some(lane) = DatagramLane::from_u8(lane_byte) {
             let decrypted = {
                 let mut replay = peer_rx
@@ -1969,6 +2485,54 @@ fn udp_rx_loop(
 mod tests {
     use super::*;
 
+    /// SEAM-09-01. Which datagrams are tried against the session key, by source address.
+    #[test]
+    fn another_source_address_reaches_the_cipher_only_where_multipath_needs_it() {
+        let audio = DatagramLane::Audio as u8;
+        let never = || -> bool { panic!("the path set is not consulted") };
+        // From the peer's own address: always, and without looking at the path set.
+        for lane in [WIRE_LANE_INPUT, audio, WIRE_LANE_PATH] {
+            for multipath in [false, true] {
+                assert!(source_may_reach_cipher(lane, true, multipath, never));
+            }
+        }
+        // Switch off: no other address, on any lane, whatever the peer is.
+        for lane in [WIRE_LANE_INPUT, audio, WIRE_LANE_PATH] {
+            assert!(!source_may_reach_cipher(lane, false, false, never));
+        }
+        // Switch on, but the peer never announced multipath: as with the switch off.
+        for lane in [WIRE_LANE_INPUT, WIRE_LANE_PATH] {
+            assert!(!source_may_reach_cipher(lane, false, true, || false));
+        }
+        // Audio is never sent over a further path, so it keeps the address check.
+        assert!(!source_may_reach_cipher(audio, false, true, || true));
+        assert!(!source_may_reach_cipher(7, false, true, || true));
+        // Both ends run multipath: input and probes may come from the peer's other addresses.
+        assert!(source_may_reach_cipher(WIRE_LANE_INPUT, false, true, || true));
+        assert!(source_may_reach_cipher(WIRE_LANE_PATH, false, true, || true));
+    }
+
+    /// A measurement for the security review (SEAM-09-02), not a check: what one datagram that
+    /// fails the key check costs the receiving thread. Run with
+    /// `cargo test --release -p seam-net --lib -- --ignored cost_of_a_forged --nocapture`.
+    #[test]
+    #[ignore]
+    fn cost_of_a_forged_datagram() {
+        let cipher = ChaCha20Poly1305::new_from_slice(&[7u8; 32]).unwrap();
+        let replay = Mutex::new(ReplayWindow::new());
+        for (label, body) in [("motion-sized", 17usize), ("largest input-lane", MAX_MULTIPATH_PLAINTEXT)] {
+            let mut datagram = vec![0x5au8; UDP_HEADER_LEN + body + UDP_TAG_LEN];
+            encode_header(1, WIRE_LANE_INPUT, 5, &mut datagram);
+            let rounds = 200_000u32;
+            let start = Instant::now();
+            for _ in 0..rounds {
+                let mut replay = replay.lock().unwrap();
+                assert!(decrypt_input_datagram(&cipher, &mut replay, &datagram, true).is_none());
+            }
+            println!("{label}: {:.0} ns per forged datagram", start.elapsed().as_nanos() as f64 / f64::from(rounds));
+        }
+    }
+
     #[test]
     fn keepalive_deadline_follows_last_datagram() {
         let start = Instant::now();
@@ -1989,6 +2553,7 @@ mod tests {
             DEFAULT_UDP_KEEPALIVE_INTERVAL,
             UdpFaultConfig::default(),
             Arc::new(|_, _| {}),
+            None,
             None,
         )
         .unwrap();
@@ -2326,6 +2891,14 @@ mod tests {
             udp_fallback: Arc::new(AtomicBool::new(false)),
             removed: AtomicBool::new(false),
             wake: Arc::new((Mutex::new(false), Condvar::new())),
+            multipath: false,
+            paths: Mutex::new(PathSet::default()),
+            live_paths: AtomicUsize::new(0),
+            reliable_tx: Mutex::new(ReliableTx::default()),
+            pending_reliable: Mutex::new(Vec::new()),
+            path_tx_seq: AtomicU64::new(1),
+            path_tx_packets: AtomicU64::new(0),
+            path_tx_bytes: AtomicU64::new(0),
         };
         assert_eq!(peer_tx.next_seq(), Some(MAX_UDP_SEQ - 1));
         assert_eq!(peer_tx.next_seq(), None);

@@ -1,0 +1,11 @@
+# Seam: lets the people signed in at this computer create virtual input devices, which is how
+# Seam moves the pointer and types in a Wayland session. Without this rule only root may open
+# /dev/uinput.
+#
+# The packages ship this file switched off, in /usr/share/seam. It does something only as
+# /etc/udev/rules.d/60-seam-uinput.rules, where "wayland-control.sh enable" puts it: with it,
+# every program a signed-in person runs may type and click as that person, not only Seam.
+#
+# "uaccess" gives access to users with an active local session and takes it away when they log
+# out. It must be set before 73-seat-late.rules runs, hence the number in this file's name.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

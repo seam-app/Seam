@@ -56,6 +56,13 @@ def fake_dist(directory, version, skip=()):
         names["mac_archive"]: "tar",
         names["mac_archive"] + ".sig": "TUFDLXNpZ25h\ndHVyZQ==\n",
         names["mac_image"]: "dmg",
+        names["linux_appimage"]: "appimage",
+        names["linux_appimage"] + ".sig": "QVBQSU1BR0Utc2ln\n",
+        names["linux_deb"]: "deb",
+        names["linux_deb"] + ".sig": "REVCLXNpZw==\r\n",
+        names["linux_rpm"]: "rpm",
+        names["linux_rpm"] + ".sig": "UlBNLXNp\nZw==\n",
+        names["linux_checksums"]: "0" * 64 + "  " + names["linux_deb"] + "\n",
     }
     for name, content in files.items():
         if name not in skip:
@@ -86,8 +93,21 @@ class TwoGenerations(unittest.TestCase):
         mac = f"Seam_{version}_universal.app.tar.gz"
         platforms = ["windows-x86_64", "darwin-aarch64", "darwin-x86_64", "darwin-universal"]
 
+        # Linux: only in the manifest that Seam 0.8.5 and newer read. Each way of installing
+        # gets its own file, and the plain entry is the AppImage.
+        linux = {
+            "linux-x86_64": (f"Seam_{version}_amd64.AppImage", "QVBQSU1BR0Utc2ln"),
+            "linux-x86_64-appimage": (f"Seam_{version}_amd64.AppImage", "QVBQSU1BR0Utc2ln"),
+            "linux-x86_64-deb": (f"Seam_{version}_amd64.deb", "REVCLXNpZw=="),
+            "linux-x86_64-rpm": (f"Seam_{version}_x86_64.rpm", "UlBNLXNpZw=="),
+        }
+        self.assertEqual(sorted(current["platforms"]), sorted(platforms + list(linux)))
+        self.assertEqual(sorted(legacy["platforms"]), sorted(platforms))
+        self.assertNotIn("linux", json.dumps(legacy).lower())
+        for name, (file_name, signature) in linux.items():
+            self.assertEqual(current["platforms"][name], {"signature": signature, "url": new_prefix + file_name})
+
         for manifest, prefix, other in ((legacy, old_prefix, new), (current, new_prefix, old)):
-            self.assertEqual(sorted(manifest["platforms"]), sorted(platforms))
             self.assertEqual(manifest["platforms"]["windows-x86_64"]["url"], prefix + windows)
             for name in platforms[1:]:
                 self.assertEqual(manifest["platforms"][name]["url"], prefix + mac)
@@ -111,6 +131,63 @@ class TwoGenerations(unittest.TestCase):
     def test_beta_tag(self):
         self.check_release("0.8.6-beta.1")
 
+    def test_a_release_without_linux_is_still_a_release_for_the_other_two(self):
+        # The Linux build of a release failed, or a part of its files did not arrive. Windows
+        # and macOS get exactly the manifests they would get otherwise, and Linux gets no entry
+        # at all: a manifest must never offer a part of the Linux files.
+        linux_names = [
+            "Seam_0.8.6-beta.1_amd64.AppImage", "Seam_0.8.6-beta.1_amd64.AppImage.sig",
+            "Seam_0.8.6-beta.1_amd64.deb", "Seam_0.8.6-beta.1_amd64.deb.sig",
+            "Seam_0.8.6-beta.1_x86_64.rpm", "Seam_0.8.6-beta.1_x86_64.rpm.sig",
+            "Seam_0.8.6-beta.1_linux.sha256",
+        ]
+        arguments = ("0.8.6-beta.1", "v0.8.6-beta.1", current_repo(), legacy_repo(), "notes", "2026-01-01T00:00:00Z")
+        with tempfile.TemporaryDirectory() as dist:
+            fake_dist(dist, "0.8.6-beta.1")
+            complete = manifests.generate(dist, *arguments, "auto")
+        self.assertIn("linux-x86_64-deb", complete["latest-v2.json"]["platforms"])
+        for skip in (
+            tuple(linux_names),
+            ("Seam_0.8.6-beta.1_x86_64.rpm.sig",),
+            ("Seam_0.8.6-beta.1_amd64.AppImage",),
+            ("Seam_0.8.6-beta.1_linux.sha256",),
+        ):
+            with tempfile.TemporaryDirectory() as dist:
+                fake_dist(dist, "0.8.6-beta.1", skip=skip)
+                self.assertEqual(manifests.linux_files_missing(dist, "0.8.6-beta.1"), [n for n in linux_names if n in skip])
+                written = manifests.generate(dist, *arguments, "auto")
+                with open(os.path.join(dist, "latest-v2.json"), encoding="utf-8") as file:
+                    self.assertEqual(json.load(file), written["latest-v2.json"])
+            self.assertEqual(written["latest.json"], complete["latest.json"])
+            current = written["latest-v2.json"]
+            self.assertNotIn("linux", json.dumps(current).lower())
+            expected = {name: entry for name, entry in complete["latest-v2.json"]["platforms"].items() if not name.startswith("linux")}
+            self.assertEqual(current["platforms"], expected)
+            self.assertEqual(len(expected), 4)
+            for key in ("version", "notes", "pub_date"):
+                self.assertEqual(current[key], complete["latest-v2.json"][key])
+
+    def test_the_release_does_not_wait_for_or_need_linux(self):
+        # Read from the workflow itself, so that a later edit cannot quietly make the Windows
+        # and macOS release depend on the Linux build again.
+        text = workflow_text()
+        publish = text[text.index("\n  publish:\n"):]
+        self.assertIn("needs.build-windows.result == 'success'", publish)
+        self.assertIn("needs.build-macos.result == 'success'", publish)
+        self.assertNotIn("needs.build-linux.result == 'success' &&", publish)
+        self.assertIn("!cancelled()", publish.split("runs-on:")[0])
+        self.assertIn("--linux auto", publish)
+        linux_job = text[text.index("\n  build-linux:\n"):text.index("\n  publish:\n")]
+        self.assertRegex(linux_job, r"\n    timeout-minutes: \d+\n")
+        download = publish[publish.index("- name: Download Linux artifacts"):publish.index("- name: Generate and validate")]
+        self.assertIn("if: ${{ needs.build-linux.result == 'success' }}", download)
+        self.assertIn("continue-on-error: true", download)
+        # The Linux files that are built, the ones that are published and the ones the
+        # manifest generator asks for are the same seven.
+        for name in ("_amd64.AppImage", "_amd64.AppImage.sig", "_amd64.deb", "_amd64.deb.sig", "_x86_64.rpm", "_x86_64.rpm.sig", "_linux.sha256"):
+            self.assertIn("linux-dist/Seam_${{ needs.preflight.outputs.version }}" + name + "\n", linux_job)
+        self.assertIn('LINUX_FILES+=("dist/Seam_${VERSION}_linux.sha256")', publish)
+
     def test_file_names_old_installs_read_are_kept(self):
         # 0.8.4 and older ask for exactly this name; 0.8.5 and newer for the other.
         self.assertEqual(manifests.LEGACY_MANIFEST, "latest.json")
@@ -129,7 +206,7 @@ class TwoGenerations(unittest.TestCase):
 
 
 class Refusals(unittest.TestCase):
-    def generate(self, dist, version="0.8.5", tag=None, repo=None, legacy=None):
+    def generate(self, dist, version="0.8.5", tag=None, repo=None, legacy=None, linux="required"):
         return manifests.generate(
             dist,
             version,
@@ -138,14 +215,38 @@ class Refusals(unittest.TestCase):
             legacy_repo() if legacy is None else legacy,
             "",
             "2026-01-01T00:00:00Z",
+            linux,
         )
 
     def test_missing_artifact(self):
-        with tempfile.TemporaryDirectory() as dist:
-            fake_dist(dist, "0.8.5", skip=("Seam_0.8.5_universal.dmg",))
+        for missing in (
+            "Seam_0.8.5_universal.dmg",
+            "Seam_0.8.5_amd64.AppImage",
+            "Seam_0.8.5_amd64.deb.sig",
+            "Seam_0.8.5_x86_64.rpm",
+            "Seam_0.8.5_linux.sha256",
+        ):
+            with tempfile.TemporaryDirectory() as dist:
+                fake_dist(dist, "0.8.5", skip=(missing,))
+                with self.assertRaises(manifests.ManifestError, msg=missing):
+                    self.generate(dist)
+                if "universal" in missing:
+                    # No setting makes a Windows or macOS file optional.
+                    with self.assertRaises(manifests.ManifestError, msg=missing):
+                        self.generate(dist, linux="auto")
+                self.assertFalse(os.path.exists(os.path.join(dist, "latest.json")))
+                self.assertFalse(os.path.exists(os.path.join(dist, "latest-v2.json")))
+
+    def test_a_manifest_with_other_platforms_than_its_generation_is_refused(self):
+        signatures = {artifact: "c2ln" for artifact in manifests.LINUX_ARTIFACTS}
+        repo = current_repo()
+        with_linux = manifests.build_manifest("0.8.5", "v0.8.5", repo, "", "", "c2ln", "c2ln", signatures)
+        without = manifests.build_manifest("0.8.5", "v0.8.5", repo, "", "", "c2ln", "c2ln")
+        manifests.check_manifest(with_linux, repo, "v0.8.5", True)
+        manifests.check_manifest(without, repo, "v0.8.5", False)
+        for manifest, linux in ((with_linux, False), (without, True)):
             with self.assertRaises(manifests.ManifestError):
-                self.generate(dist)
-            self.assertFalse(os.path.exists(os.path.join(dist, "latest.json")))
+                manifests.check_manifest(manifest, repo, "v0.8.5", linux)
 
     def test_empty_signature(self):
         with tempfile.TemporaryDirectory() as dist:
@@ -166,6 +267,7 @@ class Refusals(unittest.TestCase):
                 {"repo": "owner/repo/extra"},
                 # The same repository twice would silently drop one generation.
                 {"legacy": current_repo().upper()},
+                {"linux": "absent"},
             ):
                 with self.assertRaises(manifests.ManifestError, msg=str(kwargs)):
                     self.generate(dist, **kwargs)

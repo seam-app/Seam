@@ -11,11 +11,20 @@
 //!
 //! When stalls come one after another (a radio that keeps leaving its channel for 60 to 95 ms
 //! and coming back for about as long), catching up after each one only alternates freezes and
-//! sweeps. From the third stall of 50 ms or more in a row the queue stops catching up: every bunch is
+//! sweeps. From the third stall of 50 ms or more in a row, from the second when it follows the
+//! first within a second, and from the first for ten seconds after such an episode, the
+//! queue stops catching up: every bunch is
 //! released over the time its stall lasted and the motion that follows keeps its own spacing
 //! behind it. The pointer then moves evenly, as late as the longest stall but at most
-//! [`STEADY_DELAY`]: a stall longer than that shows as a freeze of the difference. This lasts
-//! until the stalls stop for [`EPISODE_QUIET`] and the queue catches up as usual.
+//! [`STEADY_DELAY`]: a stall longer than that shows as a freeze of the difference.
+//!
+//! That lasts for the whole session of stalls: until no stall has been seen for
+//! [`SESSION_IDLE`], or motion has arrived evenly for [`SESSION_CALM_SHORT`]. A stall can only
+//! be seen while the hand moves, so the delay must outlast the pauses of the hand: a movement
+//! that starts inside a session starts as late as the playout runs, or its first stall would
+//! freeze it. A session that ends in the middle of a movement lets the pointer gain on the
+//! hand by a quarter of its speed ([`EXIT_SPEED_PCT`]) until nothing is held; the next
+//! movement starts on time.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -35,12 +44,72 @@ const MIN_SPACING: Duration = Duration::from_micros(500);
 const MAX_SPACING: Duration = Duration::from_micros(2500);
 /// Stalls in a row, each within [`EPISODE_LINK`] of the previous one, that make an episode.
 const EPISODE_STALLS: u32 = 3;
+/// Stalls in a row, each within [`EPISODE_CLOSE`] of the previous one, that make an episode.
+/// The measured radio comes back for 55 ms between stalls, so the second stall already tells:
+/// 0.8.5 waited for the third and froze twice at the start of every episode. Two stalls
+/// further apart (W2 has them 1.4 s apart) are still caught up with one by one.
+const EPISODE_CLOSE_STALLS: u32 = 2;
+const EPISODE_CLOSE: Duration = Duration::from_millis(1000);
+/// A radio that had an episode this recently is having the next one: its first stall counts
+/// as the start. The measured episodes came 2.5 s apart, further than [`EPISODE_LINK`].
+const EPISODE_MEMORY: Duration = Duration::from_secs(10);
+/// Packets that must follow the first one within [`BUNCH_GAP`] of each other before a delivery
+/// gap starts an episode. A pause of the hand followed by two packets that a retry or jitter
+/// pushed together looks like a stall with one packet in it; 0.8.5 took that for a stall and
+/// ran up to 60 ms late on links that only lose or delay single packets.
+const EPISODE_BUNCH: u32 = 3;
 /// Only stalls this long count: three display frames in which the pointer stood still.
 /// Shorter ones (jitter, a 25 ms scan dwell) are cheaper to catch up with than to play out late.
 const EPISODE_STALL: Duration = Duration::from_millis(50);
 const EPISODE_LINK: Duration = Duration::from_secs(2);
 /// An episode ends when no stall has followed the last one for this long.
 const EPISODE_QUIET: Duration = Duration::from_millis(300);
+/// A session of recurring stalls (the measured ones last 11 to 99 s, with a stall every quarter
+/// of a second) is believed to go on for this long after the last stall that was seen. Stalls
+/// can only be seen while the hand moves, so a hand at rest tells nothing.
+const SESSION_IDLE: Duration = Duration::from_secs(10);
+/// ...or until motion has arrived evenly for this long: more than one cycle of the measured
+/// radio (0.52 s, two stalls), so the session is over. What 0.8.5 waited for.
+const SESSION_CALM: Duration = Duration::from_millis(600);
+/// What the session waits for now: longer than the widest gap between two stalls of a session
+/// (0.42 s measured), and a quarter less of the session's delay on a link that is fine again.
+const SESSION_CALM_SHORT: Duration = Duration::from_millis(450);
+/// When a session ends in the middle of a movement, the motion still held is shown this much
+/// faster than the hand made it, in percent, until the pointer has caught up: a quarter of a
+/// second for 60 ms. Catching up at the replay speed, three times as fast, showed as a leap.
+const EXIT_SPEED_PCT: u32 = 125;
+/// A keepalive this much later than the link's best was held by a radio that was away. More
+/// than per-packet jitter and a retry add (30 ms in the bench's worst link).
+const IDLE_LATE: Duration = Duration::from_millis(40);
+/// A keepalive later than this was held up by something: not proof of a stall, but not calm.
+const IDLE_DISTURBED: Duration = Duration::from_millis(16);
+/// Two late keepalives are two stalls when they are at least this far apart: the measured
+/// radio's absences end 220 ms apart or more, and one absence of 100 ms holds one keepalive.
+const IDLE_APART: Duration = Duration::from_millis(150);
+/// Punctual keepalives in a row, no more than [`IDLE_STEP`] apart, that show a link at rest to
+/// be calm. Keepalives come every 100 ms; against the radio's 260 ms rhythm ten of them in a
+/// row cannot all miss an absence of 60 ms (eight leave no part of the cycle 44 ms wide
+/// unsampled).
+const IDLE_CALM_SAMPLES: u32 = 10;
+const IDLE_STEP: Duration = Duration::from_millis(250);
+/// The link's best is the smallest offset of this many seconds: the two clocks drift apart
+/// by well under a millisecond in that time.
+const IDLE_FLOOR: Duration = Duration::from_secs(20);
+/// The measured radio leaves on a rhythm: 16 slots of peer-to-peer Wi-Fi, 0.52 s, with two
+/// absences in it. The cycle is learned from the stalls between 512 and 532 ms.
+const PHASE_CYCLE: Duration = Duration::from_millis(522);
+const PHASE_CYCLE_RANGE: (Duration, Duration) = (Duration::from_millis(512), Duration::from_millis(532));
+/// A stall that begins this close to where an earlier one says it should was foretold.
+const PHASE_TOLERANCE: Duration = Duration::from_millis(15);
+/// A longer delivery gap may hide a pause of the hand: it does not say when the radio left.
+const PHASE_STALL_MAX: Duration = Duration::from_millis(130);
+/// Places in the cycle that are remembered: the measured radio leaves at two.
+const PHASE_STARTS: usize = 4;
+/// The rhythm is trusted while this many of the last four stalls were foretold...
+const PHASE_HITS: u32 = 3;
+/// ...and the last stall was seen no longer ago than this (the cycle is known to a millisecond
+/// or two, so the forecast is good for some ten cycles).
+const PHASE_MEMORY: Duration = Duration::from_secs(5);
 /// Replay speed relative to the speed at which the motion was sent.
 pub(crate) const DEFAULT_SPEED: u32 = 3;
 
@@ -81,6 +150,217 @@ pub(crate) fn steady_from_env() -> Option<Duration> {
     }
 }
 
+/// `SEAM_MOTION_EPISODE=0.8.5` starts an episode the way 0.8.5 did, for comparison on hardware.
+pub(crate) fn tuning_from_env() -> Tuning {
+    match std::env::var("SEAM_MOTION_EPISODE").ok().as_deref() {
+        Some("0.8.5" | "old") => Tuning::v0_8_5(),
+        _ => {
+            let (session_calm, exit_speed_pct) = exit_from_env();
+            Tuning {
+                idle_evidence: idle_evidence_from_env(),
+                phase: phase_from_env(),
+                session_calm,
+                exit_speed_pct,
+                ..Tuning::default()
+            }
+        }
+    }
+}
+
+/// `SEAM_MOTION_EXIT=off` ends a session as before: after 600 ms of even motion, with the
+/// motion still held caught up at the replay speed. `calm_ms,speed_pct` sets both for
+/// experiments on hardware (200 to 2000 ms, 100 to 300 percent).
+pub(crate) fn exit_from_env() -> (Duration, Option<u32>) {
+    let value = std::env::var("SEAM_MOTION_EXIT").ok();
+    let parsed = value.as_deref().and_then(|value| {
+        let (calm, pct) = value.split_once(',')?;
+        let calm = calm.trim().parse::<u64>().ok().filter(|calm| (200..=2000).contains(calm))?;
+        let pct = pct.trim().parse::<u32>().ok().filter(|pct| (100..=300).contains(pct))?;
+        Some((Duration::from_millis(calm), Some(pct)))
+    });
+    match (value.as_deref(), parsed) {
+        (_, Some(parsed)) => parsed,
+        (Some("off" | "0"), None) => (SESSION_CALM, None),
+        _ => (SESSION_CALM_SHORT, Some(EXIT_SPEED_PCT)),
+    }
+}
+
+/// `SEAM_MOTION_IDLE=off` ignores what keepalives tell about the link while the hand rests,
+/// as before, for comparison on hardware.
+pub(crate) fn idle_evidence_from_env() -> bool {
+    !matches!(std::env::var("SEAM_MOTION_IDLE").ok().as_deref(), Some("off" | "0"))
+}
+
+/// A playout that is latest where the radio is about to leave and catches up in between.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PhaseTuning {
+    /// The delay when an absence is due.
+    pub peak: Duration,
+    /// How fast the delay falls after an absence and rises before the next, in percent: the
+    /// pointer then moves that much faster or slower than the hand did.
+    pub slew_pct: u32,
+    /// The delay never falls below this: what an absence at an unknown place in the cycle meets.
+    pub floor: Duration,
+}
+
+/// What `SEAM_MOTION_PHASE=on` runs: of the settings measured, the one that froze least for
+/// no more median delay (round 4 of the pointer delay measurements).
+pub(crate) const PHASE_TRIAL: PhaseTuning =
+    PhaseTuning { peak: Duration::from_millis(70), slew_pct: 20, floor: Duration::from_millis(55) };
+
+/// Off unless `SEAM_MOTION_PHASE` is set on the controlled computer: `on` runs [`PHASE_TRIAL`],
+/// `peak,slew,floor` (for example `60,20,45`) sets the delay before an absence (40 to 80 ms),
+/// the slew (5 to 50 percent) and the least delay (0 to the peak), for experiments.
+pub(crate) fn phase_from_env() -> Option<PhaseTuning> {
+    let value = std::env::var("SEAM_MOTION_PHASE").ok()?;
+    if matches!(value.as_str(), "on" | "1") {
+        return Some(PHASE_TRIAL);
+    }
+    let mut numbers = value.split(',').map(|n| n.trim().parse::<u64>().ok());
+    let (peak, slew, floor) = (numbers.next()??, numbers.next()??, numbers.next()??);
+    ((40..=80).contains(&peak) && (5..=50).contains(&slew) && floor <= peak).then(|| PhaseTuning {
+        peak: Duration::from_millis(peak),
+        slew_pct: slew as u32,
+        floor: Duration::from_millis(floor),
+    })
+}
+
+/// The rhythm of the radio's absences, learned from the stalls that motion showed.
+#[derive(Debug)]
+struct Phase {
+    /// When the last stall began at each place in the cycle where one was seen, oldest first.
+    starts: VecDeque<Instant>,
+    cycle: Duration,
+    /// Whether each of the last stalls was foretold, newest in the lowest bit.
+    foretold: u8,
+    seen: u32,
+}
+
+impl Phase {
+    fn new() -> Self {
+        Self { starts: VecDeque::new(), cycle: PHASE_CYCLE, foretold: 0, seen: 0 }
+    }
+
+    /// A stall began at `start`.
+    fn observe(&mut self, start: Instant) {
+        if self.starts.back().is_some_and(|last| start.saturating_duration_since(*last) > PHASE_MEMORY) {
+            *self = Self::new();
+        }
+        // Was it foretold by an earlier one, a whole number of cycles before?
+        let mut best: Option<(Duration, Duration, u32, usize)> = None;
+        for (i, earlier) in self.starts.iter().enumerate() {
+            let since = start.saturating_duration_since(*earlier);
+            let cycles = ((since.as_micros() + self.cycle.as_micros() / 2) / self.cycle.as_micros()) as u32;
+            if cycles == 0 {
+                continue;
+            }
+            let off = since.abs_diff(self.cycle * cycles);
+            if off <= PHASE_TOLERANCE && best.is_none_or(|(least, _, _, _)| off < least) {
+                best = Some((off, since, cycles, i));
+            }
+        }
+        if let Some((_, since, cycles, i)) = best {
+            let measured = since / cycles;
+            self.cycle = ((self.cycle * 3 + measured) / 4).clamp(PHASE_CYCLE_RANGE.0, PHASE_CYCLE_RANGE.1);
+            // The same place in the cycle, seen again: one entry for each place.
+            self.starts.remove(i);
+        }
+        self.foretold = (self.foretold << 1 | u8::from(best.is_some())) & 0xF;
+        self.seen += 1;
+        self.starts.push_back(start);
+        if self.starts.len() > PHASE_STARTS {
+            self.starts.pop_front();
+        }
+    }
+
+    /// When the radio is next expected to leave, if its rhythm is known at `now`.
+    fn next_absence(&self, now: Instant) -> Option<Instant> {
+        let fresh = self.starts.back().is_some_and(|last| now.saturating_duration_since(*last) <= PHASE_MEMORY);
+        if !fresh || self.seen < 4 || self.foretold.count_ones() < PHASE_HITS {
+            return None;
+        }
+        self.starts
+            .iter()
+            .filter(|start| now.saturating_duration_since(**start) <= PHASE_MEMORY)
+            .map(|start| {
+                let since = now.saturating_duration_since(*start);
+                let cycles = (since.as_micros() / self.cycle.as_micros()) as u32 + 1;
+                *start + self.cycle * cycles
+            })
+            .min()
+    }
+}
+
+/// When recurring stalls count as an episode. The product runs the default; the weak-link
+/// bench compares it with what 0.8.5 shipped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Tuning {
+    /// Stalls in a row that make an episode.
+    pub episode_stalls: u32,
+    /// Stalls in a row within [`EPISODE_CLOSE`] of each other that make an episode.
+    pub episode_close_stalls: u32,
+    /// An episode ends when no stall has followed the last one for this long.
+    pub episode_quiet: Duration,
+    /// How long after an episode a single stall starts the next one at once.
+    pub episode_memory: Option<Duration>,
+    /// Packets that must arrive together after a delivery gap before the gap counts as a stall
+    /// of an episode. One packet is what 0.8.5 asked for.
+    pub episode_bunch: u32,
+    /// Keep the even playout, and its delay, for a whole session of stalls (this long after the
+    /// last stall, or until [`SESSION_CALM`] of even motion), also across pauses of the hand.
+    /// Without it the episode ends [`Self::episode_quiet`] after the last stall, and every
+    /// movement that starts after a pause starts on time and freezes at its first stall.
+    pub session_idle: Option<Duration>,
+    /// Let the keepalives of a link at rest start and end a session ([`MotionReplay::link_sample`]).
+    /// Without it only motion can show a stall, so the first movement of a session freezes at
+    /// its first two stalls and the first movement after one starts late.
+    pub idle_evidence: bool,
+    /// Follow the rhythm of the radio's absences once it is known ([`PhaseTuning`]). Without
+    /// it, which is the default, the delay of a session is [`STEADY_DELAY`] throughout.
+    pub phase: Option<PhaseTuning>,
+    /// Even motion that ends a session ([`SESSION_CALM_SHORT`]; 0.8.5 waited [`SESSION_CALM`]).
+    pub session_calm: Duration,
+    /// How fast the motion still held is shown when a session ends in the middle of a
+    /// movement, in percent of the speed it was made at. Without it the held motion is caught
+    /// up at the replay speed, as after a single stall.
+    pub exit_speed_pct: Option<u32>,
+}
+
+impl Tuning {
+    /// What 0.8.5 shipped.
+    pub(crate) const fn v0_8_5() -> Self {
+        Self {
+            episode_stalls: 3,
+            episode_close_stalls: u32::MAX,
+            episode_quiet: EPISODE_QUIET,
+            episode_memory: None,
+            episode_bunch: 1,
+            session_idle: None,
+            idle_evidence: false,
+            phase: None,
+            session_calm: SESSION_CALM,
+            exit_speed_pct: None,
+        }
+    }
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            episode_stalls: EPISODE_STALLS,
+            episode_close_stalls: EPISODE_CLOSE_STALLS,
+            episode_quiet: EPISODE_QUIET,
+            episode_memory: Some(EPISODE_MEMORY),
+            episode_bunch: EPISODE_BUNCH,
+            session_idle: Some(SESSION_IDLE),
+            idle_evidence: true,
+            phase: None,
+            session_calm: SESSION_CALM_SHORT,
+            exit_speed_pct: Some(EXIT_SPEED_PCT),
+        }
+    }
+}
+
 /// The bunch that is arriving: where its replay starts and ends, and its packets so far.
 #[derive(Clone, Copy)]
 struct Bunch {
@@ -89,14 +369,96 @@ struct Bunch {
     packets: u32,
 }
 
+/// What the keepalives of one link have shown while no motion crossed it. A computer sends
+/// one every 100 ms while it sends nothing else, stamped with its own clock, so each one is
+/// a measurement of the link at a moment when the hand rests.
+#[derive(Debug, Default)]
+struct IdleLink {
+    /// The smallest offset of each second, for the link's best over [`IDLE_FLOOR`].
+    floors: VecDeque<(Instant, i64)>,
+    /// When the last two late keepalives arrived that were [`IDLE_APART`] apart, older first.
+    late: [Option<Instant>; 2],
+    /// Punctual keepalives in a row and when the last one arrived.
+    punctual: u32,
+    last: Option<Instant>,
+    /// When [`IDLE_CALM_SAMPLES`] punctual keepalives in a row were last complete.
+    calm: Option<Instant>,
+}
+
+impl IdleLink {
+    fn sample(&mut self, at: Instant, offset_us: i64) {
+        match self.floors.back_mut() {
+            Some((second, floor)) if at.saturating_duration_since(*second) < Duration::from_secs(1) => {
+                *floor = (*floor).min(offset_us);
+            }
+            _ => self.floors.push_back((at, offset_us)),
+        }
+        while self.floors.front().is_some_and(|(second, _)| at.saturating_duration_since(*second) > IDLE_FLOOR) {
+            self.floors.pop_front();
+        }
+        let floor = self.floors.iter().map(|(_, floor)| *floor).min().unwrap_or(offset_us);
+        let excess = Duration::from_micros((offset_us - floor).max(0) as u64);
+        if excess > IDLE_FLOOR {
+            // Not a delay: the sender's clock started again. Begin from this sample.
+            *self = Self::default();
+            self.floors.push_back((at, offset_us));
+            self.last = Some(at);
+            return;
+        }
+        let in_step = self.last.is_some_and(|prev| at.saturating_duration_since(prev) <= IDLE_STEP);
+        self.last = Some(at);
+        if excess >= IDLE_DISTURBED {
+            self.punctual = 0;
+            if excess >= IDLE_LATE && self.late[1].is_none_or(|prev| at.saturating_duration_since(prev) >= IDLE_APART) {
+                self.late = [self.late[1], Some(at)];
+            }
+            return;
+        }
+        self.punctual = if in_step { self.punctual + 1 } else { 1 };
+        if self.punctual >= IDLE_CALM_SAMPLES {
+            self.calm = Some(at);
+        }
+    }
+
+    /// The end of the second of two stalls within [`EPISODE_CLOSE`] of each other.
+    fn session_seen(&self) -> Option<Instant> {
+        match self.late {
+            [Some(first), Some(second)] if second.saturating_duration_since(first) <= EPISODE_CLOSE => Some(second),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct MotionReplay {
+    /// The session in force was started by keepalives and no motion has shown a stall since.
+    idle_engaged: bool,
+    /// The last stall that motion showed.
+    motion_stall: Option<Instant>,
+    /// The last packet was inside a session, and the session ended with motion still held.
+    was_episode: bool,
+    leaving: bool,
+    phase: Phase,
+    /// Links at rest, by the computer at the other end.
+    idle: Vec<(HostId, IdleLink)>,
     speed: Option<u32>,
     /// The delay limit of the even, late playout that recurring stalls switch to, if enabled.
     steady: Option<Duration>,
+    tuning: Tuning,
+    /// When the latest episode was last seen, for [`Tuning::episode_memory`].
+    last_episode: Option<Instant>,
+    /// Packets of the current bunch so far.
+    bunched: u32,
+    /// For how long motion has arrived evenly since the last stall.
+    calm: Duration,
+    /// The only queued packet came after a pause and waits as the start of a movement. If the
+    /// next one arrives with it, it was the head of a stalled bunch instead.
+    dry_start: bool,
     /// The delivery gap of a stall whose bunch has not begun yet.
     stall_gap: Option<Duration>,
     /// Stalls in a row and when the latest one ended.
     stalls: u32,
+    /// Stalls in a row within [`EPISODE_CLOSE`] of each other.
+    close_stalls: u32,
     last_stall: Option<Instant>,
     bunch: Option<Bunch>,
     queue: VecDeque<(Instant, HostId, Motion)>,
@@ -113,10 +475,22 @@ pub(crate) struct MotionReplay {
 impl MotionReplay {
     pub(crate) fn new(speed: Option<u32>) -> Self {
         Self {
+            idle_engaged: false,
+            motion_stall: None,
+            phase: Phase::new(),
+            idle: Vec::new(),
             speed,
             steady: Some(STEADY_DELAY),
+            tuning: Tuning::default(),
+            last_episode: None,
+            bunched: 0,
+            calm: Duration::ZERO,
+            was_episode: false,
+            leaving: false,
+            dry_start: false,
             stall_gap: None,
             stalls: 0,
+            close_stalls: 0,
             last_stall: None,
             bunch: None,
             queue: VecDeque::new(),
@@ -134,12 +508,79 @@ impl MotionReplay {
         self
     }
 
+    pub(crate) fn tuned(mut self, tuning: Tuning) -> Self {
+        self.tuning = tuning;
+        self
+    }
+
+    /// Enough stalls in a row for an episode.
+    fn in_chain(&self) -> bool {
+        self.stalls >= self.tuning.episode_stalls
+            || self.close_stalls >= self.tuning.episode_close_stalls
+    }
+
+    /// A keepalive from `from` arrived at `at`; `offset_us` is its arrival time minus the time
+    /// the sender stamped on it, each on its own clock (the one-way delay plus a constant).
+    /// Keepalives flow only while that computer sends nothing else, so they tell about the
+    /// link exactly when motion cannot.
+    pub(crate) fn link_sample(&mut self, from: HostId, at: Instant, offset_us: i64) {
+        if !self.tuning.idle_evidence {
+            return;
+        }
+        let i = match self.idle.iter().position(|(host, _)| *host == from) {
+            Some(i) => i,
+            None => {
+                // A handful of peers at most; forget the one heard longest ago.
+                if self.idle.len() >= 8 {
+                    self.idle.remove(0);
+                }
+                self.idle.push((from, IdleLink::default()));
+                self.idle.len() - 1
+            }
+        };
+        self.idle[i].1.sample(at, offset_us);
+    }
+
+    /// The connection to `from` is new or gone: its keepalives so far tell nothing any more.
+    pub(crate) fn forget_link(&mut self, from: HostId) {
+        self.idle.retain(|(host, _)| *host != from);
+    }
+
+    /// Take over what the keepalives of `from`'s link showed while it carried no motion.
+    fn adopt_idle_evidence(&mut self, from: HostId, at: Instant) {
+        let Some((_, idle)) = self.idle.iter().find(|(host, _)| *host == from) else {
+            return;
+        };
+        let (seen, calm) = (idle.session_seen(), idle.calm);
+        // Two stalls close together were seen at rest: the session has begun.
+        if let Some(seen) = seen.filter(|seen| self.last_stall.is_none_or(|prev| *seen > prev)) {
+            if at.saturating_duration_since(seen) <= SESSION_IDLE {
+                self.stalls = self.stalls.max(self.tuning.episode_stalls);
+                self.last_stall = Some(seen);
+                self.calm = Duration::ZERO;
+                self.idle_engaged = true;
+            }
+        }
+        // The link was then calm at rest for longer than a cycle of the radio: a session that
+        // only keepalives have shown is over, and the same keepalives tell. One that motion
+        // showed keeps its [`SESSION_IDLE`]: ending those at rest was measured and cost frozen
+        // frames on the `bursts` shape, whose episodes pause for 2.5 s.
+        let own = self.idle_engaged
+            && self.motion_stall.is_none_or(|prev| at.saturating_duration_since(prev) > SESSION_IDLE);
+        if own && calm.is_some_and(|calm| self.last_stall.is_some_and(|prev| calm > prev)) {
+            self.calm = SESSION_IDLE;
+        }
+    }
+
     /// Accept a motion packet that arrived at `at`. Collect it with [`Self::pop_due`].
     pub(crate) fn push(&mut self, from: HostId, motion: Motion, at: Instant) {
         let Some(speed) = self.speed else {
             self.queue.push_back((at, from, motion));
             return;
         };
+        if self.tuning.idle_evidence {
+            self.adopt_idle_evidence(from, at);
+        }
         let gap = self.last_arrival.map(|prev| at.saturating_duration_since(prev));
         self.last_arrival = Some(at);
         let armed = self.armed_until.is_some_and(|until| at <= until);
@@ -156,25 +597,96 @@ impl MotionReplay {
         }
         let bunched = armed && gap.is_some_and(|gap| gap < BUNCH_GAP);
         // The first bunched packet after a delivery gap proves that the gap was a stall.
-        let stall = if bunched { self.stall_gap.take() } else { None };
-        if stall.is_some_and(|gap| gap >= EPISODE_STALL) {
+        // The gap is how long the bunch took to send, and so how long it takes to play out.
+        let stall = if bunched { self.stall_gap } else { None };
+        self.bunched = if bunched { self.bunched + 1 } else { 0 };
+        // Inside an episode one bunched packet is proof enough, as before. Starting one takes
+        // more: a pause of the hand followed by two packets that a retry or jitter pushed
+        // together looks the same as a stall with one packet in it.
+        let chained = self.in_chain()
+            && self
+                .last_stall
+                .is_some_and(|prev| at.saturating_duration_since(prev) <= EPISODE_LINK);
+        let need = if chained { 1 } else { self.tuning.episode_bunch };
+        let proven = if self.bunched >= need {
+            self.stall_gap.take()
+        } else {
+            None
+        };
+        if proven.is_some_and(|gap| gap >= EPISODE_STALL) {
             let linked = self
                 .last_stall
                 .is_some_and(|prev| at.saturating_duration_since(prev) <= EPISODE_LINK);
             self.stalls = if linked { self.stalls + 1 } else { 1 };
-            self.last_stall = Some(at);
-        }
-        let steady_delay = self.steady.unwrap_or(MAX_DELAY).min(MAX_DELAY);
-        let episode = self.steady.is_some()
-            && self.stalls >= EPISODE_STALLS
-            && self
+            let close = self
                 .last_stall
-                .is_some_and(|prev| at.saturating_duration_since(prev) <= EPISODE_QUIET);
+                .is_some_and(|prev| at.saturating_duration_since(prev) <= EPISODE_CLOSE);
+            self.close_stalls = if close { self.close_stalls + 1 } else { 1 };
+            // A radio that had an episode a moment ago is having the next one.
+            let remembered = self.tuning.episode_memory.is_some_and(|memory| {
+                self.last_episode
+                    .is_some_and(|prev| at.saturating_duration_since(prev) <= memory)
+            });
+            if remembered {
+                self.stalls = self.stalls.max(self.tuning.episode_stalls);
+            }
+            self.last_stall = Some(at);
+            self.calm = Duration::ZERO;
+            self.idle_engaged = false;
+            self.motion_stall = Some(at);
+            if let Some(gap) = proven.filter(|gap| *gap <= PHASE_STALL_MAX) {
+                self.phase.observe(at - gap);
+            }
+        } else if let Some(gap) = gap.filter(|gap| *gap < EPISODE_STALL) {
+            self.calm = (self.calm + gap).min(SESSION_IDLE);
+        }
+        let mut steady_delay = self.steady.unwrap_or(MAX_DELAY).min(MAX_DELAY);
+        // With the radio's rhythm known the delay is at its peak only when an absence is due,
+        // and in between it falls and rises again as fast as the slew allows.
+        let phased = self.tuning.phase.filter(|_| self.steady.is_some()).and_then(|phase| {
+            let due = self.phase.next_absence(at)?.saturating_duration_since(at);
+            Some((phase.peak.saturating_sub(due * phase.slew_pct / 100).max(phase.floor.min(phase.peak)), phase))
+        });
+        if let Some((_, phase)) = phased {
+            steady_delay = phase.peak.min(MAX_DELAY);
+        }
+        let since_stall = self.last_stall.map(|prev| at.saturating_duration_since(prev));
+        let episode = self.steady.is_some()
+            && self.in_chain()
+            && match self.tuning.session_idle {
+                Some(idle) => since_stall.is_some_and(|since| since <= idle) && self.calm < self.tuning.session_calm,
+                None => since_stall.is_some_and(|since| since <= self.tuning.episode_quiet),
+            };
+        if episode {
+            self.last_episode = Some(at);
+            self.leaving = false;
+        } else if std::mem::take(&mut self.was_episode) {
+            self.leaving = self.tuning.exit_speed_pct.is_some();
+        }
+        self.was_episode = episode;
+        // The session's delay is gone once the pointer has caught up, the hand pauses or a
+        // stall comes.
+        self.leaving &= !bunched && gap.is_some_and(|gap| gap < STALL_GAP);
         if !(episode && bunched) {
             self.bunch = None;
         }
+        if std::mem::take(&mut self.dry_start) && bunched && self.queue.len() == 1 {
+            // Not the start of a movement after all: the stall is over, show it at once.
+            self.queue[0].0 = self.queue[0].0.min(at);
+            self.last_release = Some(at);
+        }
         let mut release = at;
-        if !self.queue.is_empty() || bunched {
+        if self.tuning.session_idle.is_some()
+            && episode
+            && !bunched
+            && self.queue.is_empty()
+            && gap.is_none_or(|gap| gap >= EPISODE_STALL)
+        {
+            // A movement that starts inside a session starts as late as the playout runs, so
+            // that the stall it is about to meet does not freeze it.
+            release = at + phased.map_or(steady_delay, |(target, _)| target);
+            self.dry_start = true;
+        } else if !self.queue.is_empty() || bunched || self.leaving {
             if self.queue.len() >= MAX_QUEUE {
                 // Never fall further behind: let everything through at once.
                 for entry in &mut self.queue {
@@ -210,8 +722,20 @@ impl MotionReplay {
                 } else {
                     // Motion behind the queue keeps the spacing it arrived with.
                     let spacing = gap.filter(|gap| *gap < STALL_GAP).unwrap_or(self.natural);
-                    release = (tail + spacing).min(at + steady_delay).max(at);
+                    release = match phased {
+                        Some((target, phase)) => (at + target)
+                            .clamp(tail + spacing * (100 - phase.slew_pct) / 100, tail + spacing * (100 + phase.slew_pct) / 100),
+                        None => tail + spacing,
+                    };
+                    release = release.min(at + steady_delay).max(at);
                 }
+            } else if let Some(pct) = self.tuning.exit_speed_pct.filter(|_| self.leaving) {
+                // The session is over and a movement is under way: it goes on a little faster
+                // than the hand until the pointer has caught up, with no leap.
+                let tail = self.queue.back().map(|entry| entry.0).or(self.last_release).unwrap_or(at);
+                let spacing = gap.filter(|gap| *gap < STALL_GAP).unwrap_or(self.natural);
+                release = (tail + spacing * 100 / pct.max(100)).min(at + steady_delay).max(at);
+                self.leaving = release > at;
             } else if let Some(prev) = self.last_release {
                 let mut spacing = (self.natural / speed).clamp(MIN_SPACING, MAX_SPACING);
                 let waiting = self.queue.len() as u32 + 1;
@@ -267,6 +791,8 @@ impl MotionReplay {
         // The pointer is now where the newest packet put it: nothing is left to queue behind.
         self.last_release = None;
         self.bunch = None;
+        self.dry_start = false;
+        self.leaving = false;
         self.queue.drain(..).map(|(_, from, motion)| (from, motion))
     }
 
@@ -395,7 +921,7 @@ mod tests {
     fn recurring_stalls(stalls: u64) -> Vec<u64> {
         let (away, cycle) = (80_000, 135_000);
         let episode = 300_000..300_000 + stalls * cycle;
-        (0..(episode.end + 600_000) / 3_000)
+        (0..(episode.end + 1_000_000) / 3_000)
             .map(|i| {
                 let sent = i * 3_000;
                 let phase = sent.saturating_sub(episode.start) % cycle;
@@ -422,22 +948,22 @@ mod tests {
     fn recurring_stalls_are_played_out_evenly_instead_of_freeze_and_sweep() {
         let start = Instant::now();
         let arrivals = recurring_stalls(10);
-        let third_stall_over = 300_000 + 2 * 135_000 + 80_000;
+        let second_stall_over = 300_000 + 135_000 + 80_000;
         let episode_over = 300_000 + 10 * 135_000;
 
         let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(None);
         let before = run(&mut catch_up, start, &arrivals);
         // Catching up after every stall: the pointer stands still for most of each stall.
-        assert!(longest_pause(&before, third_stall_over) >= 70_000);
+        assert!(longest_pause(&before, second_stall_over) >= 70_000);
 
         // A delay limit as long as the stalls hides them completely.
         let mut replay = MotionReplay::new(Some(DEFAULT_SPEED)).steady(Some(MAX_DELAY));
         let released = run(&mut replay, start, &arrivals);
-        // The first two stalls are handled as before.
-        let early = arrivals.iter().take_while(|at| **at < third_stall_over).count();
+        // The first stall is handled as before.
+        let early = arrivals.iter().take_while(|at| **at < second_stall_over).count();
         assert_eq!(released[..early - 30], before[..early - 30]);
-        // From the third stall on the pointer never stands still for a display frame.
-        let pause = longest_pause(&released, third_stall_over);
+        // From the second stall on the pointer never stands still for a display frame.
+        let pause = longest_pause(&released, second_stall_over);
         assert!(pause < 16_000, "longest pause {pause} us");
         assert!(released.windows(2).all(|w| w[0] <= w[1]), "order kept");
         let delay: Vec<u64> = released.iter().zip(&arrivals).map(|(out, at)| out - at).collect();
@@ -449,24 +975,41 @@ mod tests {
         let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
         let released = run(&mut replay, start, &arrivals);
         assert_eq!(released[..early - 30], before[..early - 30]);
-        let pause = longest_pause(&released, third_stall_over);
+        let pause = longest_pause(&released, second_stall_over);
         assert!(pause <= 80_000 - limit + 4_000, "longest pause {pause} us");
         assert!(released.windows(2).all(|w| w[0] <= w[1]), "order kept");
         let delay: Vec<u64> = released.iter().zip(&arrivals).map(|(out, at)| out - at).collect();
-        let late = arrivals.iter().position(|at| *at >= third_stall_over).unwrap();
+        let late = arrivals.iter().position(|at| *at >= second_stall_over).unwrap();
         assert!(delay[late..].iter().all(|d| *d <= limit), "never later than the limit");
-        // Once the stalls stop the queue catches up and motion passes straight through again.
-        let settled = arrivals.iter().position(|at| *at >= episode_over + 450_000).unwrap();
+        // Once motion has arrived evenly for longer than a cycle of the radio, the session is
+        // over: the queue catches up and motion passes straight through again.
+        let settled = arrivals.iter().position(|at| *at >= episode_over + 750_000).unwrap();
         assert!(delay[settled..].iter().all(|d| *d == 0), "{:?}", &delay[settled..]);
     }
 
     #[test]
-    fn two_stalls_in_a_row_or_stalls_far_apart_still_catch_up() {
+    fn one_stall_or_stalls_far_apart_still_catch_up() {
         let start = Instant::now();
-        let arrivals = recurring_stalls(2);
+        let arrivals = recurring_stalls(1);
         let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(None);
         let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
         assert_eq!(run(&mut replay, start, &arrivals), run(&mut catch_up, start, &arrivals));
+
+        // Two stalls 1.4 s apart are caught up with one by one, as in 0.8.5.
+        let apart: Vec<u64> = (0..1_000u64)
+            .map(|i| {
+                let sent = i * 3_000;
+                let phase = sent % 1_400_000;
+                if (450_000..550_000).contains(&phase) {
+                    sent - phase + 550_000 + (phase - 450_000) / 3_000 * 20
+                } else {
+                    sent
+                }
+            })
+            .collect();
+        let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(None);
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        assert_eq!(run(&mut replay, start, &apart), run(&mut catch_up, start, &apart));
 
         // One stall every 2.5 s is never an episode.
         let far: Vec<u64> = (0..4_000u64)
@@ -479,6 +1022,431 @@ mod tests {
         let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(None);
         let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
         assert_eq!(run(&mut replay, start, &far), run(&mut catch_up, start, &far));
+    }
+
+    /// Strokes of a 125 Hz hand with pauses of 120 ms, over a link that delivers the first
+    /// `together` packets of every stroke at one instant (a retry or jitter held the first).
+    fn strokes_that_start_with_packets_together(together: u64) -> Vec<u64> {
+        (0..12u64)
+            .flat_map(|stroke| {
+                let from = stroke * 360_000;
+                (0..30u64).map(move |i| {
+                    let sent = from + i * 8_000;
+                    if i < together { from + (together - 1) * 8_000 + i * 20 } else { sent }
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pause_of_the_hand_before_packets_a_retry_pushed_together_is_not_a_stall() {
+        let start = Instant::now();
+        for together in [2, 3] {
+            let arrivals = strokes_that_start_with_packets_together(together);
+            let mut catch_up = MotionReplay::new(Some(DEFAULT_SPEED)).steady(None);
+            let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+            let released = run(&mut replay, start, &arrivals);
+            assert_eq!(released, run(&mut catch_up, start, &arrivals), "{together} together");
+            let worst = released.iter().zip(&arrivals).map(|(out, at)| out - at).max().unwrap();
+            assert!(worst <= 5_000, "{together} together: {worst} us late");
+
+            // 0.8.5 took every such pause for a stall and from the third one ran late.
+            let mut old = MotionReplay::new(Some(DEFAULT_SPEED)).tuned(Tuning::v0_8_5());
+            let released = run(&mut old, start, &arrivals);
+            let worst = released.iter().zip(&arrivals).map(|(out, at)| out - at).max().unwrap();
+            assert!(worst >= 50_000, "{together} together: {worst} us late");
+        }
+    }
+
+    #[test]
+    fn the_first_stall_soon_after_an_episode_starts_the_next_one() {
+        let start = Instant::now();
+        // Four stalls, a calm break of `calm` microseconds, then four more.
+        let rounds = |calm: u64| {
+            let round = recurring_stalls(4);
+            let shift = round.last().unwrap() + 3_000 + calm;
+            let mut arrivals = round.clone();
+            arrivals.extend(round.iter().map(|at| at + shift));
+            (arrivals, shift + 300_000 + 80_000)
+        };
+        let longest_pause_between = |released: &[u64], from: u64, until: u64| {
+            released
+                .windows(2)
+                .filter(|w| w[0] >= from && w[1] <= until)
+                .map(|w| w[1] - w[0])
+                .max()
+                .unwrap()
+        };
+        // Within the memory the first stall of the second round is already played out evenly:
+        // the pointer does not stand still through the second stall.
+        let (arrivals, first_over) = rounds(4_000_000);
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED)).steady(Some(MAX_DELAY));
+        let released = run(&mut replay, start, &arrivals);
+        let pause = longest_pause_between(&released, first_over, first_over + 135_000);
+        assert!(pause < 16_000, "longest pause {pause} us");
+        let mut old = MotionReplay::new(Some(DEFAULT_SPEED))
+            .steady(Some(MAX_DELAY))
+            .tuned(Tuning::v0_8_5());
+        let released = run(&mut old, start, &arrivals);
+        let pause = longest_pause_between(&released, first_over, first_over + 135_000);
+        assert!(pause >= 50_000, "0.8.5 froze again: {pause} us");
+
+        // Past the memory the second round starts like the first.
+        let (arrivals, first_over) = rounds(12_000_000);
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED)).steady(Some(MAX_DELAY));
+        let released = run(&mut replay, start, &arrivals);
+        let pause = longest_pause_between(&released, first_over, first_over + 135_000);
+        assert!(pause >= 50_000, "longest pause {pause} us");
+    }
+
+    /// A hand at 3 ms per packet from `from` for `len`, over a radio that is away during
+    /// `away` (start and length). Arrivals in send order.
+    fn stroke(from: u64, len: u64, away: Option<(u64, u64)>) -> Vec<u64> {
+        (0..len / 3_000)
+            .map(|i| {
+                let sent = from + i * 3_000;
+                match away {
+                    Some((start, hold)) if (start..start + hold).contains(&sent) => {
+                        start + hold + (sent - start) / 3_000 * 20
+                    }
+                    _ => sent,
+                }
+            })
+            .collect()
+    }
+
+    /// Three movements inside a session, each across one stall of 80 ms, with pauses of
+    /// `pause` between them, then a movement that meets no stall.
+    fn movements_in_a_session(pause: u64) -> (Vec<u64>, Vec<usize>) {
+        let mut arrivals = Vec::new();
+        let mut starts = Vec::new();
+        let mut from = 0;
+        for _ in 0..3 {
+            starts.push(arrivals.len());
+            arrivals.extend(stroke(from, 300_000, Some((from + 100_000, 80_000))));
+            arrivals.extend(stroke(from + 300_000 + 55_000, 0, None));
+            // A second stall right behind the first, as the measured radio has them.
+            arrivals.extend(stroke(from + 300_000, 240_000, Some((from + 360_000, 80_000))));
+            from += 540_000 + pause;
+        }
+        starts.push(arrivals.len());
+        arrivals.extend(stroke(from, 1_500_000, None));
+        (arrivals, starts)
+    }
+
+    #[test]
+    fn a_movement_that_starts_inside_a_session_starts_late_and_does_not_freeze() {
+        let start = Instant::now();
+        let limit = STEADY_DELAY.as_micros() as u64;
+        let (arrivals, starts) = movements_in_a_session(700_000);
+        let third = starts[2];
+
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let released = run(&mut replay, start, &arrivals);
+        assert!(released.windows(2).all(|w| w[0] <= w[1]), "order kept");
+        let delay: Vec<u64> = released.iter().zip(&arrivals).map(|(out, at)| out - at).collect();
+        // The third movement starts as late as the playout runs...
+        assert_eq!(delay[third], limit);
+        // (A bunch is timed from its second packet, some microseconds after its first.)
+        assert!(delay[third..starts[3]].iter().all(|d| *d <= limit + 100), "never later than the limit");
+        // ...so its stalls of 80 ms show as 20 ms without motion, not as 80.
+        let pause = released[third..starts[3]].windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(pause <= 80_000 - limit + 4_000, "longest pause {pause} us");
+
+        // 0.8.5 started every movement on time and froze it at its first stall.
+        let mut old = MotionReplay::new(Some(DEFAULT_SPEED)).tuned(Tuning::v0_8_5());
+        let released = run(&mut old, start, &arrivals);
+        assert_eq!(released[third], arrivals[third]);
+        let pause = released[third..starts[3]].windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(pause >= 75_000, "0.8.5 froze: {pause} us");
+    }
+
+    #[test]
+    fn the_session_delay_goes_when_motion_arrives_evenly_or_the_hand_rests_long() {
+        let start = Instant::now();
+        let limit = STEADY_DELAY.as_micros() as u64;
+        let (arrivals, starts) = movements_in_a_session(700_000);
+        let calm = starts[3];
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let released = run(&mut replay, start, &arrivals);
+        let delay: Vec<u64> = released.iter().zip(&arrivals).map(|(out, at)| out - at).collect();
+        // The movement after the session still starts late: nothing has told that it is over.
+        assert_eq!(delay[calm], limit);
+        // After 0.45 s of even motion since the last stall (0.1 s of it at the end of the
+        // movement before) it is over. The pointer then gains on the hand by a quarter of its
+        // speed, with no leap, and the delay is gone 0.3 s later and stays away.
+        let over = arrivals[calm] + SESSION_CALM_SHORT.as_micros() as u64 - 100_000;
+        let before = arrivals.iter().position(|at| *at >= over - 50_000).unwrap();
+        assert_eq!(delay[before], limit, "even until then");
+        let settled = arrivals.iter().position(|at| *at >= over + 310_000).unwrap();
+        assert!(delay[settled..].iter().all(|d| *d == 0), "{:?}", &delay[settled..settled + 20]);
+        let leaving = arrivals.iter().position(|at| *at >= over).unwrap();
+        for (i, pair) in released[leaving - 1..settled].windows(2).enumerate() {
+            let sent = arrivals[leaving + i] - arrivals[leaving + i - 1];
+            let shown = pair[1] - pair[0];
+            assert!(shown * 5 >= sent * 4 && shown <= sent, "packet {i}: sent {sent} us apart, shown {shown}");
+        }
+
+        // `SEAM_MOTION_EXIT=off`: 0.6 s, and what is held is caught up within 0.1 s.
+        let mut old = MotionReplay::new(Some(DEFAULT_SPEED)).tuned(Tuning { session_calm: SESSION_CALM, exit_speed_pct: None, ..Tuning::default() });
+        let released = run(&mut old, start, &arrivals);
+        let delay: Vec<u64> = released.iter().zip(&arrivals).map(|(out, at)| out - at).collect();
+        let over = arrivals[calm] + SESSION_CALM.as_micros() as u64 - 100_000;
+        let before = arrivals.iter().position(|at| *at >= over - 50_000).unwrap();
+        assert_eq!(delay[before], limit, "even until then");
+        let settled = arrivals.iter().position(|at| *at >= over + 100_000).unwrap();
+        assert!(delay[settled..].iter().all(|d| *d == 0), "{:?}", &delay[settled..settled + 20]);
+
+        // A hand that rests longer than the session is believed to last starts on time.
+        let (arrivals, starts) = movements_in_a_session(SESSION_IDLE.as_micros() as u64 + 500_000);
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let released = run(&mut replay, start, &arrivals);
+        for first in &starts[1..] {
+            assert_eq!(released[*first], arrivals[*first]);
+        }
+    }
+
+    #[test]
+    fn a_stall_while_the_session_delay_is_leaving_is_played_out_as_before() {
+        let start = Instant::now();
+        let limit = STEADY_DELAY.as_micros() as u64;
+        // A session of stalls of 80 ms, 0.5 s of even motion, and one more stall.
+        let mut arrivals: Vec<u64> = Vec::new();
+        for i in 0..900u64 {
+            let sent = i * 3_000;
+            let phase = sent % 260_000;
+            let away = phase < 80_000 && !(1_040_000..1_560_000).contains(&sent);
+            arrivals.push(if away { sent - phase + 80_000 + phase / 3_000 * 20 } else { sent });
+        }
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let released = run(&mut replay, start, &arrivals);
+        assert!(released.windows(2).all(|w| w[0] <= w[1]), "order kept");
+        let delay: Vec<u64> = released.iter().zip(&arrivals).map(|(out, at)| out.saturating_sub(*at)).collect();
+        assert!(delay.iter().all(|d| *d <= MAX_DELAY.as_micros() as u64 + 100), "never later than the limit");
+        // The delay was on its way out when the stall came...
+        let last_even = 1_559_000 / 3_000;
+        assert!(delay[last_even] > 0 && delay[last_even] < limit, "{}", delay[last_even]);
+        // ...and the stall after it meets the session's playout again: a pause of 20 ms, not 80.
+        let next = 1_820_000 / 3_000;
+        let pause = released[next - 10..next + 40].windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(pause <= 80_000 - limit + 4_000, "longest pause {pause} us");
+    }
+
+    #[test]
+    fn the_first_packet_after_a_stall_is_not_held_as_the_start_of_a_movement() {
+        let start = Instant::now();
+        let host = HostId::from_u128(7);
+        let (arrivals, starts) = movements_in_a_session(700_000);
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let third = starts[2];
+        let _ = run(&mut replay, start, &arrivals[..third]);
+        // The session is on, the queue is empty, the hand has rested. Then a stall of 90 ms in
+        // the middle of nothing ends: its packets arrive together. The first one is held for a
+        // moment as a possible start of a movement, and released at once when the second shows
+        // what it is.
+        let at = |us: u64| start + Duration::from_micros(arrivals[third] + us);
+        replay.push(host, motion(10_000), at(0));
+        assert_eq!(replay.next_due(), Some(at(0) + STEADY_DELAY));
+        replay.push(host, motion(10_001), at(20));
+        assert_eq!(replay.next_due(), Some(at(20)));
+        assert_eq!(replay.pop_due(at(20)).map(|(_, m)| m.seq), Some(10_000));
+        // A click flushes a held start like anything else.
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let _ = run(&mut replay, start, &arrivals[..third]);
+        replay.push(host, motion(10_000), at(0));
+        assert_eq!(replay.flush().count(), 1);
+        assert_eq!(replay.next_due(), None);
+        // Nothing is left to pull forward: the next packet is timed as part of a bunch.
+        replay.push(host, motion(10_001), at(20));
+        assert!(replay.next_due().is_some_and(|due| due <= at(20) + STEADY_DELAY));
+    }
+
+    /// The keepalives of a computer at rest, one every 100 ms from `from` to `until`, over the
+    /// measured radio: away for 80 ms at the start of every 260 ms while `session` lasts.
+    /// Returns (arrival, offset) pairs; the sender's clock is 3 s behind.
+    fn keepalives(from: u64, until: u64, session: std::ops::Range<u64>) -> Vec<(u64, i64)> {
+        (from..until)
+            .step_by(100_000)
+            .map(|sent| {
+                let phase = sent.saturating_sub(session.start) % 260_000;
+                let held = if session.contains(&sent) && phase < 80_000 { 80_000 - phase } else { 0 };
+                (sent + held + 2_000, (held + 2_000) as i64 + 3_000_000)
+            })
+            .collect()
+    }
+
+    /// Run `arrivals` (motion) with `samples` (keepalives) fed in between, in time order.
+    fn run_with_keepalives(replay: &mut MotionReplay, start: Instant, arrivals: &[u64], samples: &[(u64, i64)]) -> Vec<u64> {
+        let host = HostId::from_u128(7);
+        let mut released = vec![0; arrivals.len()];
+        let mut samples = samples.iter().peekable();
+        for (i, us) in arrivals.iter().enumerate() {
+            while let Some((at, offset)) = samples.next_if(|(at, _)| at <= us) {
+                replay.link_sample(host, start + Duration::from_micros(*at), *offset);
+            }
+            let at = start + Duration::from_micros(*us);
+            while let Some(due) = replay.next_due().filter(|due| *due <= at) {
+                let (_, m) = replay.pop_due(due).unwrap();
+                released[m.seq as usize - 1] = (due - start).as_micros() as u64;
+            }
+            replay.push(host, motion(i as u64 + 1), at);
+        }
+        while let Some(due) = replay.next_due() {
+            let (_, m) = replay.pop_due(due).unwrap();
+            released[m.seq as usize - 1] = (due - start).as_micros() as u64;
+        }
+        released
+    }
+
+    #[test]
+    fn keepalives_at_rest_start_the_session_before_the_hand_moves() {
+        let start = Instant::now();
+        let limit = STEADY_DELAY.as_micros() as u64;
+        // The session begins at 1 s while the hand rests. At 3 s a movement of 0.5 s starts and
+        // meets the radio's absences: 80 ms at 3.08 s and at 3.34 s (the 260 ms rhythm).
+        let samples = keepalives(0, 3_000_000, 1_000_000..9_000_000);
+        let mut arrivals = stroke(3_000_000, 300_000, Some((3_080_000, 80_000)));
+        arrivals.extend(stroke(3_300_000, 200_000, Some((3_340_000, 80_000))));
+        let moving = |released: &[u64]| released.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let released = run_with_keepalives(&mut replay, start, &arrivals, &samples);
+        assert_eq!(released[0], arrivals[0] + limit, "the movement starts as late as the playout runs");
+        let pause = moving(&released);
+        assert!(pause <= 80_000 - limit + 4_000, "longest pause {pause} us");
+
+        // Without the keepalives (as before) only motion can show a stall: the movement starts
+        // on time and stands still through both absences.
+        let mut blind = MotionReplay::new(Some(DEFAULT_SPEED)).tuned(Tuning { idle_evidence: false, ..Tuning::default() });
+        let released = run_with_keepalives(&mut blind, start, &arrivals, &samples);
+        assert_eq!(released[0], arrivals[0]);
+        assert!(moving(&released) >= 75_000, "{}", moving(&released));
+    }
+
+    #[test]
+    fn calm_keepalives_end_a_session_that_only_keepalives_showed() {
+        let start = Instant::now();
+        // The session lasts from 1 s to 4 s, all of it at rest. The hand moves at 5.5 s, after
+        // more than a second of punctual keepalives: on time.
+        let samples = keepalives(0, 5_500_000, 1_000_000..4_000_000);
+        let arrivals = stroke(5_500_000, 400_000, None);
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        assert_eq!(run_with_keepalives(&mut replay, start, &arrivals, &samples), arrivals);
+        // Half a second after the session's last absence that is not known yet: it starts late.
+        let samples = keepalives(0, 4_400_000, 1_000_000..4_000_000);
+        let arrivals = stroke(4_400_000, 400_000, None);
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let released = run_with_keepalives(&mut replay, start, &arrivals, &samples);
+        assert_eq!(released[0], arrivals[0] + STEADY_DELAY.as_micros() as u64);
+    }
+
+    #[test]
+    fn calm_keepalives_do_not_end_a_session_that_motion_showed() {
+        let start = Instant::now();
+        let limit = STEADY_DELAY.as_micros() as u64;
+        // Three movements across stalls make a session; then two seconds of rest with punctual
+        // keepalives; then a movement. It starts late, as it did before keepalives counted.
+        let (mut arrivals, _) = movements_in_a_session(700_000);
+        arrivals.truncate(arrivals.iter().position(|at| *at >= 3 * 1_240_000).unwrap());
+        let rest_from = arrivals.last().unwrap() + 100_000;
+        let samples = keepalives(rest_from, rest_from + 2_000_000, 0..0);
+        let first = arrivals.len();
+        arrivals.extend(stroke(rest_from + 2_000_000, 300_000, None));
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let released = run_with_keepalives(&mut replay, start, &arrivals, &samples);
+        assert_eq!(released[first], arrivals[first] + limit);
+    }
+
+    #[test]
+    fn keepalives_that_are_only_jittered_or_late_once_start_nothing() {
+        let start = Instant::now();
+        let arrivals = stroke(3_000_000, 400_000, None);
+        // Every keepalive 0 to 30 ms late; one of them 90 ms late; the peer's clock starting
+        // again a minute ahead; two late ones that belong to one absence (100 ms apart).
+        let jitter: Vec<(u64, i64)> =
+            (0..30u64).map(|i| (i * 100_000 + i * 7_919 % 30_000, (i * 7_919 % 30_000) as i64)).collect();
+        let mut once = keepalives(0, 3_000_000, 0..0);
+        once[12].1 += 90_000;
+        let mut restart = keepalives(0, 3_000_000, 0..0);
+        for sample in &mut restart[15..] {
+            sample.1 += 60_000_000;
+        }
+        let mut together = keepalives(0, 3_000_000, 0..0);
+        together[12].1 += 95_000;
+        together[13].1 += 45_000;
+        for samples in [jitter, once, restart, together] {
+            let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+            assert_eq!(run_with_keepalives(&mut replay, start, &arrivals, &samples), arrivals);
+        }
+        // A link that was forgotten (the connection is new) starts from nothing.
+        let host = HostId::from_u128(7);
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        for (at, offset) in keepalives(0, 3_000_000, 1_000_000..9_000_000) {
+            replay.link_sample(host, start + Duration::from_micros(at), offset);
+        }
+        replay.forget_link(host);
+        assert_eq!(run_with_keepalives(&mut replay, start, &arrivals, &[]), arrivals);
+    }
+
+    #[test]
+    fn the_rhythm_of_the_stalls_is_learned_and_foretells_the_next_one() {
+        let start = Instant::now();
+        let at = |us: u64| start + Duration::from_micros(us);
+        // Two absences in every 524 ms, at 0 and at 250 ms of it, each seen up to 3 ms off.
+        let mut phase = Phase::new();
+        let seen: Vec<u64> = (0..8u64).map(|n| n / 2 * 524_000 + n % 2 * 250_000 + n * 7 % 4 * 1_000).collect();
+        for (n, begin) in seen.iter().enumerate() {
+            assert_eq!(phase.next_absence(at(*begin)).is_some(), n >= 5, "sure from the fifth stall on: {n}");
+            phase.observe(at(*begin));
+        }
+        assert!(phase.cycle.abs_diff(Duration::from_millis(524)) <= Duration::from_millis(2), "{:?}", phase.cycle);
+        // Both places in the cycle are foretold, also after two seconds without a stall.
+        for (now, due) in [(2_100_000u64, 2_096_000 + 250_000), (2_400_000, 5 * 524_000), (4_250_000, 8 * 524_000 + 250_000)] {
+            let next = phase.next_absence(at(now)).unwrap();
+            assert!(next.max(at(due)) - next.min(at(due)) <= Duration::from_millis(12), "at {now}: {:?}", next - start);
+        }
+        // Six seconds on nothing is foretold any more, and stalls without a rhythm never are.
+        assert_eq!(phase.next_absence(at(10_000_000)), None);
+        let mut phase = Phase::new();
+        for begin in [0u64, 190_000, 470_000, 610_000, 930_000, 1_110_000, 1_480_000, 1_590_000] {
+            phase.observe(at(begin));
+            assert_eq!(phase.next_absence(at(begin + 50_000)), None, "{begin}");
+        }
+    }
+
+    #[test]
+    fn with_the_rhythm_known_the_delay_is_at_its_peak_when_an_absence_is_due() {
+        let start = Instant::now();
+        // A hand that never rests across a radio that is away for 80 ms of every 260.
+        let arrivals: Vec<u64> = (0..2_000u64)
+            .map(|i| {
+                let sent = i * 3_000;
+                let phase = sent % 260_000;
+                if sent >= 520_000 && phase < 80_000 { sent - phase + 80_000 + phase / 3_000 * 20 } else { sent }
+            })
+            .collect();
+        let delays = |tuning: Tuning| {
+            let mut replay = MotionReplay::new(Some(DEFAULT_SPEED)).tuned(tuning);
+            let released = run(&mut replay, start, &arrivals);
+            assert!(released.windows(2).all(|w| w[0] <= w[1]), "order kept");
+            // How late the last packet before each absence of the last three seconds is shown,
+            // and the packet halfway between two absences.
+            let late = |phase: u64| -> Vec<u64> {
+                (0..arrivals.len())
+                    .filter(|i| *i as u64 * 3_000 >= 3_000_000 && (*i as u64 * 3_000) % 260_000 == phase)
+                    .map(|i| released[i] - i as u64 * 3_000)
+                    .collect()
+            };
+            (late(258_000), late(171_000))
+        };
+        let flat = delays(Tuning::default());
+        assert!(flat.0.iter().chain(&flat.1).all(|d| (58_000..=61_000).contains(d)), "{flat:?}");
+        let trial = PhaseTuning { peak: MAX_DELAY, slew_pct: 20, floor: Duration::from_millis(50) };
+        let (due, between) = delays(Tuning { phase: Some(trial), ..Tuning::default() });
+        // 80 ms when the radio leaves: an absence of 80 ms passes without a pause...
+        assert!(due.iter().all(|d| (76_000..=80_500).contains(d)), "{due:?}");
+        // ...and less in between: 80 ms less a fifth of the 87 ms to go.
+        assert!(between.iter().all(|d| (60_000..=66_000).contains(d)), "{between:?}");
     }
 
     #[test]

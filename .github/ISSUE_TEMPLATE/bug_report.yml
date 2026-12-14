@@ -16,7 +16,7 @@ body:
     id: systems
     attributes:
       label: Computers in the Space
-      description: Operating system and version of each computer, and whether it is on Wi-Fi or Ethernet
+      description: Operating system and version of each computer, and whether it is on Wi-Fi or Ethernet. On Linux also the desktop, X11 or Wayland (echo $XDG_SESSION_TYPE), and AppImage, .deb or .rpm
     validations:
       required: true
   - type: textarea

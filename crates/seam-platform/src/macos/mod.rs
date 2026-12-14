@@ -14,6 +14,7 @@ mod displays;
 mod ffi;
 #[cfg(target_os = "macos")]
 mod inject;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) mod logic;
 #[cfg(target_os = "macos")]
 mod permissions;

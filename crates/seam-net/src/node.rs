@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use crate::input_trace::{self, Stage};
 use crate::datagram::{DatagramHandler, DatagramLane};
 use crate::discovery::{
-    is_mdns_dialable_peer_addr, sort_preferred_addrs, DiscoveryHandle,
+    is_dialable_peer_addr, is_mdns_dialable_peer_addr, sort_preferred_addrs, DiscoveryHandle,
     MAX_DISCOVERED_ADDRS_PER_PEER,
 };
 use crate::membership::{
@@ -234,9 +234,17 @@ pub enum NetInputEvent {
     Motion(Motion),
     /// Incoming fast-path TCP focus or input protocol message.
     Message(Message),
+    /// A UDP keepalive of the peer arrived: its arrival time minus the time the peer stamped
+    /// on it, each on its own clock, in microseconds (the one-way delay plus a constant).
+    /// Keepalives flow only while the peer sends nothing else over UDP.
+    LinkDelay { offset_us: i64 },
     /// The peer's active link closed or was replaced; release all inputs held by this peer
     /// immediately so no key or button can remain stuck.
     ConnectionLost,
+    /// The peer's control stream has brought nothing for [`HELD_KEY_GUARD_ENV`]'s time (1 s by
+    /// default) while the link is still up: a key release cannot arrive either. Sent once per
+    /// silence.
+    ControlSilent,
 }
 
 type InputHandler = Arc<dyn Fn(HostId, NetInputEvent) + Send + Sync>;
@@ -281,11 +289,31 @@ impl PeerHandle {
         input_trace::message(Stage::Enqueue, &msg);
         #[cfg(all(test, feature = "input-bench"))]
         connection_bench::control_mark(&msg, connection_bench::ControlStage::Enqueue, Instant::now);
-        let queued = (Instant::now(), msg);
-        let res = if is_high_priority(&queued.1) {
-            self.hi_tx.try_send(queued)
+        // Multipath: key, button and scroll events are numbered in stream order and may also
+        // leave as datagrams; focus messages are counted so that no event overtakes one.
+        let res = if self.udp_tx.multipath && crate::multipath::is_tracked(&msg) {
+            // Locked across the enqueue: the numbering must match the order in the stream.
+            let mut lane = self.udp_tx.reliable_tx.lock().unwrap_or_else(|e| e.into_inner());
+            let class = lane.classify(&msg);
+            let encoded = (class == crate::multipath::Class::Event
+                && self.udp_tx.live_paths() > 0)
+                .then(|| seam_proto::encode_message(&msg).ok())
+                .flatten();
+            let noted = msg.clone();
+            let res = self.hi_tx.try_send((Instant::now(), msg));
+            let datagram = if res.is_ok() { lane.queued(&noted, class, encoded) } else { None };
+            drop(lane);
+            if let Some(payload) = datagram {
+                self.udp_tx.enqueue_reliable(payload);
+            }
+            res
         } else {
-            self.lo_tx.try_send(queued)
+            let queued = (Instant::now(), msg);
+            if is_high_priority(&queued.1) {
+                self.hi_tx.try_send(queued)
+            } else {
+                self.lo_tx.try_send(queued)
+            }
         };
         match res {
             Ok(()) => Ok(()),
@@ -369,6 +397,19 @@ impl PeerHandle {
     #[inline]
     pub fn is_audio_available(&self) -> bool {
         self.udp_tx.audio_available
+    }
+
+    /// Multipath prototype: further network paths to this peer that work right now, besides
+    /// the one the connection was made over. Zero while `SEAM_MULTIPATH` is off.
+    #[inline]
+    pub fn live_paths(&self) -> usize {
+        self.udp_tx.live_paths()
+    }
+
+    /// Multipath prototype: datagrams and bytes sent over further paths so far.
+    #[inline]
+    pub fn path_tx_counters(&self) -> (u64, u64) {
+        self.udp_tx.path_tx_counters()
     }
 
     /// Returns `true` when this peer has fallen back to sending `Motion` over TCP.
@@ -626,6 +667,12 @@ struct SharedState {
     ip_backoff: Mutex<IpBackoffTracker>,
     ping_interval: Duration,
     peer_timeout: Duration,
+    /// How long the control stream may bring nothing while datagrams keep the link alive.
+    control_timeout: Option<Duration>,
+    /// How long the control stream may bring nothing before held keys that repeat are let go.
+    held_key_guard: Option<Duration>,
+    /// The head start each address of a peer gets over the next one when it is dialled.
+    dial_stagger: Option<Duration>,
     udp_fallback_timeout: Duration,
     udp: Arc<UdpChannel>,
     events_tx: mpsc::Sender<NetEvent>,
@@ -649,6 +696,8 @@ struct SharedState {
     dialer_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Set of peer IDs that already have a running discovery dialer.
     active_peer_dialers: Mutex<HashMap<HostId, Arc<PeerDialerWake>>>,
+    /// A manual dialler leaves an address to discovery's dialler when that one has it too.
+    dial_once: bool,
     /// Set of manual SocketAddrs that already have a running dialer.
     active_manual_dialers: Mutex<HashMap<SocketAddr, Arc<Notify>>>,
     shutdown: AtomicBool,
@@ -719,6 +768,25 @@ impl SharedState {
                 merge_peer_addrs(&existing, &[], Some(addr), MAX_DISCOVERED_ADDRS_PER_PEER);
             map.insert(peer_id, merged);
         }
+    }
+
+    /// Whether the dialler that discovery started for `peer_id` already dials `addr`. A peer
+    /// that was joined at an address and is then discovered at the same one has two diallers,
+    /// and a drop wakes both: both connect, and the second connection replaces the first a
+    /// moment after it came up.
+    fn discovery_dials(&self, peer_id: HostId, addr: SocketAddr) -> bool {
+        self.dial_once
+            && self
+                .active_peer_dialers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&peer_id)
+            && self
+                .discovered_addrs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&peer_id)
+                .is_some_and(|addrs| addrs.contains(&addr))
     }
 
     fn wake_dialers_for(&self, peer_id: HostId) {
@@ -794,6 +862,14 @@ impl NetNode {
 
         // Start dedicated high-priority UDP motion/keepalive/bench channel on the SAME port as TCP.
         let udp_cb_handler = input_handler.clone();
+        // Multipath: an early key datagram goes to the same handler as the stream's copy
+        // would. Without a handler the stream delivers through an async queue, where the two
+        // could not be kept in order, so datagram copies are then ignored.
+        let udp_reliable: Option<crate::udp::UdpReliableCallback> =
+            input_handler.clone().map(|handler| {
+                Arc::new(move |from, message| handler(from, NetInputEvent::Message(message)))
+                    as crate::udp::UdpReliableCallback
+            });
         let udp_cb_events = events_tx.clone();
         let udp_dg_events = events_tx.clone();
         let udp = Arc::new(UdpChannel::start(
@@ -811,6 +887,7 @@ impl NetNode {
                     });
                 }
             }),
+            udp_reliable,
             Some(Arc::new(move |from, lane, payload| {
                 let _ = udp_dg_events.try_send(NetEvent::Datagram {
                     from,
@@ -819,6 +896,12 @@ impl NetNode {
                 });
             })),
         )?);
+
+        if let Some(handler) = input_handler.clone() {
+            udp.set_keepalive_handler(Some(Arc::new(move |from, offset_us| {
+                handler(from, NetInputEvent::LinkDelay { offset_us });
+            })));
+        }
 
         let space_tag_hex = config.membership.space_tag_hex();
         let join_code_tag_hex = advertised_join_tag(&config.membership);
@@ -834,6 +917,16 @@ impl NetNode {
             ip_backoff: Mutex::new(IpBackoffTracker::new(config.ip_backoff)),
             ping_interval: config.ping_interval,
             peer_timeout: config.peer_timeout,
+            control_timeout: control_stall_limit(
+                config.peer_timeout,
+                config.ping_interval,
+                std::env::var(CONTROL_TIMEOUT_ENV).ok().as_deref(),
+            ),
+            held_key_guard: held_key_guard(
+                config.ping_interval,
+                std::env::var(HELD_KEY_GUARD_ENV).ok().as_deref(),
+            ),
+            dial_stagger: dial_stagger(std::env::var(DIAL_STAGGER_ENV).ok().as_deref()),
             udp_fallback_timeout: config.udp_fallback_timeout,
             udp,
             events_tx,
@@ -848,6 +941,7 @@ impl NetNode {
             last_auth_addrs: Mutex::new(HashMap::new()),
             dialer_tasks: Mutex::new(Vec::new()),
             active_peer_dialers: Mutex::new(HashMap::new()),
+            dial_once: std::env::var_os(DIAL_TWICE_ENV).is_none(),
             active_manual_dialers: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
@@ -1175,6 +1269,38 @@ impl NetNode {
         self.broadcast(&Message::SpaceState(new_state));
     }
 
+    /// Hand this node a member's addresses as if mDNS had just announced them. Loopback tests
+    /// cannot run mDNS; unlike a real announcement this also takes loopback addresses.
+    #[doc(hidden)]
+    pub fn inject_discovered_peer(&self, host_id: HostId, addrs: Vec<SocketAddr>) {
+        apply_discovered_peer(
+            &self.shared,
+            crate::discovery::DiscoveredPeer {
+                host_id,
+                name: String::new(),
+                os: None,
+                version: PROTOCOL_VERSION,
+                is_owner: false,
+                addrs,
+            },
+            is_dialable_peer_addr,
+        );
+    }
+
+    /// Peers with a live link, UDP sessions registered for them, and dial loops still running.
+    /// For tests that look for leaks over many reconnects.
+    #[doc(hidden)]
+    pub fn debug_counts(&self) -> (usize, usize, usize) {
+        let peers = self.shared.peers.read().map(|p| p.len()).unwrap_or(0);
+        let dialers = self
+            .shared
+            .dialer_tasks
+            .lock()
+            .map(|tasks| tasks.iter().filter(|t| !t.is_finished()).count())
+            .unwrap_or(0);
+        (peers, self.shared.udp.session_count(), dialers)
+    }
+
     fn refresh_discovery_advertisement(&self) {
         let (space_tag_hex, join_tag, is_owner) = {
             let m = self.shared.membership.read().expect("membership lock");
@@ -1454,6 +1580,7 @@ impl NetNode {
                     tx_ctrl_bytes_total,
                     rx_udp_bytes_total,
                     rx_audio_bytes_total: p.udp_rx.rx_audio_bytes(),
+                    delay_samples: p.metrics.take_delay_samples(),
                 }
             })
             .collect();
@@ -1741,6 +1868,16 @@ fn merge_peer_addrs(
     last_good: Option<SocketAddr>,
     cap: usize,
 ) -> Vec<SocketAddr> {
+    merge_peer_addrs_where(existing, incoming, last_good, cap, is_mdns_dialable_peer_addr)
+}
+
+fn merge_peer_addrs_where(
+    existing: &[SocketAddr],
+    incoming: &[SocketAddr],
+    last_good: Option<SocketAddr>,
+    cap: usize,
+    dialable: fn(SocketAddr) -> bool,
+) -> Vec<SocketAddr> {
     if cap == 0 {
         return Vec::new();
     }
@@ -1752,7 +1889,7 @@ fn merge_peer_addrs(
     let mut incoming_sorted: Vec<SocketAddr> = incoming
         .iter()
         .copied()
-        .filter(|a| is_mdns_dialable_peer_addr(*a) && !out.contains(a))
+        .filter(|a| dialable(*a) && !out.contains(a))
         .collect();
     sort_preferred_addrs(&mut incoming_sorted);
 
@@ -1800,6 +1937,15 @@ fn apply_mdns_discovered_peer(
     disc_shared: &Arc<SharedState>,
     peer: crate::discovery::DiscoveredPeer,
 ) {
+    apply_discovered_peer(disc_shared, peer, is_mdns_dialable_peer_addr);
+}
+
+/// `dialable` is the mDNS rule everywhere but in [`NetNode::inject_discovered_peer`].
+fn apply_discovered_peer(
+    disc_shared: &Arc<SharedState>,
+    peer: crate::discovery::DiscoveredPeer,
+    dialable: fn(SocketAddr) -> bool,
+) {
     if peer.version != 0 && peer.version != PROTOCOL_VERSION {
         tracing::warn!(
             peer_id = %peer.host_id,
@@ -1823,7 +1969,7 @@ fn apply_mdns_discovered_peer(
     let mut filtered: Vec<SocketAddr> = peer
         .addrs
         .into_iter()
-        .filter(|a| is_mdns_dialable_peer_addr(*a))
+        .filter(|a| dialable(*a))
         .collect();
     if filtered.is_empty() {
         return;
@@ -1855,11 +2001,12 @@ fn apply_mdns_discovered_peer(
             .expect("discovered_addrs lock");
         if map.contains_key(&peer.host_id) || map.len() < MAX_DISCOVERED_PEERS {
             let existing = map.get(&peer.host_id).map(Vec::as_slice).unwrap_or(&[]);
-            let merged = merge_peer_addrs(
+            let merged = merge_peer_addrs_where(
                 existing,
                 &filtered,
                 last_good,
                 MAX_DISCOVERED_ADDRS_PER_PEER,
+                dialable,
             );
             map.insert(peer.host_id, merged);
         }
@@ -2010,12 +2157,17 @@ async fn discovered_peer_dial_loop(
         }
 
         let mut connected_ok = false;
-        for &addr in &addrs {
+        // Set when a new address was announced while the old ones were being tried.
+        let mut readdress = false;
+        // The addresses in the order of preference, without the one of the link that is up.
+        let mut candidates: Vec<SocketAddr> = addrs
+            .iter()
+            .copied()
+            .filter(|&addr| !(active.is_some() && is_same_active(addr)))
+            .collect();
+        while !candidates.is_empty() {
             if shared.is_shutdown() || !shared.is_authorized_member_id(peer_id) {
                 return;
-            }
-            if active.is_some() && is_same_active(addr) {
-                continue;
             }
             if shared.peers.read().expect("peers lock").get(&peer_id)
                 .is_some_and(|p| active.is_none_or(|(id, _, _, _, _)| id != p.conn_id))
@@ -2024,31 +2176,58 @@ async fn discovered_peer_dial_loop(
                 backoff = RECONNECT_INITIAL_BACKOFF;
                 break;
             }
-            match timeout(DIAL_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => {
-                    match handle_outbound_connection(Arc::clone(&shared), stream, addr, Some(peer_id)).await {
-                        Ok(ConnectOutcome::Deduplicated(_)) if active.is_some() => break,
-                        Ok(ConnectOutcome::Installed(_) | ConnectOutcome::Deduplicated(_)) => {
-                            connected_ok = true;
-                            backoff = RECONNECT_INITIAL_BACKOFF;
-                            break;
-                        }
-                        Ok(
-                            ConnectOutcome::Shutdown
-                            | ConnectOutcome::JoinAdmitted
-                            | ConnectOutcome::JoinRejected,
-                        ) => return,
-                        Err(err) => {
-                            tracing::warn!(%peer_id, %addr, error = %err, "outbound peer handshake failed");
-                            shared.send_best_effort_event(NetEvent::dial_error(addr, err));
+            // An announcement that brings an address not yet among these does not wait for
+            // the attempts in flight, which may be at an address the peer has left. It is a
+            // hint from the network and not from the peer, so it is listened to as rarely as
+            // the one that wakes a waiting dialler.
+            let first = {
+                let attempt = connect_first(&candidates, shared.dial_stagger);
+                tokio::pin!(attempt);
+                loop {
+                    let hint_allowed = shared.dial_stagger.is_some()
+                        && last_mdns_wake.elapsed() >= MDNS_HINT_WAKE_COOLDOWN;
+                    tokio::select! {
+                        first = &mut attempt => break Some(first),
+                        _ = wake.mdns_hint.notified(), if hint_allowed => {
+                            let known = shared
+                                .discovered_addrs
+                                .lock()
+                                .expect("discovered_addrs lock")
+                                .get(&peer_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            if known.iter().any(|addr| !addrs.contains(addr)) {
+                                last_mdns_wake = Instant::now();
+                                break None;
+                            }
                         }
                     }
                 }
-                Ok(Err(err)) => {
-                    tracing::debug!(%peer_id, %addr, error = %err, "outbound TCP connect failed");
+            };
+            let Some(first) = first else {
+                readdress = true;
+                break;
+            };
+            let Some((addr, stream)) = first else {
+                tracing::debug!(%peer_id, tried = candidates.len(), "no address answered");
+                break;
+            };
+            candidates.retain(|&tried| tried != addr);
+            match handle_outbound_connection(Arc::clone(&shared), stream, addr, Some(peer_id)).await {
+                Ok(ConnectOutcome::Deduplicated(_)) if active.is_some() => break,
+                Ok(ConnectOutcome::Installed(_) | ConnectOutcome::Deduplicated(_)) => {
+                    connected_ok = true;
+                    backoff = RECONNECT_INITIAL_BACKOFF;
+                    break;
                 }
-                Err(_) => {
-                    tracing::debug!(%peer_id, %addr, "outbound TCP connect timed out");
+                Ok(
+                    ConnectOutcome::Shutdown
+                    | ConnectOutcome::JoinAdmitted
+                    | ConnectOutcome::JoinRejected,
+                ) => return,
+                Err(err) => {
+                    tracing::warn!(%peer_id, %addr, error = %err, "outbound peer handshake failed");
+                    shared.send_best_effort_event(NetEvent::dial_error(addr, err));
                 }
             }
         }
@@ -2057,6 +2236,9 @@ async fn discovered_peer_dial_loop(
             last_mdns_wake = Instant::now()
                 .checked_sub(MDNS_HINT_WAKE_COOLDOWN)
                 .unwrap_or_else(Instant::now);
+            continue;
+        }
+        if readdress {
             continue;
         }
 
@@ -2077,6 +2259,71 @@ async fn discovered_peer_dial_loop(
             _ = tokio::time::sleep(backoff) => {
                 backoff = next_reconnect_backoff(backoff, fast_retry_until);
             },
+        }
+    }
+}
+
+/// Set to restore the rule before 0.8.6: a manual dialler dials its address even when
+/// discovery's dialler for the same peer has that address too, and after a drop the peer is
+/// connected twice.
+pub const DIAL_TWICE_ENV: &str = "SEAM_DIAL_TWICE";
+
+/// Environment switch for the head start each address gets over the next one when a peer is
+/// dialled, in milliseconds. `0` restores the rule before it existed: one address at a time,
+/// each given the whole connect timeout before the next is tried.
+pub const DIAL_STAGGER_ENV: &str = "SEAM_DIAL_STAGGER_MS";
+
+/// Long enough for any computer on a local network to answer, so the preferred address still
+/// wins when it works, and short next to the 1.2 s that an address nobody answers at costs.
+const DEFAULT_DIAL_STAGGER: Duration = Duration::from_millis(150);
+
+fn dial_stagger(env: Option<&str>) -> Option<Duration> {
+    match env.and_then(|value| value.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => Some(DEFAULT_DIAL_STAGGER),
+    }
+}
+
+/// Connect to the first of `addrs` that answers. Each address is tried `stagger` after the one
+/// before it, or as soon as that one has failed, and every attempt keeps its whole connect
+/// timeout; with no stagger they are tried one after another. Who answered is not yet known to
+/// be the peer: the caller's handshake decides that, and on failure calls again without it.
+async fn connect_first(
+    addrs: &[SocketAddr],
+    stagger: Option<Duration>,
+) -> Option<(SocketAddr, TcpStream)> {
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut next = 0;
+    loop {
+        let may_start = next < addrs.len() && (stagger.is_some() || attempts.is_empty());
+        if may_start {
+            let addr = addrs[next];
+            next += 1;
+            attempts.spawn(async move {
+                match timeout(DIAL_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                    Ok(Ok(stream)) => Some((addr, stream)),
+                    Ok(Err(err)) => {
+                        tracing::debug!(%addr, error = %err, "outbound TCP connect failed");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::debug!(%addr, "outbound TCP connect timed out");
+                        None
+                    }
+                }
+            });
+        }
+        if attempts.is_empty() {
+            return None;
+        }
+        tokio::select! {
+            done = attempts.join_next() => {
+                if let Some(Ok(Some(connected))) = done {
+                    return Some(connected);
+                }
+            }
+            _ = tokio::time::sleep(stagger.unwrap_or_default()), if stagger.is_some() && next < addrs.len() => {}
         }
     }
 }
@@ -2122,6 +2369,16 @@ async fn manual_dial_loop(
                         continue;
                     },
                 }
+            }
+            // Discovery's dialler has this address among its own: one connection is enough.
+            // Looked at again from time to time, in case that dialler goes away.
+            if shared.discovery_dials(pid, addr) {
+                tokio::select! {
+                    _ = shared.shutdown_notify.notified() => break,
+                    _ = wake.notified() => {},
+                    _ = tokio::time::sleep(RECONNECT_MAX_BACKOFF) => {},
+                }
+                continue;
             }
         }
 
@@ -2918,10 +3175,13 @@ async fn complete_member_connection(
     let ping_udp_tx = Arc::clone(&udp_tx);
     let ping_pending = Arc::clone(&pending_pings);
     let ping_metrics = Arc::clone(&metrics);
+    let ping_shared = Arc::clone(&shared);
     let ping_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(ping_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_tick: Option<Instant> = None;
+        let mut control_seen = (ping_metrics.tcp_rx_count(), Instant::now());
+        let mut control_silent_reported = false;
         loop {
             tokio::select! {
                 _ = ping_cancel.notified() => break,
@@ -2954,6 +3214,22 @@ async fn complete_member_connection(
                         ping_metrics.record_net_wake_late_us(late_us);
                     }
                     last_tick = Some(now);
+                    // The peer pings on the stream as often as this task does, so a count
+                    // that stands still for this long is a stream that stands still.
+                    let control_count = ping_metrics.tcp_rx_count();
+                    if control_count != control_seen.0 {
+                        control_seen = (control_count, now);
+                        control_silent_reported = false;
+                    } else if !control_silent_reported
+                        && ping_shared
+                            .held_key_guard
+                            .is_some_and(|guard| now.duration_since(control_seen.1) >= guard)
+                    {
+                        control_silent_reported = true;
+                        if let Some(handler) = &ping_shared.input_handler {
+                            handler(peer_id, NetInputEvent::ControlSilent);
+                        }
+                    }
                     #[cfg(all(test, feature = "input-bench"))]
                     input_trace::TIMER_WAKES[2].fetch_add(1, Ordering::Relaxed);
                     // Asymmetric UDP firewall detection: fall back to TCP motion whenever the PEER
@@ -3202,6 +3478,8 @@ async fn peer_reader_loop(
 ) {
     let peer_timeout = shared.peer_timeout;
     let peer_timeout_ms = peer_timeout.as_millis().max(1) as u64;
+    let control_timeout_ms = shared.control_timeout.map(|limit| limit.as_millis().max(1) as u64);
+    let mut last_control_rx = Instant::now();
     let watchdog = tokio::time::sleep(peer_timeout);
     tokio::pin!(watchdog);
     let mut last_pong_sent: Option<Instant> = None;
@@ -3212,6 +3490,7 @@ async fn peer_reader_loop(
         Message(Box<Message>),
         Error(NetError),
         TimedOut(u64),
+        ControlStalled(u64),
     }
 
     let reason = loop {
@@ -3236,13 +3515,26 @@ async fn peer_reader_loop(
                     if silent_ms >= peer_timeout_ms {
                         break ReadStep::TimedOut(silent_ms);
                     }
+                    // Datagrams prove the path, not the stream. Both sides ping on the stream
+                    // every `ping_interval`, so one that brings nothing for this long carries
+                    // no keys, buttons or focus either, and a fresh connection is the only way
+                    // past a sender that waits longer and longer between retransmissions.
+                    let control_silent_ms = last_control_rx.elapsed().as_millis() as u64;
+                    let mut wait_ms = peer_timeout_ms - silent_ms;
+                    if let Some(limit_ms) = control_timeout_ms {
+                        if control_silent_ms >= limit_ms {
+                            break ReadStep::ControlStalled(control_silent_ms);
+                        }
+                        wait_ms = wait_ms.min(limit_ms - control_silent_ms);
+                    }
                     watchdog.as_mut().reset(tokio::time::Instant::now()
-                        + Duration::from_millis(peer_timeout_ms - silent_ms));
+                        + Duration::from_millis(wait_ms));
                 }
             }
         };
 
         if matches!(step, ReadStep::Message(_)) {
+            last_control_rx = Instant::now();
             metrics.record_tcp_rx();
             udp_tx.record_inbound(&last_rx_ms, conn_start.elapsed());
         }
@@ -3274,6 +3566,7 @@ async fn peer_reader_loop(
                     let rtt_us = sent_at.elapsed().as_micros() as u64;
                     update_ewma(&ewma_us, rtt_us);
                     metrics.record_rtt_us(rtt_us);
+                    metrics.record_delay_sample(sent_at, rtt_us as i64, false);
                     rtt_recorder
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -3317,6 +3610,22 @@ async fn peer_reader_loop(
                             if !*alive_guard {
                                 break None;
                             }
+                            // Multipath: held while the message is handed on, so that an
+                            // early key datagram cannot slip in between. An event whose
+                            // datagram copy was already applied is dropped here.
+                            let _lane = if sender.udp_rx.multipath() {
+                                let mut lane = sender
+                                    .udp_rx
+                                    .reliable_rx
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if !lane.take_stream(&message) {
+                                    continue;
+                                }
+                                Some(lane)
+                            } else {
+                                None
+                            };
                             match message {
                                 Message::Motion(m) => handler(peer_id, NetInputEvent::Motion(m)),
                                 other => handler(peer_id, NetInputEvent::Message(other)),
@@ -3345,11 +3654,59 @@ async fn peer_reader_loop(
                 );
                 break Some((reason, true));
             }
+            ReadStep::ControlStalled(silent_ms) => {
+                let reason = format!(
+                    "control stream stalled ({silent_ms} ms without TCP traffic while datagrams still arrive)"
+                );
+                break Some((reason, true));
+            }
         }
     };
 
     if let Some((reason, timed_out)) = reason {
         teardown_peer(&shared, peer_id, conn_id, reason, timed_out);
+    }
+}
+
+/// Environment switch for the control-stream limit, in milliseconds. `0` restores the rule
+/// before it existed: any traffic, datagrams included, keeps a link whose stream is dead.
+pub const CONTROL_TIMEOUT_ENV: &str = "SEAM_CONTROL_TIMEOUT_MS";
+
+/// How long the control stream may bring nothing before the link is rebuilt: one and a half
+/// peer timeouts by default. A stream that lost segments in an outage shorter than the peer
+/// timeout gets them through on the sender's fourth retransmission, about 4.5 s after the
+/// first loss; the limit sits above that, so such an outage is still ridden out.
+///
+/// Silence on the stream means something only where pings are expected on it, so the limit
+/// is never less than four ping intervals.
+fn control_stall_limit(
+    peer_timeout: Duration,
+    ping_interval: Duration,
+    env: Option<&str>,
+) -> Option<Duration> {
+    match env.and_then(|value| value.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => Some((peer_timeout + peer_timeout / 2).max(ping_interval * 4)),
+    }
+}
+
+/// Environment switch for the held-key guard, in milliseconds. `0` restores the rule before
+/// it existed: a key stays down on the receiving computer until its release arrives or the
+/// link ends.
+pub const HELD_KEY_GUARD_ENV: &str = "SEAM_HELD_KEY_GUARD_MS";
+
+/// One second: more than twice the longest radio absence measured on hardware (420 ms), so
+/// a key the user really holds survives those, and short enough that a key whose release is
+/// stuck in the stream repeats for about half a second and not for four.
+const DEFAULT_HELD_KEY_GUARD: Duration = Duration::from_secs(1);
+
+/// Never less than four ping intervals: silence means something only where pings are expected.
+fn held_key_guard(ping_interval: Duration, env: Option<&str>) -> Option<Duration> {
+    match env.and_then(|value| value.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => Some(DEFAULT_HELD_KEY_GUARD.max(ping_interval * 4)),
     }
 }
 
@@ -3573,6 +3930,68 @@ mod tests {
 
         accept_task.abort();
         node_a.shutdown();
+    }
+
+    /// The connection matrix: a computer that got a new address was reached 1.2 s after the
+    /// address was known, because the old one was given its whole connect timeout first.
+    #[tokio::test]
+    async fn an_address_nobody_answers_at_does_not_hold_up_the_next_one() {
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (live_addr, second_addr) = (live.local_addr().unwrap(), second.local_addr().unwrap());
+        // Documentation range: nothing answers there, and nothing refuses either.
+        let dead: SocketAddr = "192.0.2.1:24800".parse().unwrap();
+
+        let started = Instant::now();
+        let (addr, _stream) =
+            connect_first(&[dead, live_addr], dial_stagger(None)).await.expect("the live address");
+        assert_eq!(addr, live_addr);
+        assert!(
+            started.elapsed() < DIAL_CONNECT_TIMEOUT / 2,
+            "the live address waited {:?} for the dead one",
+            started.elapsed()
+        );
+        // The preferred address still wins when it answers.
+        let (addr, _stream) =
+            connect_first(&[live_addr, second_addr], dial_stagger(None)).await.unwrap();
+        assert_eq!(addr, live_addr);
+        // Nothing answers anywhere: every attempt gets its whole timeout and then it is over.
+        assert!(connect_first(&[dead], dial_stagger(None)).await.is_none());
+        assert!(connect_first(&[], dial_stagger(None)).await.is_none());
+        // The old rule, one after another.
+        assert_eq!(dial_stagger(Some("0")), None);
+        let (addr, _stream) = connect_first(&[live_addr, second_addr], None).await.unwrap();
+        assert_eq!(addr, live_addr);
+    }
+
+    #[test]
+    fn held_keys_that_repeat_are_let_go_after_a_second_of_stream_silence() {
+        assert_eq!(held_key_guard(DEFAULT_PING_INTERVAL, None), Some(Duration::from_secs(1)));
+        // More than twice the longest radio absence measured on hardware.
+        assert!(held_key_guard(DEFAULT_PING_INTERVAL, None).unwrap() > Duration::from_millis(2 * 420));
+        assert_eq!(held_key_guard(DEFAULT_PING_INTERVAL, Some("0")), None, "the old rule");
+        assert_eq!(held_key_guard(DEFAULT_PING_INTERVAL, Some("600")), Some(Duration::from_millis(600)));
+        assert_eq!(held_key_guard(Duration::from_secs(10), None), Some(Duration::from_secs(40)));
+    }
+
+    #[test]
+    fn the_control_stream_gets_one_and_a_half_peer_timeouts() {
+        let (peer_timeout, ping) = (DEFAULT_PEER_TIMEOUT, DEFAULT_PING_INTERVAL);
+        assert_eq!(control_stall_limit(peer_timeout, ping, None), Some(Duration::from_secs(6)));
+        // A stream that lost segments in an outage the peer timeout rides out moves again
+        // 4.5 s after the first loss (retransmissions at 0.3, 0.9, 2.1 and 4.5 s).
+        assert!(control_stall_limit(peer_timeout, ping, None).unwrap() > Duration::from_millis(4_500));
+        assert_eq!(control_stall_limit(peer_timeout, ping, Some("0")), None, "the old rule");
+        assert_eq!(
+            control_stall_limit(peer_timeout, ping, Some(" 2500 ")),
+            Some(Duration::from_millis(2_500))
+        );
+        assert_eq!(control_stall_limit(peer_timeout, ping, Some("soon")), Some(Duration::from_secs(6)));
+        // Pings rarer than the limit say nothing about the stream between them.
+        assert_eq!(
+            control_stall_limit(Duration::from_millis(350), Duration::from_secs(10), None),
+            Some(Duration::from_secs(40))
+        );
     }
 
     #[test]

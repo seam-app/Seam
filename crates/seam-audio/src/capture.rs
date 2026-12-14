@@ -35,11 +35,13 @@ pub fn sample_duration(floats: usize) -> Duration {
 /// Keep a missing or frozen driver reading on the same timeline as the last
 /// usable one. Detect repetition before clock conversion introduces read jitter.
 #[derive(Default)]
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 pub(crate) struct DeviceClock {
     last_ticks: Option<u64>,
     last_lag: Duration,
 }
 
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 impl DeviceClock {
     pub fn first_sample(
         &mut self,

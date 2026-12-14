@@ -1,0 +1,24 @@
+{
+  "bundle": {
+    "targets": ["appimage", "deb", "rpm"],
+    "category": "Utility",
+    "shortDescription": "One mouse, keyboard, clipboard and sound across your computers",
+    "longDescription": "Seam joins computers on the same network into one Space: one cursor and keyboard across all their monitors, a shared clipboard for text, images and files, and system sound streamed to a chosen computer.",
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/seam/60-seam-uinput.rules": "../../packaging/linux/60-seam-uinput.rules",
+          "/usr/share/seam/wayland-control.sh": "../../packaging/linux/wayland-control.sh"
+        },
+        "preRemoveScript": "../../packaging/linux/prerm.sh"
+      },
+      "rpm": {
+        "files": {
+          "/usr/share/seam/60-seam-uinput.rules": "../../packaging/linux/60-seam-uinput.rules",
+          "/usr/share/seam/wayland-control.sh": "../../packaging/linux/wayland-control.sh"
+        },
+        "preRemoveScript": "../../packaging/linux/prerm.sh"
+      }
+    }
+  }
+}

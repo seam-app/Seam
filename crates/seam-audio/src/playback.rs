@@ -7,7 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+// Linux is built without `cpal`: its output is the sound server's own stream (see `linux`),
+// and `cpal` there would only add ALSA to what the program links and its packages require.
+#[cfg(not(target_os = "linux"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(not(target_os = "linux"))]
 use cpal::{
     BufferSize, Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     SupportedBufferSize,
@@ -19,6 +23,8 @@ use crate::{AudioError, PlaybackStream, FRAME_FLOATS, FRAME_MS, SAMPLE_RATE};
 
 #[cfg(test)]
 pub(crate) mod latency;
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// Maximum queued 48 kHz stereo floats in the playback ring (~80 ms).
 const MAX_RING_FLOATS: usize = FRAME_FLOATS * 8;
@@ -157,7 +163,8 @@ impl PlaybackRing {
 
 type SharedRing = Arc<Mutex<PlaybackRing>>;
 
-/// Active `cpal` output playback handle.
+/// Active output playback handle: a `cpal` stream, or on Linux a stream of the sound server
+/// (see `linux`).
 pub struct CpalPlayback {
     ring: SharedRing,
     latency_ms: f64,
@@ -167,6 +174,12 @@ pub struct CpalPlayback {
 }
 
 impl CpalPlayback {
+    #[cfg(target_os = "linux")]
+    pub fn start() -> Result<Box<dyn PlaybackStream>, AudioError> {
+        linux::start()
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn start() -> Result<Box<dyn PlaybackStream>, AudioError> {
         let host = cpal::default_host();
         // Verify a default output device exists right now.
@@ -368,10 +381,12 @@ impl Drop for CpalPlayback {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn device_key(dev: &Device) -> String {
     dev.id().map(|id| id.to_string()).unwrap_or_default()
 }
 
+#[cfg(not(target_os = "linux"))]
 fn build_output_stream(
     device: &Device,
     ring: SharedRing,
@@ -422,6 +437,7 @@ fn build_output_stream(
 }
 
 /// Device frames in one 10 ms mixer period, if the device can deliver exactly that.
+#[cfg(not(target_os = "linux"))]
 fn mixer_period_frames(rate: u32, supported: &SupportedBufferSize) -> Option<u32> {
     let frames = rate / (1000 / FRAME_MS as u32);
     let exact = rate.is_multiple_of(1000 / FRAME_MS as u32);
@@ -433,6 +449,7 @@ fn mixer_period_frames(rate: u32, supported: &SupportedBufferSize) -> Option<u32
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn build_typed_output<T: SizedSample + FromSample<f32>>(
     device: &Device,
     config: StreamConfig,

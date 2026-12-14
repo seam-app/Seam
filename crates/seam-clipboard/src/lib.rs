@@ -8,12 +8,16 @@ pub use seam_proto::PromisedEntry;
 pub mod formats;
 pub mod mock;
 pub mod sanitize;
+pub mod x11_formats;
 
 #[cfg(windows)]
 pub mod windows;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+
+#[cfg(target_os = "linux")]
+pub mod x11;
 
 use std::path::PathBuf;
 
@@ -176,7 +180,22 @@ pub fn native_backend() -> Box<dyn ClipboardBackend> {
     {
         Box::new(macos::MacOsClipboard::new())
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    // Linux: the X server's clipboard, which a GNOME Wayland session mirrors through XWayland.
+    // Where there is no X server the clipboard is not shared; the inert backend keeps the rest
+    // of Seam working.
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) {
+            match x11::X11Clipboard::new(None) {
+                Ok(clipboard) => return Box::new(clipboard),
+                Err(error) => tracing::warn!(%error, "the X11 clipboard is unavailable; the clipboard is not shared"),
+            }
+        } else {
+            tracing::warn!("no X server (DISPLAY is not set); the clipboard is not shared");
+        }
+        Box::new(MockClipboard::new())
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         Box::new(MockClipboard::new())
     }

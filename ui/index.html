@@ -8,8 +8,10 @@
 <script src="app.js" defer></script>
 <script src="arrange.js" defer></script>
 <script src="connection.js" defer></script>
+<script src="hotkeys.js" defer></script>
 <script src="audio.js" defer></script>
 <script src="update.js" defer></script>
+<script src="shortcuts.js" defer></script>
 </head>
 <body>
 <div class="window" id="win" data-view="loading" data-tab="arrange" data-chrome="win">
@@ -43,7 +45,7 @@
     </div>
   </header>
 
-  <!-- ===== macOS Permissions banner ===== -->
+  <!-- ===== Permissions banner (macOS), session banner (Linux) ===== -->
   <div class="banner" role="status">
     <div class="banner-top">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 015 0v2"/></svg>
@@ -113,6 +115,7 @@
     <main class="pane">
       <div id="code-advice" class="banners"></div>
       <div id="banners" class="banners"></div>
+      <div id="stay-banner" class="banners"></div>
       <div class="canvas-wrap" role="tabpanel" id="arrange" aria-labelledby="tab-arrange">
         <div class="canvas" id="canvas"></div>
         <div class="chint" id="chint" role="status" aria-live="polite"></div>
@@ -159,10 +162,12 @@
             <div class="row"><span class="lbl">Combine devices</span><button class="switch" role="switch" aria-checked="true" aria-label="Combine devices" data-option="combineDevices"></button></div>
             <div class="row"><span class="lbl">Modifier layout</span>
               <div class="seg sm txt" role="radiogroup" aria-label="Modifier layout" id="modlayout" data-choice="modifierLayout">
-                <button role="radio" aria-checked="true" data-v="positional">Positional</button><button role="radio" aria-checked="false" data-v="ctrlCmdSwap">Ctrl ⇄ Cmd</button><button role="radio" aria-checked="false" data-v="none">Off</button>
+                <button role="radio" aria-checked="true" data-v="positional">Positional</button><button role="radio" aria-checked="false" data-v="ctrlCmdSwap">Ctrl ⇄ Cmd</button><button role="radio" aria-checked="false" data-v="meaning">By meaning</button><button role="radio" aria-checked="false" data-v="none">Off</button>
               </div>
             </div>
             <div class="row sub"><div class="keymap" id="keymap" aria-label="Modifier mapping"></div></div>
+            <div class="row sub sc"><p id="sc-line"></p><button class="btn btn-ghost" id="sc-more" aria-expanded="false" aria-controls="sc-list">See the shortcuts</button></div>
+            <div class="row sub"><div class="sc-list" id="sc-list" aria-label="Shortcuts" hidden></div></div>
             <div class="row"><span class="lbl">Corner dead-zone</span>
               <div class="seg sm" role="radiogroup" aria-label="Corner dead-zone" id="deadzone" data-choice="cornerDeadzone">
                 <button role="radio" aria-checked="false">Off</button><button role="radio" aria-checked="true">4</button><button role="radio" aria-checked="false">8</button><button role="radio" aria-checked="false">16</button>
@@ -173,6 +178,14 @@
               <span class="keys k-mac"><kbd>⌃</kbd><kbd>⌥</kbd><kbd>⇧</kbd><kbd>Esc</kbd></span>
             </div>
           </div>
+        </div>
+        <div class="group" id="hotkeys-group">
+          <h2><span>Seam shortcuts</span><button class="link" type="button" id="hk-reset" hidden>Reset all</button></h2>
+          <div class="list">
+            <div class="row"><span class="lbl"><span id="stay-lbl">Stay on this computer</span><small>The pointer doesn’t leave at screen edges</small></span><button class="switch" role="switch" aria-checked="false" aria-label="Stay on this computer" id="opt-stay"></button></div>
+          </div>
+          <div class="list" id="hotkeys"></div>
+          <p class="note">Seam’s own keys, pressed on this computer’s keyboard: they send the pointer and the keyboard to a computer at once, wherever the pointer is, and are never typed or sent anywhere. Computers are numbered from left to right, as in Arrange. To change one, select it and press the new keys.</p>
         </div>
         <div class="group">
           <h2>Clipboard</h2>
@@ -208,6 +221,7 @@
           <h2>General</h2>
           <div class="list">
             <div class="row"><span class="lbl">Start at login</span><button class="switch" role="switch" aria-checked="true" aria-label="Start at login" data-option="startAtLogin"></button></div>
+            <div class="row"><span class="lbl">Connection tips</span><button class="switch" role="switch" aria-checked="true" aria-label="Connection tips" data-option="connectionTips"></button></div>
           </div>
           <p class="note">Closing the window keeps Seam running in the <span class="k-win">tray</span><span class="k-mac">menu bar</span>.</p>
         </div>

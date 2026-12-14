@@ -204,7 +204,9 @@
     "combineDevices": true,
     "modifierLayout": "positional",
     "clipboardMaxFileMb": 2048,
-    "audioSendEnabled": true
+    "audioSendEnabled": true,
+    "connectionTips": true,
+    "shortcutTranslation": false
   },
   "audio": {
     "outputHost": "00000000-0000-4000-8000-000000000002",

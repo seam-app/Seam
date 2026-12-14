@@ -6,13 +6,15 @@
   var root = document.documentElement;
   var REPO = 'seam-app/Seam';
   var RELEASES = 'https://github.com/' + REPO + '/releases/latest';
+  // Every release, betas too: the latest stable release may have no Linux packages.
+  var LINUX_RELEASES = 'https://github.com/' + REPO + '/releases';
   var API = 'https://api.github.com/repos/' + REPO + '/releases/latest';
 
   var ICON_COPY = '<svg class="i-copy" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><rect x="4.5" y="4.5" width="7.5" height="7.5" rx="1.5"/><path d="M9.5 2.5V2a.5.5 0 00-.5-.5H2.5a1 1 0 00-1 1V9a.5.5 0 00.5.5h.5"/></svg>';
   var ICON_CHECK = '<svg class="i-check" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2.5 7.4l3 3 6-6.4"/></svg>';
 
   var $$ = function (sel, ctx) { return Array.prototype.slice.call((ctx || document).querySelectorAll(sel)); };
-  var currentOs = function () { return root.getAttribute('data-os') === 'mac' ? 'mac' : 'win'; };
+  var currentOs = function () { var os = root.getAttribute('data-os'); return os === 'mac' || os === 'linux' ? os : 'win'; };
 
   /* ---------- OS tabs ---------- */
   function selectOs(os, focus) {
@@ -85,14 +87,15 @@
   });
 
   /* ---------- latest release: download links and version ---------- */
-  var assets = { win: null, mac: null };
+  var assets = { win: null, mac: null, linux: null };
+  var DL_LABELS = { win: 'Download for Windows', mac: 'Download for macOS', linux: 'Download for Linux' };
 
   function updateAutoDownload() {
     var os = currentOs();
     $$('[data-dl="auto"]').forEach(function (a) {
-      a.href = assets[os] || RELEASES;
+      a.href = assets[os] || (os === 'linux' ? LINUX_RELEASES : RELEASES);
       var label = a.querySelector('[data-dl-label]');
-      if (label) label.textContent = os === 'mac' ? 'Download for macOS' : 'Download for Windows';
+      if (label) label.textContent = DL_LABELS[os];
     });
   }
 
@@ -105,9 +108,11 @@
       if (url.indexOf('https://github.com/') !== 0) return;
       if (/_x64-setup\.exe$/i.test(name)) assets.win = url;
       else if (/\.dmg$/i.test(name)) assets.mac = url;
+      else if (/\.AppImage$/i.test(name)) assets.linux = url;
     });
     if (assets.win) $$('[data-dl="win"]').forEach(function (a) { a.href = assets.win; });
     if (assets.mac) $$('[data-dl="mac"]').forEach(function (a) { a.href = assets.mac; });
+    if (assets.linux) $$('[data-dl="linux"]').forEach(function (a) { a.href = assets.linux; });
     updateAutoDownload();
 
     var tag = String(rel.tag_name || '').trim();

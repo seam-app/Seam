@@ -6,7 +6,9 @@ function audioChoices() {
 function renderAudio() {
   const audio=snapshot.audio || {}, choices=audioChoices(), sink=hostOf(audio.outputHost);
   $('#audio-group .note').textContent=audio.localMuteUnsupported && audio.state==='streaming'
-    ? 'On Windows, this computer’s speakers may stay audible while streaming.'
+    ? (osIcon(snapshot.local.os)==='linux'
+      ? 'On Linux, this computer’s speakers stay audible while streaming.'
+      : 'On Windows, this computer’s speakers may stay audible while streaming.')
     : 'Computers that send audio stay silent while streaming.';
   const localIsSink=sink && sink.id===snapshot.local.id;
   const button=$('#ao'), menu=$('#ao-menu');

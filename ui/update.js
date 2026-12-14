@@ -162,6 +162,10 @@ function renderUpdatePill(u, disp, pctText) {
   }
 }
 
+const MANUAL_UPDATE_TEXT = 'Seam was installed here from a .deb or .rpm package and does not update itself. '
+  + 'Download the new package from github.com/seam-app/Seam/releases and install it over this one, '
+  + 'or run the install script again.';
+
 function renderUpdatePopover(u, force = false) {
   const pop = $('#upop');
   if (!pop || !updatePopoverOpen) return;
@@ -173,7 +177,7 @@ function renderUpdatePopover(u, force = false) {
 
   const pctText = throttledPercent(u);
   const warn = (disp === 'available' || disp === 'ready') ? interruptWarningText(u.interrupts) : '';
-  const key = JSON.stringify([disp, u.available, u.notes, u.message, warn, pctText, installBusy]);
+  const key = JSON.stringify([disp, u.available, u.notes, u.message, warn, pctText, installBusy, !!u.manual]);
   if (!force && key === lastPopoverKey) return;
   lastPopoverKey = key;
 
@@ -200,21 +204,27 @@ function renderUpdatePopover(u, force = false) {
       if (u.notes) {
         frag.append(node('p', 'notes', u.notes));
       }
-      if (warn) {
-        const w = node('p', 'warn');
-        w.innerHTML = UPD_ICON.info;
-        w.append(node('span', '', warn));
-        frag.append(w);
+      if (u.manual) {
+        // Seam installed from a .deb or .rpm package does not update itself: it would have
+        // to become the administrator for it. It says where the new package is.
+        frag.append(node('p', 'sub', MANUAL_UPDATE_TEXT));
+      } else {
+        if (warn) {
+          const w = node('p', 'warn');
+          w.innerHTML = UPD_ICON.info;
+          w.append(node('span', '', warn));
+          frag.append(w);
+        }
+        const acts = node('div', 'acts');
+        const cls = (warn ? 'btn btn-secondary' : 'btn btn-primary') + (installBusy ? ' busy' : '');
+        const go = node('button', cls, warn ? 'Install anyway' : 'Install and restart');
+        go.id = 'upd-go';
+        go.type = 'button';
+        go.disabled = installBusy;
+        go.onclick = runInstallUpdate;
+        acts.append(go);
+        frag.append(acts);
       }
-      const acts = node('div', 'acts');
-      const cls = (warn ? 'btn btn-secondary' : 'btn btn-primary') + (installBusy ? ' busy' : '');
-      const go = node('button', cls, warn ? 'Install anyway' : 'Install and restart');
-      go.id = 'upd-go';
-      go.type = 'button';
-      go.disabled = installBusy;
-      go.onclick = runInstallUpdate;
-      acts.append(go);
-      frag.append(acts);
     } else if (disp === 'downloading') {
       const bar = node('div', 'bar');
       bar.append(node('i'));

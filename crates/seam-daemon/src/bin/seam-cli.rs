@@ -122,6 +122,15 @@ enum NetworkProfile {
     /// The link measured on hardware: episodes in which a radio holds packets for 60-95 ms
     /// (rarely 250 ms) and then delivers them together. 4 ms round trip, no loss.
     Bursts,
+    /// The link measured on hardware on 2026-12-13: a peer-to-peer Wi-Fi session in which the
+    /// radio leaves twice per 0.52 s for 60-100 ms. Here the session runs from 0.3 s to 2.4 s
+    /// of every scenario (a real one lasts 11-99 s). 4 ms round trip, no loss.
+    Awdl,
+    /// The same session with its rare long absences: the cycles that start at 1.34 s and
+    /// 1.86 s each begin with one absence of 420 ms and 300 ms instead of the usual two.
+    #[value(name = "awdl-long")]
+    #[serde(rename = "awdl-long")]
+    AwdlLong,
     Wifi,
     /// Duplicate every eighth motion datagram one millisecond later.
     Duplicate,
@@ -147,6 +156,8 @@ enum LayoutAction {
 }
 
 fn main() -> Result<()> {
+    // Before the arguments are read: a helper process of this same program exits here.
+    seam_platform::run_helper_process_if_asked();
     let cli = Cli::parse();
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
 
@@ -556,6 +567,9 @@ fn cmd_run(config_dir: PathBuf, connect: Vec<SocketAddr>) -> Result<()> {
                     }
                     Ok(EngineEvent::SnapshotChanged) => {
                         tracing::debug!("snapshot changed");
+                    }
+                    Ok(EngineEvent::Cue { code, .. }) => {
+                        tracing::info!(%code, "hotkey refused");
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::debug!(skipped = n, "event subscriber lagged");

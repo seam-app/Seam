@@ -56,6 +56,22 @@ mod backend {
             {
                 state["local"] = peer.clone();
             }
+            // `SEAM_MOCK_LINK_HINT=peerAwdl` (or `localAwdl`, `peerUnstable`, `localUnstable`,
+            // `unstable`) puts that hint on a connected computer, a Mac when there is one, so
+            // its connection popover can be looked at.
+            if let Some(hint) = std::env::var("SEAM_MOCK_LINK_HINT").ok().filter(|h| !h.is_empty()) {
+                let local_id = state["local"]["id"].clone();
+                if let Some(peers) = state["peers"].as_array_mut() {
+                    let other = |p: &Value| p["id"] != local_id && p["online"] == json!(true);
+                    let at = peers
+                        .iter()
+                        .position(|p| other(p) && p["os"].as_str().is_some_and(|os| os.eq_ignore_ascii_case("macos")))
+                        .or_else(|| peers.iter().position(other));
+                    if let Some(at) = at {
+                        peers[at]["linkHint"] = json!(hint);
+                    }
+                }
+            }
             let (changes, rx) = mpsc::channel();
             // Install the receiver during setup, before the webview sends any commands.
             Ok(Self {
@@ -83,7 +99,60 @@ mod backend {
         }
 
         pub fn snapshot(&self) -> Reply<Value> {
-            Ok(self.state.lock().unwrap().clone())
+            let mut state = self.state.lock().unwrap().clone();
+            // What the real engine works out: the jump hotkeys' numbering and their defaults.
+            if let Ok(layout) = serde_json::from_value::<seam_core::Layout>(state["layout"].clone()) {
+                state["jumpOrder"] = json!(seam_core::hotkeys::jump_order(&layout));
+            }
+            state["options"]["hotkeys"] = json!(Self::hotkeys(&state));
+            Ok(state)
+        }
+
+        fn hotkeys(state: &Value) -> seam_core::hotkeys::Hotkeys {
+            serde_json::from_value(state["options"]["hotkeys"].clone()).unwrap_or_default()
+        }
+
+        pub fn set_hotkey(&self, action: &str, chord: Option<&str>) -> Reply<()> {
+            let action: seam_core::hotkeys::HotkeyAction =
+                action.parse().map_err(|_| "hotkey:unknown".to_string())?;
+            let chord = match chord {
+                Some(text) => Some(text.parse::<seam_core::hotkeys::Chord>().map_err(|e| e.to_string())?),
+                None => None,
+            };
+            self.edit(|s| {
+                let mut hotkeys = Self::hotkeys(s);
+                hotkeys.assign(action, chord).map_err(|e| e.to_string())?;
+                s["options"]["hotkeys"] = json!(hotkeys);
+                Ok(())
+            })
+        }
+
+        pub fn reset_hotkey(&self, action: Option<&str>) -> Reply<()> {
+            let action = match action {
+                Some(text) => Some(
+                    text.parse::<seam_core::hotkeys::HotkeyAction>()
+                        .map_err(|_| "hotkey:unknown".to_string())?,
+                ),
+                None => None,
+            };
+            self.edit(|s| {
+                let mut hotkeys = Self::hotkeys(s);
+                match action {
+                    Some(action) => hotkeys.reset(action).map_err(|e| e.to_string())?,
+                    None => hotkeys = Default::default(),
+                }
+                s["options"]["hotkeys"] = json!(hotkeys);
+                Ok(())
+            })
+        }
+
+        pub fn record_hotkeys(&self, _recording: bool) {}
+
+        pub fn set_stay(&self, on: bool) -> Reply<()> {
+            self.edit(|s| {
+                s["stay"] = if on { json!({"host": s["activeHost"], "auto": false}) } else { Value::Null };
+                Ok(())
+            })
         }
 
         fn edit<T>(&self, f: impl FnOnce(&mut Value) -> Reply<T>) -> Reply<T> {
@@ -424,8 +493,10 @@ mod backend {
             Ok(self.state.lock().unwrap()["layout"].clone())
         }
 
-        pub fn options(&self, options: Value) -> Reply<()> {
+        pub fn options(&self, mut options: Value) -> Reply<()> {
             self.edit(|s| {
+                // As in the engine: hotkeys change only through `set_hotkey`.
+                options["hotkeys"] = s["options"]["hotkeys"].clone();
                 s["options"] = options;
                 Ok(())
             })
@@ -557,6 +628,9 @@ mod backend {
                             }));
                             changed(Some(message));
                         }
+                        Ok(EngineEvent::Cue { code, host }) => {
+                            let _ = app.emit("hotkey-cue", serde_json::json!({ "code": code, "hostId": host }));
+                        }
                         Ok(
                             EngineEvent::SnapshotChanged
                             | EngineEvent::ActiveHostChanged
@@ -669,6 +743,22 @@ mod backend {
             Ok(())
         }
 
+        pub fn set_hotkey(&self, action: &str, chord: Option<&str>) -> Reply<()> {
+            self.0.set_hotkey(action, chord)
+        }
+
+        pub fn reset_hotkey(&self, action: Option<&str>) -> Reply<()> {
+            self.0.reset_hotkey(action)
+        }
+
+        pub fn record_hotkeys(&self, recording: bool) {
+            self.0.record_hotkeys(recording);
+        }
+
+        pub fn set_stay(&self, on: bool) -> Reply<()> {
+            self.0.set_stay(on)
+        }
+
         pub fn permissions(&self) -> Reply<()> {
             self.0.request_permissions();
             Ok(())
@@ -685,6 +775,10 @@ mod backend {
         }
 
         pub fn set_app_window_focused(&self, focused: bool) {
+            if !focused {
+                // Settings cannot be waiting for a combination in a window that is not in front.
+                self.0.record_hotkeys(false);
+            }
             self.0.set_app_window_focused(focused);
         }
 
@@ -923,6 +1017,12 @@ pub async fn revert_layout(app: AppHandle) -> Reply<Value> {
     with_engine(app, Bridge::revert_layout).await
 }
 
+/// The list behind "See the shortcuts": the table the engine translates with, as the UI shows it.
+#[tauri::command]
+pub fn get_shortcuts() -> Reply<Value> {
+    serde_json::to_value(seam_core::shortcuts::describe()).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn set_options(options: Value, app: AppHandle) -> Reply<()> {
     #[cfg(feature = "real-engine")]
@@ -932,6 +1032,47 @@ pub async fn set_options(options: Value, app: AppHandle) -> Reply<()> {
         sync_autostart(&app, opts.start_at_login)?;
     }
     with_engine(app, move |bridge| bridge.options(options)).await
+}
+
+/// Give one of Seam's hotkeys a combination (`chord`), or none. The error is a code the page
+/// turns into a sentence.
+#[tauri::command]
+pub async fn set_hotkey(action: String, chord: Option<String>, app: AppHandle) -> Reply<()> {
+    with_engine(app, move |bridge| bridge.set_hotkey(&action, chord.as_deref())).await
+}
+
+/// Give one hotkey its default combination again, or all of them when `action` is absent.
+#[tauri::command]
+pub async fn reset_hotkey(action: Option<String>, app: AppHandle) -> Reply<()> {
+    with_engine(app, move |bridge| bridge.reset_hotkey(action.as_deref())).await
+}
+
+/// Settings waits for a new combination: no hotkey fires meanwhile.
+#[tauri::command]
+pub fn record_hotkeys(recording: bool, bridge: State<'_, Bridge>) {
+    bridge.record_hotkeys(recording);
+}
+
+/// "Stay here" on or off for the computer the cursor is on.
+#[tauri::command]
+pub async fn set_stay(on: bool, app: AppHandle) -> Reply<()> {
+    with_engine(app, move |bridge| bridge.set_stay(on)).await
+}
+
+/// The tray's "Stay here": turn it over, and say why when it cannot be done.
+pub fn toggle_stay(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let result = with_engine(app.clone(), |bridge| {
+            let on = bridge.snapshot()?["stay"].is_null();
+            bridge.set_stay(on)
+        })
+        .await;
+        if let Err(code) = result {
+            let _ = app.emit("hotkey-cue", serde_json::json!({ "code": code }));
+        }
+        // The menu item ticks itself on a click: bring it back to what is true.
+        emit_snapshot(&app);
+    });
 }
 
 /// Saves the update channel with the rest of this computer's options. Called by the updater,

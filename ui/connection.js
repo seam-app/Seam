@@ -7,7 +7,7 @@ const MKS = [
 ];
 
 const linkSamples=new Map(), reportedMismatches=new Set(), reportedErrors=new Map(), dismissedHints=new Set();
-let popHost=null, popTimer;
+let popHost=null, popTimer, popHover=false, tipEl=null;
 const compatMismatch = compat => compat === 'older' || compat === 'newer';
 function marker(h) {
   const el=node('span','mk'+(h.online?'':' hollow'));
@@ -65,10 +65,15 @@ function renderPeers() {
     if (!row) {
       row=node('li','peer'); row.dataset.host=h.id; row.tabIndex=0;
       row.onmouseenter=()=>{ setHover(h.id); clearTimeout(popTimer); popTimer=setTimeout(()=>openPop(h.id),400); };
-      row.onmouseleave=()=>{ setHover(null); clearTimeout(popTimer); if (document.activeElement!==row) closePop(); };
+      row.onmouseleave=()=>{ setHover(null); clearTimeout(popTimer); leavePop(); };
       row.onfocus=()=>{ clearTimeout(popTimer); openPop(h.id); };
-      row.onblur=closePop;
-      row.onkeydown=e=>{ if (e.key==='Escape') { e.preventDefault(); closePop(); } };
+      row.onblur=e=>{ if (!$('#qpop').contains(e.relatedTarget)) closePop(); };
+      row.onkeydown=e=>{
+        if (e.key==='Escape') { e.preventDefault(); closePop(); }
+        // The tip in the popover has a button: Tab reaches it from the row.
+        const button=popHost===h.id && tipEl?.isConnected && tipEl.querySelector('button');
+        if (e.key==='Tab' && !e.shiftKey && button) { e.preventDefault(); button.focus(); }
+      };
       peerRows.set(h.id,row);
     }
     const local=h.id===snapshot.local.id, update=compatMismatch(h.compat), ms=h.link?.rttMs??h.latencyMs;
@@ -76,6 +81,11 @@ function renderPeers() {
     row.classList.toggle('offline',!h.online); row.classList.toggle('hl',hovered===h.id);
     const meta=local?'Local':update?'Update':h.inputStatus==='asleep'?'Asleep':h.inputStatus==='unavailable'?'Input unavailable':!h.online?'Offline':ms==null?'':Math.round(ms)+' ms';
     row.replaceChildren(icon(h.os,'os'),node('span','nm',h.name),node('span',local||update?'badge':'meta',meta));
+    // "Stay here": the pointer does not leave this computer at its screen edges.
+    if (snapshot.stay?.host===h.id) {
+      const pin=icon('lock','pin'); pin.title='The pointer stays on this computer';
+      pin.setAttribute('role','img'); pin.setAttribute('aria-label','The pointer stays here'); row.append(pin);
+    }
     if (!local && h.online && h.grade) {
       const bars=node('span','q'); bars.dataset.g=h.grade.toLowerCase();
       bars.setAttribute('role','img'); bars.setAttribute('aria-label','Connection '+h.grade);
@@ -88,7 +98,32 @@ function renderPeers() {
 }
 function closePop() {
   clearTimeout(popTimer); peerRows.get(popHost)?.removeAttribute('aria-describedby');
-  popHost=null; $('#qpop').classList.remove('open');
+  popHost=null; popHover=false; tipEl=null;
+  const pop=$('#qpop'); pop.classList.remove('open','tip'); pop.replaceChildren();
+}
+// The pointer left the row or the popover. A popover with a tip can be entered (it has a
+// button), so it waits a moment for the pointer to arrive; a plain one closes at once.
+function leavePop() {
+  const stay=()=>popHover || hovered===popHost || document.activeElement===peerRows.get(popHost) || $('#qpop').contains(document.activeElement);
+  if (!tipEl) { if (!stay()) closePop(); return; }
+  popTimer=setTimeout(()=>{ if (!stay()) closePop(); },250);
+}
+// An AWDL session of a Mac: one sentence about the cause and what helps, in this popover only.
+function awdlTip(h) {
+  const own=h.linkHint==='localAwdl', key=h.id+h.linkHint+h.name;
+  if (tipEl?.dataset.key===key) return tipEl;
+  const tip=node('div','tip'), list=node('ol'), hide=node('button','btn btn-secondary',"Don't show again");
+  tip.dataset.key=key;
+  tip.append(node('p','',(own?"This Mac's":h.name+"'s")+' Wi-Fi pauses several times a second whenever it talks to nearby Apple devices, and the pointer stutters.'));
+  for (const step of ['Connect '+(own?'this Mac':'the Mac')+' with a network cable.','Set the router’s 5 GHz channel to 44\u00a0or\u00a0149.','Turn off Handoff on '+(own?'this Mac':'the Mac')+'.','Turn off AirPlay Receiver on '+(own?'this Mac':'the Mac')+'.'])
+    list.append(node('li','',step));
+  tip.append(node('h3','','What helps'),list,node('p','path','Handoff and AirPlay Receiver: System Settings, General, AirDrop & Handoff.'),hide);
+  // Keep the keyboard focus where it is on a mouse click, so the popover stays open.
+  hide.onpointerdown=e=>e.preventDefault();
+  hide.onclick=()=>{ const row=peerRows.get(popHost); closePop(); row?.blur(); setOption('connectionTips',false); };
+  hide.onblur=e=>{ if (e.relatedTarget!==peerRows.get(popHost)) closePop(); };
+  hide.onkeydown=e=>{ if (e.key==='Escape') { e.preventDefault(); const row=peerRows.get(popHost); closePop(); row?.focus(); } };
+  return tip;
 }
 function openPop(id) {
   const h=hostOf(id), row=peerRows.get(id), pop=$('#qpop');
@@ -96,9 +131,15 @@ function openPop(id) {
   if (popHost!==id) closePop();
   popHost=id; row.setAttribute('aria-describedby','qpop');
   const title=node('div','qh'); title.innerHTML=ICON[h.os]; title.append(node('span','',h.name));
-  pop.replaceChildren(title);
+  // The tip keeps its element while it is shown, so a snapshot that arrives during a click
+  // on its button, or while the button has the focus, does not take the button away.
+  const awdl=!compatMismatch(h.compat) && (h.linkHint==='peerAwdl' || h.linkHint==='localAwdl') && snapshot.options.connectionTips!==false;
+  tipEl=awdl?awdlTip(h):null;
+  for (const child of [...pop.children]) if (child!==tipEl) child.remove();
+  pop.prepend(title);
+  pop.classList.toggle('tip',!!tipEl);
   if (compatMismatch(h.compat)) {
-    pop.append(node('p','','This computer runs '+(h.compat==='older'?'an older':'a newer')+' Seam. Update Seam on all computers.'));
+    title.after(node('p','','This computer runs '+(h.compat==='older'?'an older':'a newer')+' Seam. Update Seam on all computers.'));
   } else {
     const q=h.link||{}, samples=(linkSamples.get(id)||[]).filter(p=>Number.isFinite(p.rtt));
     title.append(node('em','',h.grade||'—'));
@@ -113,12 +154,16 @@ function openPop(id) {
       'RTT jitter':fmt(q.jitterMs),'UDP loss (in)':Number.isFinite(q.lossPct) && (q.transport==='udp' || q.lossPct>0)?q.lossPct.toFixed(2)+' %':'—',
       Transport:({udp:'UDP','tcp-fallback':'TCP fallback',connecting:'Connecting'})[q.transport]||'—',Address:h.address||'—'};
     for (const [label,value] of Object.entries(fields)) grid.append(node('dt','',label),node('dd','',value));
-    pop.append(chart.firstChild,grid);
+    title.after(chart.firstChild,grid);
     // Repeated latency bursts: say calmly whose connection they come from.
     const hint=({peerUnstable:h.name+"'s connection is unsteady right now, usually its Wi-Fi. Other computers are fine.",
       localUnstable:"This computer's connection is unsteady right now, usually its Wi-Fi.",
       unstable:'This connection is unsteady right now.'})[h.linkHint];
-    if (hint) pop.append(node('p','',hint));
+    if (hint) grid.after(node('p','',hint));
+    // Motion on the control connection: it works, but every lost packet is a visible pause.
+    // Seam keeps trying the fast route and returns to it by itself.
+    if (q.transport==='tcp-fallback') grid.after(node('p','','Seam is on its slower route to '+h.name+': its fast packets (UDP) are not getting through. A firewall or a VPN on one of the two computers usually blocks them.'));
+    if (tipEl && !tipEl.isConnected) pop.append(tipEl);
   }
   pop.classList.add('open');
   const r=row.getBoundingClientRect(), wr=win.getBoundingClientRect();
@@ -138,9 +183,11 @@ function renderBanners() {
     banner.append(icon('wifi'),copy); el.replaceChildren(banner);
     return;
   }
-  // The current engine reports local AWDL. A host-qualified hint can use the same UI.
+  // The engine's plain "awdl" hint only says that awdl0 exists, which is nearly always true on a Mac, and its advice
+  // (AirDrop) did not match the measured cause. The connection popover now explains a detected session instead, so the
+  // plain hint shows no banner. A host-qualified hint can still use this UI.
   const hints=snapshot.hints || [];
-  const affected=Array.isArray(hints) ? (hints.includes('awdl')?[snapshot.local.id]:[]) : hints.awdl || [];
+  const affected=Array.isArray(hints) ? [] : hints.awdl || [];
   const id=affected.find(host=>{
     const key='seam.hint.awdl.'+host;
     try { return !dismissedHints.has(key) && localStorage.getItem(key)!=='1'; }
@@ -161,4 +208,9 @@ function renderBanners() {
   };
   dismiss.onkeydown=e=>{ if (e.key==='Escape') { e.preventDefault(); dismiss.click(); } };
   banner.append(icon('wifi'),copy,dismiss); el.replaceChildren(banner);
+}
+{
+  const pop=$('#qpop');
+  pop.onmouseenter=()=>{ popHover=true; clearTimeout(popTimer); };
+  pop.onmouseleave=()=>{ popHover=false; leavePop(); };
 }

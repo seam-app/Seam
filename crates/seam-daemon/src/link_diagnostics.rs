@@ -26,7 +26,7 @@ const LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Column names, in row order. `unix_s` is written by the logger thread; the rest mirror
 /// [`LinkSample::values`].
-pub(crate) const COLUMNS: [&str; 30] = [
+pub(crate) const COLUMNS: [&str; 34] = [
     "unix_s",
     "conn",
     "transport",
@@ -57,6 +57,10 @@ pub(crate) const COLUMNS: [&str; 30] = [
     "rx_audio_bytes",
     "motion_held_pkts",
     "motion_hold_max_us",
+    "awdl_tx_pkts",
+    "awdl_rhythm",
+    "awdl_period_us",
+    "awdl_session",
 ];
 
 /// One row. Counts and bytes are per second; `*_us` values are the peak of that second.
@@ -109,6 +113,15 @@ pub(crate) struct LinkSample {
     /// the longest time one of them was held (process-wide).
     pub motion_held_pkts: u64,
     pub motion_hold_max_us: u64,
+    /// Packets this Mac sent on its `awdl0` interface (process-wide; 0 on other systems).
+    pub awdl_tx_pkts: u64,
+    /// How strongly this link's delays follow a grid of about 262 ms: 0 = not at all or too
+    /// little to judge, about 120 = an AWDL session, 200 = the most. And the period found.
+    pub awdl_rhythm: u64,
+    pub awdl_period_us: u64,
+    /// AWDL session recognised in this second: 0 = no, 1 = by this link's rhythm, the peer
+    /// being a Mac, 2 = by this Mac's `awdl0` counter together with held-up seconds.
+    pub awdl_session: u8,
 }
 
 impl LinkSample {
@@ -143,6 +156,10 @@ impl LinkSample {
             self.rx_audio_bytes.into(),
             self.motion_held_pkts.into(),
             self.motion_hold_max_us.into(),
+            self.awdl_tx_pkts.into(),
+            self.awdl_rhythm.into(),
+            self.awdl_period_us.into(),
+            self.awdl_session.into(),
         ]
     }
 }
@@ -240,6 +257,13 @@ pub(crate) struct LinkSampler {
 }
 
 impl LinkSampler {
+    /// UDP packets lost on this connection since the row before, as [`Self::sample`] will
+    /// write it. Call before `sample`.
+    pub(crate) fn lost_since_last(&self, p: &seam_net::PeerLinkTelemetrySnapshot) -> u64 {
+        let before = self.prev.get(&p.conn_id).map_or(0, |prev| prev.udp_lost_packets);
+        p.udp_lost_packets_total.saturating_sub(before)
+    }
+
     /// `bulk_tx_bytes` returns the cumulative bulk bytes sent to a peer, or `None` when it cannot
     /// be read without waiting; the bytes then appear in a later row.
     pub(crate) fn sample(
@@ -247,6 +271,7 @@ impl LinkSampler {
         telemetry: &LinkTelemetry,
         ctl_wake_late_us: u64,
         (motion_held_pkts, motion_hold_max_us): (u64, u64),
+        awdl: &crate::awdl::AwdlReport,
         mut bulk_tx_bytes: impl FnMut(HostId) -> Option<u64>,
         mut emit: impl FnMut(LinkSample),
     ) {
@@ -268,6 +293,7 @@ impl LinkSampler {
             // A late packet that fills a gap lowers the running loss total. Keep the highest
             // total seen so the same loss is not counted again when the total climbs back.
             let lost_total = p.udp_lost_packets_total.max(prev.udp_lost_packets);
+            let link_awdl = awdl.links.get(&p.host_id).copied().unwrap_or_default();
             emit(LinkSample {
                 conn: p.conn_id,
                 transport: p.transport,
@@ -298,6 +324,10 @@ impl LinkSampler {
                 rx_audio_bytes: p.rx_audio_bytes_total.saturating_sub(prev.rx_audio_bytes),
                 motion_held_pkts,
                 motion_hold_max_us,
+                awdl_tx_pkts: awdl.tx_pkts,
+                awdl_rhythm: link_awdl.contrast_pct.into(),
+                awdl_period_us: link_awdl.period_us.into(),
+                awdl_session: link_awdl.session,
             });
             self.prev.insert(
                 p.conn_id,
@@ -551,13 +581,24 @@ mod tests {
             tx_ctrl_bytes_total: 300,
             rx_udp_bytes_total: 700,
             rx_audio_bytes_total: 500,
+            delay_samples: seam_net::DelaySamples::default(),
         };
         let telemetry = LinkTelemetry {
             udp_tx_late_max_us: 10_500,
             udp_rx_busy_max_us: 35,
             peers: vec![first],
         };
-        sampler.sample(&telemetry, 120, (7, 31_000), |_| Some(50_000), |s| out.push(s));
+        let awdl = crate::awdl::AwdlReport {
+            tx_pkts: 12,
+            links: HashMap::from([(
+                peer_id,
+                crate::awdl::LinkAwdl { session: 2, contrast_pct: 118, period_us: 262_250 },
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(sampler.lost_since_last(&first), 1);
+        sampler.sample(&telemetry, 120, (7, 31_000), &awdl, |_| Some(50_000), |s| out.push(s));
+        let awdl = crate::awdl::AwdlReport::default();
         assert_eq!(
             out[0],
             LinkSample {
@@ -591,6 +632,10 @@ mod tests {
                 rx_audio_bytes: 500,
                 motion_held_pkts: 7,
                 motion_hold_max_us: 31_000,
+                awdl_tx_pkts: 12,
+                awdl_rhythm: 118,
+                awdl_period_us: 262_250,
+                awdl_session: 2,
             }
         );
 
@@ -612,7 +657,9 @@ mod tests {
             peers: vec![second],
             ..LinkTelemetry::default()
         };
-        sampler.sample(&telemetry, 0, (0, 0), |_| None, |s| out.push(s));
+        assert_eq!(sampler.lost_since_last(&second), 2);
+        sampler.sample(&telemetry, 0, (0, 0), &awdl, |_| None, |s| out.push(s));
+        assert_eq!((out[1].awdl_tx_pkts, out[1].awdl_rhythm, out[1].awdl_session), (0, 0, 0));
         assert_eq!(
             (out[1].rtt_n, out[1].rtt_avg_us, out[1].tx_pkts, out[1].rx_pkts),
             (0, 0, 25, 22)
@@ -625,7 +672,7 @@ mod tests {
         assert_eq!((out[1].rx_audio_bytes, out[1].motion_held_pkts), (900, 0));
 
         // The skipped bulk bytes show up once the counter can be read again.
-        sampler.sample(&telemetry, 0, (0, 0), |_| Some(180_000), |s| out.push(s));
+        sampler.sample(&telemetry, 0, (0, 0), &awdl, |_| Some(180_000), |s| out.push(s));
         assert_eq!(out[2].tx_bulk_bytes, 130_000);
 
         // A late packet fills a gap and the total drops, then climbs back: nothing is counted twice.
@@ -637,7 +684,7 @@ mod tests {
                 }],
                 ..LinkTelemetry::default()
             };
-            sampler.sample(&telemetry, 0, (0, 0), |_| None, |s| out.push(s));
+            sampler.sample(&telemetry, 0, (0, 0), &awdl, |_| None, |s| out.push(s));
             assert_eq!(out.pop().unwrap().udp_loss_pkts, expected);
         }
 
@@ -654,7 +701,7 @@ mod tests {
             ..LinkTelemetry::default()
         };
         // The file link may still show the old connection's total for a moment.
-        sampler.sample(&telemetry, 0, (0, 0), |_| Some(180_000), |s| out.push(s));
+        sampler.sample(&telemetry, 0, (0, 0), &awdl, |_| Some(180_000), |s| out.push(s));
         assert_eq!(
             (out[3].conn, out[3].transport, out[3].tx_pkts, out[3].tx_ctrl_bytes),
             (2, 2, 10, 640)
@@ -663,7 +710,7 @@ mod tests {
         assert_eq!(sampler.prev.len(), 1);
 
         // Its counter then restarts from zero for the new connection.
-        sampler.sample(&telemetry, 0, (0, 0), |_| Some(500), |s| out.push(s));
+        sampler.sample(&telemetry, 0, (0, 0), &awdl, |_| Some(500), |s| out.push(s));
         assert_eq!(out[4].tx_bulk_bytes, 500);
     }
 

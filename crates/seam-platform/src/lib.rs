@@ -22,8 +22,12 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 mod windows;
 
-#[cfg(any(test, target_os = "macos"))]
+// Linux reuses the pure cursor walk in `macos::logic`; nothing else of the module is built there.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 mod macos;
+
+#[cfg(any(test, target_os = "linux"))]
+pub mod linux;
 
 pub mod warp;
 
@@ -34,6 +38,7 @@ pub const SEAM_MAGIC: u32 = 0x5345_414D;
 /// Returns `true` when `SEAM_TRACE_FOCUS=1` (or `true`/`yes`) is set in the environment, enabling
 /// privacy-safe `info`-level diagnostics for focus/cursor placement without personal data or
 /// device names. Cached once per process for zero overhead when disabled.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn trace_focus_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -61,7 +66,17 @@ pub fn uptime_ms() -> u64 {
         }
         time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    // `Instant` is `CLOCK_MONOTONIC` on Linux, which stands still while the computer sleeps.
+    #[cfg(target_os = "linux")]
+    {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: writes one `timespec` that lives for the call.
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time);
+        }
+        time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         START
@@ -380,6 +395,13 @@ pub trait Inject: Send + Sync {
         self.key(usage, true);
     }
 
+    /// Lock this computer's screen through the system's own call.
+    ///
+    /// For systems that reserve their lock shortcut, so that injected keys cannot ask for it
+    /// (Windows and Win+L). The default does nothing: where the shortcut can be injected, the
+    /// engine presses it instead.
+    fn lock_screen(&self) {}
+
     /// Query the current cursor position as `(display_id, local_x, local_y)` in display-local
     /// logical units relative to the top-left of `display_id`.
     fn cursor_pos(&self) -> (u32, f64, f64);
@@ -397,6 +419,21 @@ pub fn init_process() {
     #[cfg(target_os = "macos")]
     {
         macos::init_process();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::init_process();
+    }
+}
+
+/// Some backends need a second, tiny process of the same program (on Linux, the one that lets go
+/// of held keys when Seam is killed in an X11 session). Every Seam program calls this first thing
+/// in `main`: if the process was started as such a helper it does that work and never returns;
+/// otherwise this does nothing.
+pub fn run_helper_process_if_asked() {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_helper_process_if_asked();
     }
 }
 
@@ -427,6 +464,10 @@ pub fn heal_cursor() {
     {
         macos::heal_cursor();
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux::heal_cursor();
+    }
 }
 
 /// Construct the platform backend tuple `(Displays, Capture, Inject)` for the current OS.
@@ -439,9 +480,13 @@ pub fn backend() -> (Box<dyn Displays>, Box<dyn Capture>, Box<dyn Inject>) {
     {
         macos::backend()
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
-        unimplemented!("seam-platform only supports Windows and macOS")
+        linux::backend()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        unimplemented!("seam-platform supports Windows, macOS and Linux")
     }
 }
 
@@ -455,9 +500,13 @@ pub fn permissions() -> PermissionStatus {
     {
         macos::permissions()
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
-        unimplemented!("seam-platform only supports Windows and macOS")
+        linux::permissions()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        unimplemented!("seam-platform supports Windows, macOS and Linux")
     }
 }
 
@@ -471,9 +520,13 @@ pub fn request_permissions() {
     {
         macos::request_permissions()
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
-        unimplemented!("seam-platform only supports Windows and macOS")
+        linux::request_permissions()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        unimplemented!("seam-platform supports Windows, macOS and Linux")
     }
 }
 
@@ -488,9 +541,13 @@ pub fn request_permission(kind: PermissionKind) {
     {
         macos::request_permission(kind)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::request_permission(kind)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = kind;
-        unimplemented!("seam-platform only supports Windows and macOS")
+        unimplemented!("seam-platform supports Windows, macOS and Linux")
     }
 }

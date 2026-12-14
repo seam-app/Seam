@@ -417,6 +417,16 @@ kbd{min-width:24px;height:22px;padding:0 6px;display:inline-grid;place-items:cen
 .qpop dt{color:var(--text-3)}
 .qpop dd{margin:0;text-align:right;font-family:var(--mono);color:var(--text-1);white-space:nowrap}
 .qpop p{margin:0;color:var(--text-2);line-height:1.45}
+/* a recognised cause and what helps: the only popover content that can be clicked */
+.qpop.tip{pointer-events:auto;width:264px}
+.qpop .tip{display:flex;flex-direction:column;gap:var(--s-2);padding-top:var(--s-2);border-top:1px solid var(--border)}
+.qpop .tip p{color:var(--text-1)}
+.qpop .tip h3{margin:0;font-size:var(--fs-12);font-weight:500;color:var(--text-2)}
+.qpop .tip ol{margin:0;padding-left:var(--s-4);display:flex;flex-direction:column;gap:2px;color:var(--text-1);line-height:1.45}
+.qpop .tip li::marker{color:var(--text-3)}
+.qpop .tip p.path{color:var(--text-3)}
+.qpop .tip .btn{align-self:flex-start;height:24px;padding:0 var(--s-2);font-size:var(--fs-12);color:var(--text-2)}
+.qpop.tip svg.spark{width:240px}
 @keyframes pop{from{opacity:0;transform:translateY(4px)}}
 
 .banners{flex:none;display:flex;flex-direction:column;gap:var(--s-2);margin:var(--s-4) var(--s-4) 0}
@@ -523,3 +533,32 @@ kbd{min-width:24px;height:22px;padding:0 6px;display:inline-grid;place-items:cen
 /* ---------- v0.8.4: Version section ---------- */
 #ver-beta{color:var(--text-1);border-color:var(--border-hover)}
 #channel-note:empty{display:none}
+
+/* Hotkeys: a row's keys are a button; while it waits for new keys the row is outlined. */
+#hotkeys-group .list + .list{margin-top:var(--s-2)}
+.hk-set{min-width:96px;height:30px;padding:0 var(--s-2);display:inline-flex;align-items:center;justify-content:flex-end;gap:4px;border:1px solid transparent;border-radius:var(--r-md);background:transparent;transition:border-color var(--t-fast),background var(--t-fast)}
+.hk-set:hover{border-color:var(--border-strong);background:var(--surface-2)}
+.hk-set .keys{display:flex}
+.hk-hint{font-size:var(--fs-12);color:var(--text-3);white-space:nowrap}
+.row.hk{gap:var(--s-2)}
+.row.hk.rec .hk-set{border-color:var(--border-hover);background:var(--surface-2)}
+.row.hk.rec .hk-hint{color:var(--text-1)}
+.row .lbl small.hk-err{color:var(--text-1)}
+.group h2 .link{height:16px;font-size:var(--fs-11)}
+.peer .pin{display:grid;color:var(--text-2)}
+/* Settings → Input: the line under the modifier layout and the shortcut list (shortcuts.js) */
+.row.sub.sc{flex-direction:column;align-items:flex-start;gap:var(--s-1)}
+.row.sub.sc p{margin:0;font-size:var(--fs-12);line-height:1.45;color:var(--text-3)}
+.row.sub.sc .btn{height:24px;margin-left:calc(-1 * var(--s-2));padding:0 var(--s-2);font-size:var(--fs-12);color:var(--text-2)}
+.row.sub:has(> .sc-list[hidden]){display:none}
+.sc-list{flex:1;max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:var(--r-md);background:var(--bg,transparent)}
+.sc-row{display:grid;grid-template-columns:minmax(96px,1.1fr) minmax(0,1fr) minmax(0,1.15fr);gap:var(--s-3);align-items:center;min-height:30px;padding:3px var(--s-3);font-size:var(--fs-12);color:var(--text-2)}
+.sc-row + .sc-row{border-top:1px solid var(--border)}
+.sc-head{position:sticky;top:0;z-index:1;min-height:26px;background:var(--surface-2);color:var(--text-3);font-size:var(--fs-11);font-weight:500}
+.sc-name small{display:inline-block;margin-left:6px;color:var(--text-4);font-size:var(--fs-11)}
+.sc-chords{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.sc-chords .keys{gap:2px}
+.sc-chords kbd{min-width:20px;height:20px;padding:0 4px}
+.sc-or,.sc-none{color:var(--text-4);font-size:var(--fs-11)}
+.sc-not{grid-template-columns:minmax(0,2fr) minmax(0,3fr);align-items:start;padding:6px var(--s-3)}
+.sc-why{color:var(--text-3)}

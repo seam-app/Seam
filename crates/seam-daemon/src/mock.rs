@@ -27,6 +27,8 @@ pub enum InjectedEvent {
     Scroll(ScrollEvent),
     Key { usage: u16, down: bool },
     KeyRepeat { usage: u16 },
+    /// The engine asked the system to lock the screen.
+    LockScreen,
 }
 
 type CaptureSink = Box<dyn FnMut(CapturedEvent) -> bool + Send>;
@@ -207,6 +209,8 @@ struct MockInner {
     /// Lock order: `os` before `cursor`, never the other way round.
     os: Mutex<Option<OsPointer>>,
     injected: Mutex<Vec<InjectedEvent>>,
+    /// When each entry of `injected` was recorded. Locked only while `injected` is held.
+    injected_times: Mutex<Vec<Instant>>,
     injected_cv: Condvar,
     grab_cv: Condvar,
     grab_lock: Mutex<()>,
@@ -527,6 +531,13 @@ impl MockHandle {
         self.inner.injected.lock().expect("mock injected").clone()
     }
 
+    /// The events injected from index `from` on, each with the moment it was recorded.
+    pub fn injected_since(&self, from: usize) -> Vec<(Instant, InjectedEvent)> {
+        let guard = self.inner.injected.lock().expect("mock injected");
+        let times = self.inner.injected_times.lock().expect("mock injected times");
+        times.iter().copied().zip(guard.iter().cloned()).skip(from).collect()
+    }
+
     /// Capacity of the mock sink's event log, for correlating growth with cold captures.
     #[cfg(feature = "input-bench")]
     pub fn injected_capacity(&self) -> usize {
@@ -535,7 +546,9 @@ impl MockHandle {
 
     /// Clear the recorded injected event log.
     pub fn clear_injected(&self) {
-        self.inner.injected.lock().expect("mock injected").clear();
+        let mut guard = self.inner.injected.lock().expect("mock injected");
+        guard.clear();
+        self.inner.injected_times.lock().expect("mock injected times").clear();
     }
 
     /// Block until `pred(&injected_events)` returns `true` or `timeout` elapses.
@@ -729,6 +742,7 @@ impl MockInject {
     fn record(&self, ev: InjectedEvent) {
         let mut guard = self.inner.injected.lock().expect("mock injected");
         guard.push(ev);
+        self.inner.injected_times.lock().expect("mock injected times").push(Instant::now());
         self.inner.injected_cv.notify_all();
     }
 }
@@ -998,6 +1012,10 @@ impl Inject for MockInject {
         self.record(InjectedEvent::KeyRepeat { usage });
     }
 
+    fn lock_screen(&self) {
+        self.record(InjectedEvent::LockScreen);
+    }
+
     fn cursor_pos(&self) -> (u32, f64, f64) {
         *self.inner.cursor.lock().expect("mock cursor")
     }
@@ -1016,6 +1034,17 @@ impl MockPlatform {
     /// Create a mock backend reporting a specific `os` (useful for cross-OS modifier tests).
     pub fn with_os(os: Os, displays: Vec<DisplayInfo>) -> (MockHandle, PlatformBackend) {
         Self::with_os_and_downloads(os, displays, None)
+    }
+
+    /// A mock computer of a platform the wire cannot name (Linux): it says `platform.wire_os()`
+    /// in its messages and announces the rest with the platform beacon, as the real one does.
+    pub fn with_platform(
+        platform: seam_proto::Platform,
+        displays: Vec<DisplayInfo>,
+    ) -> (MockHandle, PlatformBackend) {
+        let (handle, mut backend) = Self::with_os(platform.wire_os(), displays);
+        backend.platform = platform;
+        (handle, backend)
     }
 
     /// Create a mock backend reporting a specific `os` and an explicit temporary `downloads_dir`
@@ -1081,6 +1110,7 @@ impl MockPlatform {
             cursor: Mutex::new((primary_id, 100.0, 100.0)),
             os: Mutex::new(None),
             injected: Mutex::new(Vec::new()),
+            injected_times: Mutex::new(Vec::new()),
             injected_cv: Condvar::new(),
             grab_cv: Condvar::new(),
             grab_lock: Mutex::new(()),
@@ -1102,6 +1132,7 @@ impl MockPlatform {
             }),
             inject: Box::new(MockInject { inner }),
             os,
+            platform: seam_proto::Platform::from_wire(os),
             permissions: Arc::new(move || {
                 perms_inner.permissions.lock().expect("mock permissions").clone()
             }),

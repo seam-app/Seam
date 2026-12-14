@@ -175,7 +175,7 @@ pub fn build_space_snapshot(
         .map(|m| SpaceMemberSnapshot {
             host_id: m.host_id,
             name: m.name.clone(),
-            os: m.os,
+            os: seam_proto::Platform::from_wire(m.os),
             online: m.host_id == local_id || online_peers.contains(&m.host_id),
         })
         .collect();

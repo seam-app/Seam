@@ -1,9 +1,9 @@
 name: Release
 
-# Builds Windows (NSIS) and universal macOS (DMG + .app.tar.gz) release artifacts,
-# signs updater artifacts with the Tauri signing key, signs macOS with the persistent
-# self-signed certificate, generates the update manifests, and publishes a GitHub release in this
-# repository.
+# Builds Windows (NSIS), universal macOS (DMG + .app.tar.gz) and Linux x86_64 (AppImage, .deb,
+# .rpm) release artifacts, signs updater artifacts with the Tauri signing key, signs macOS with
+# the persistent self-signed certificate, generates the update manifests, and publishes a GitHub
+# release in this repository.
 #
 # Two kinds of tag:
 #   vX.Y.Z          a stable release: published as "latest", as before.
@@ -16,6 +16,13 @@ name: Release
 # Two generations of manifests (scripts/release-manifests.py writes both from the same artifacts):
 #   latest-v2.json, beta-v2.json   read by Seam 0.8.5 and newer; links into this repository.
 #   latest.json, beta.json         read by Seam 0.8.4 and older; links under LEGACY_RELEASES_REPO.
+# Linux is in the first pair only: there is no Linux build of 0.8.4 or older.
+#
+# Windows and macOS do not depend on Linux. If the Linux job fails or runs out of its time, the
+# release is still published for the other two, with manifests that have no Linux entries, and
+# this run ends red so that it is noticed. Seam on Linux then says that there is no update for
+# this computer. To add Linux afterwards, fix the cause and run this workflow again for the same
+# tag (Actions, "Run workflow", the tag as input): it uploads over the same release.
 #
 # Required repository secrets:
 #   TAURI_SIGNING_PRIVATE_KEY          - Tauri updater minisign private key
@@ -412,7 +419,17 @@ jobs:
           mkdir -p "$DMG_STAGE"
           cp -R "$APP_PATH" "$DMG_STAGE/Seam.app"
           ln -s /Applications "$DMG_STAGE/Applications"
-          hdiutil create -volname "Seam" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DIST/Seam_${VERSION}_universal.dmg"
+          # hdiutil sometimes fails with "Resource busy" on hosted runners (seen on 0.8.5); retry.
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname "Seam" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DIST/Seam_${VERSION}_universal.dmg"; then
+              break
+            fi
+            if [ "$attempt" = 5 ]; then
+              echo "::error::hdiutil create failed five times"
+              exit 1
+            fi
+            sleep 10
+          done
 
       - name: Clean up temporary keychain
         if: always()
@@ -431,9 +448,75 @@ jobs:
             ${{ runner.temp }}/macos-dist/Seam_${{ needs.preflight.outputs.version }}_universal.app.tar.gz
             ${{ runner.temp }}/macos-dist/Seam_${{ needs.preflight.outputs.version }}_universal.app.tar.gz.sig
 
+  build-linux:
+    name: Build Linux AppImage, deb and rpm
+    needs: preflight
+    # The oldest Ubuntu GitHub offers: a program built against its C library also runs on every
+    # newer distribution. Keep the steps in step with .github/workflows/linux-package.yml, which
+    # runs the same build with a throw-away key and can be started by hand.
+    runs-on: ubuntu-22.04
+    # The publish job waits for this job to end, well or badly, and no longer than this. A build
+    # takes about 15 minutes, less than the macOS one, so in a normal run nothing waits for Linux.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev \
+            pkg-config patchelf file rpm xdg-utils
+
+      - name: Ensure stable Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+
+      - name: Cache Tauri CLI
+        id: tauri-cli-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: tauri-cli-linux-${{ env.TAURI_CLI_VERSION }}
+
+      - name: Install Tauri CLI
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --version "=${{ env.TAURI_CLI_VERSION }}" --locked
+
+      - name: Build the Linux bundles
+        working-directory: app/src-tauri
+        run: cargo tauri build --bundles appimage,deb,rpm
+
+      - name: Name, check and sign the Linux artifacts
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bash scripts/linux-release-artifacts.sh target/release/bundle "$RUNNER_TEMP/linux-dist" "$VERSION"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-linux
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/linux-dist/Seam_${{ needs.preflight.outputs.version }}_amd64.AppImage
+            ${{ runner.temp }}/linux-dist/Seam_${{ needs.preflight.outputs.version }}_amd64.AppImage.sig
+            ${{ runner.temp }}/linux-dist/Seam_${{ needs.preflight.outputs.version }}_amd64.deb
+            ${{ runner.temp }}/linux-dist/Seam_${{ needs.preflight.outputs.version }}_amd64.deb.sig
+            ${{ runner.temp }}/linux-dist/Seam_${{ needs.preflight.outputs.version }}_x86_64.rpm
+            ${{ runner.temp }}/linux-dist/Seam_${{ needs.preflight.outputs.version }}_x86_64.rpm.sig
+            ${{ runner.temp }}/linux-dist/Seam_${{ needs.preflight.outputs.version }}_linux.sha256
+
   publish:
     name: Generate the update manifests and publish release
-    needs: [preflight, build-windows, build-macos]
+    needs: [preflight, build-windows, build-macos, build-linux]
+    # Runs when Windows and macOS are built, whatever became of Linux. Without `!cancelled()` a
+    # failed job among `needs` would skip this job before the rest of the condition is looked at.
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -460,22 +543,40 @@ jobs:
           name: release-macos
           path: dist
 
+      # Optional: see the note at the top of this file.
+      - name: Download Linux artifacts
+        if: ${{ needs.build-linux.result == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: release-linux
+          path: dist
+
       - name: Generate and validate the update manifests
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
           TAG: ${{ needs.preflight.outputs.tag }}
           NOTES: ${{ needs.preflight.outputs.notes }}
+          LINUX_BUILD: ${{ needs.build-linux.result }}
         run: |
           set -euo pipefail
           # Writes dist/latest-v2.json (links into this repository) and dist/latest.json (links
           # under LEGACY_RELEASES_REPO), and refuses to write a manifest with any other link.
+          # Linux entries are written only when all seven Linux files arrived.
           python3 scripts/release-manifests.py \
             --dist dist \
             --version "$VERSION" \
             --tag "$TAG" \
             --repo "$RELEASES_REPO" \
             --legacy-repo "$LEGACY_RELEASES_REPO" \
+            --linux auto \
             --notes-env NOTES
+          if jq -e '.platforms | has("linux-x86_64")' dist/latest-v2.json >/dev/null; then
+            echo "This release includes Linux." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::The Linux build ended as '$LINUX_BUILD'. This release is for Windows and macOS only."
+            echo "**No Linux in this release** (the Linux build ended as '$LINUX_BUILD'). Windows and macOS are not affected. Run the workflow again for the same tag to add Linux." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload the manifests as an artifact (always available for inspection)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -500,6 +601,16 @@ jobs:
           MAC_DMG="dist/Seam_${VERSION}_universal.dmg"
           MAC_TAR="dist/Seam_${VERSION}_universal.app.tar.gz"
           MAC_SIG="${MAC_TAR}.sig"
+          # Linux files are published exactly when the manifest offers them.
+          LINUX_FILES=()
+          if jq -e '.platforms | has("linux-x86_64")' dist/latest-v2.json >/dev/null; then
+            for NAME in "Seam_${VERSION}_amd64.AppImage" "Seam_${VERSION}_amd64.deb" "Seam_${VERSION}_x86_64.rpm"; do
+              LINUX_FILES+=("dist/$NAME" "dist/$NAME.sig")
+            done
+            LINUX_FILES+=("dist/Seam_${VERSION}_linux.sha256")
+          else
+            NOTES="$(printf '%s\n\nThere are no Linux packages in this release.' "$NOTES")"
+          fi
 
           # A stable release becomes "latest", exactly as before. A beta is a pre-release and
           # must never become "latest": the manifests at releases/latest/download/ are what
@@ -515,7 +626,7 @@ jobs:
           # so clients never observe a new manifest pointing to an asset still uploading.
           if gh release view "$TAG" --repo "$RELEASES_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$RELEASES_REPO" --clobber \
-              "$WIN_FILE" "$WIN_SIG" "$MAC_DMG" "$MAC_TAR" "$MAC_SIG"
+              "$WIN_FILE" "$WIN_SIG" "$MAC_DMG" "$MAC_TAR" "$MAC_SIG" "${LINUX_FILES[@]}"
             gh release upload "$TAG" --repo "$RELEASES_REPO" --clobber \
               dist/latest.json dist/latest-v2.json
             gh release edit "$TAG" --repo "$RELEASES_REPO" \
@@ -527,7 +638,7 @@ jobs:
               --draft \
               --title "Seam ${TAG}" \
               --notes "$NOTES" \
-              "$WIN_FILE" "$WIN_SIG" "$MAC_DMG" "$MAC_TAR" "$MAC_SIG"
+              "$WIN_FILE" "$WIN_SIG" "$MAC_DMG" "$MAC_TAR" "$MAC_SIG" "${LINUX_FILES[@]}"
             gh release upload "$TAG" --repo "$RELEASES_REPO" --clobber \
               dist/latest.json dist/latest-v2.json
             gh release edit "$TAG" --repo "$RELEASES_REPO" \

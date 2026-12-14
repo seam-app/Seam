@@ -22,6 +22,11 @@ pub mod capture_windows;
 #[cfg(target_os = "macos")]
 pub mod capture_macos;
 
+#[cfg(target_os = "linux")]
+pub mod capture_linux;
+#[cfg(target_os = "linux")]
+mod pulse;
+
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -233,11 +238,17 @@ impl AudioBackend for NativeAudioBackend {
         {
             capture_macos::start_process_tap_timed(mute_local, on_pcm)
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        {
+            // Not muted on Linux yet; the stream says so (`local_mute_unsupported`).
+            let _ = mute_local;
+            capture_linux::start_monitor_capture(on_pcm)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = (mute_local, on_pcm);
             Err(AudioError::Backend(
-                "system audio capture is only supported on Windows and macOS".into(),
+                "system audio capture is only supported on Windows, macOS and Linux".into(),
             ))
         }
     }

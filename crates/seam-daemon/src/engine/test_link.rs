@@ -15,6 +15,10 @@ pub(crate) enum LinkShape {
     Delayed(Duration),
     /// The `bursts` profile of `seam-cli bench` on a link that started at the given moment.
     Bursts(Instant),
+    /// What the multipath prototype makes of that link when a cable runs beside the radio:
+    /// motion takes the cable and is never late, while grants, focus messages and (at worst)
+    /// keys still wait for the radio. Motion runs ahead of the control stream by up to 250 ms.
+    MotionAhead(Instant),
 }
 
 impl LinkShape {
@@ -23,6 +27,10 @@ impl LinkShape {
             // UDP has no stream to wait for: it is a little ahead of TCP.
             Self::Delayed(delay) => now + delay - Duration::from_micros(if udp { 700 } else { 0 }),
             Self::Bursts(start) => {
+                crate::link_profile::burst_ready(start, now) + Duration::from_millis(2)
+            }
+            Self::MotionAhead(_) if udp => now,
+            Self::MotionAhead(start) => {
                 crate::link_profile::burst_ready(start, now) + Duration::from_millis(2)
             }
         }

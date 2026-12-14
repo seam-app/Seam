@@ -7,6 +7,9 @@
 //! - Windows: a file in the config directory, encrypted with DPAPI (`CryptProtectData`). Only the
 //!   same Windows account on the same computer can decrypt it.
 //! - macOS: a generic password item in the login keychain.
+//! - Linux: an item in the desktop's keyring, through the freedesktop Secret Service (GNOME
+//!   Keyring, KDE's wallet, KeePassXC). A desktop without one has no protected place, and then
+//!   the password is not written anywhere.
 //! - Elsewhere, in tests, and when the OS store refuses: memory only, gone when the app exits.
 //!
 //! Only the owner's computer ever writes here: the password is stored by `create_space`,
@@ -23,7 +26,8 @@ use zeroize::Zeroizing;
 /// Which store an [`crate::Engine`] uses for the owner's Space password.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PasswordVaultKind {
-    /// The operating system's protected store (DPAPI file on Windows, Keychain on macOS).
+    /// The operating system's protected store (DPAPI file on Windows, Keychain on macOS, the
+    /// desktop's keyring on Linux).
     #[default]
     Os,
     /// Process memory only. For tests and tools: touches nothing outside the process.
@@ -262,7 +266,25 @@ impl PasswordVault {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+mod secret_service;
+
+#[cfg(target_os = "linux")]
+impl PasswordVault {
+    fn os_save(&self, space_id: Uuid, password: &str) -> Result<()> {
+        secret_service::save_later(space_id, password)
+    }
+
+    fn os_load(&self) -> Result<Option<(Uuid, Zeroizing<String>)>> {
+        secret_service::load_waiting()
+    }
+
+    fn os_clear(&self) -> Result<()> {
+        secret_service::clear_later()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl PasswordVault {
     fn os_save(&self, _space_id: Uuid, _password: &str) -> Result<()> {
         Ok(())
@@ -300,6 +322,38 @@ mod tests {
         assert!(vault.load(a).is_none());
         vault.clear();
         assert!(vault.load(b).is_none());
+    }
+
+    /// Against a real keyring. It writes to the keyring of whoever runs it, so it runs only where
+    /// `SEAM_SECRET_SERVICE_TEST=1` says a throw-away one was started for it (CI does that).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_vault_keeps_one_password_in_the_keyring_across_a_restart() {
+        if std::env::var("SEAM_SECRET_SERVICE_TEST").is_ok_and(|v| v == "1") {
+            let restarted = || PasswordVault::new(PasswordVaultKind::Os, PathBuf::new());
+            let (a, b) = (Uuid::from_u128(7), Uuid::from_u128(8));
+            let password = "fixture-päss wörd";
+            restarted().clear();
+            assert!(restarted().load(a).is_none(), "an empty keyring has nothing to show");
+
+            restarted().save(a, password);
+            // A new vault stands for the app after a restart: nothing in memory.
+            assert_eq!(restarted().load(a).unwrap().as_str(), password);
+            assert!(restarted().load(b).is_none(), "another Space must not get this password");
+            assert_eq!(secret_service::stored_items().unwrap(), 1);
+
+            // The next Space's password takes the place of the first.
+            restarted().save(b, "fixture-two");
+            assert_eq!(restarted().load(b).unwrap().as_str(), "fixture-two");
+            assert!(restarted().load(a).is_none());
+            assert_eq!(secret_service::stored_items().unwrap(), 1);
+
+            restarted().clear();
+            assert!(restarted().load(b).is_none());
+            assert_eq!(secret_service::stored_items().unwrap(), 0);
+        } else {
+            eprintln!("skipped: SEAM_SECRET_SERVICE_TEST is not 1");
+        }
     }
 
     /// DPAPI only encrypts and decrypts with the signed-in account's key; the file lives in a

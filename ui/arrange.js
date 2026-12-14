@@ -282,7 +282,7 @@ function ensureTouch(h, d, orig){
 
 function showHint(os) {
   const hint=$('#chint');
-  hint.replaceChildren(icon('info'),node('span','',(os==='mac'?'macOS':'Windows')+' requires this computer’s displays to touch — snapped'));
+  hint.replaceChildren(icon('info'),node('span','',({mac:'macOS',linux:'Linux'}[os]||'Windows')+' requires this computer’s displays to touch — snapped'));
   hint.classList.add('show'); clearTimeout(hintTimer); hintTimer=setTimeout(hideHint,4000);
 }
 function hideHint() { clearTimeout(hintTimer); $('#chint').classList.remove('show'); }

@@ -3,6 +3,7 @@
 //! Consumed by both the Tauri desktop app (`app/src-tauri`) and the headless `seam-cli` binary.
 
 pub mod audio;
+pub(crate) mod awdl;
 pub mod clipboard;
 pub mod config;
 pub mod engine;
@@ -35,7 +36,7 @@ pub use seam_net::{
     BenchReport, IpBackoffConfig, JoinError, LatencySummary, MotionStatsSnapshot, NodeIdentity,
     PeerLinkQuality, PeerNetDiagnostics,
 };
-pub use seam_platform::{DisplayPosition, PermissionKind};
+pub use seam_platform::{run_helper_process_if_asked, DisplayPosition, PermissionKind};
 pub use seam_proto::{
     DisplayInfo, FocusState, HostId, HostInfo, Layout, ModifierLayout, Os, Placement, SpaceMember,
     SpaceState,
@@ -784,6 +785,7 @@ mod tests {
             drop_percent: 20,
             reorder_depth: 4,
             seed: 1337,
+            ..Default::default()
         };
 
         let engine_a = Engine::start_with_backend(dir_a.clone(), backend_a, opts_a).unwrap();
@@ -888,6 +890,7 @@ mod tests {
             drop_percent: 100, // every UDP Motion datagram dropped; keepalives still flow!
             reorder_depth: 0,
             seed: 7,
+            ..Default::default()
         };
         let (mock_b2, backend_b2) =
             MockPlatform::with_os(Os::Windows, vec![display(2, 1920, 1080)]);
@@ -3260,15 +3263,20 @@ mod tests {
     }
 
     mod combine_focus;
+    mod connection_matrix;
     mod crossing_bench;
+    mod fault_link;
     mod handoff;
+    mod jump_stay;
     mod join_failures;
     mod join_security;
     mod space_password;
     mod layout_profiles;
+    mod linux_identity;
     mod pointer_overlay;
     mod reliable_input;
     mod review_fixes;
     mod security;
+    mod shortcuts;
     mod sleep;
 }

@@ -49,3 +49,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSString",
     "NSURL",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The X11 clipboard (selections, XFIXES owner notifications). Pure Rust, no libxcb.
+x11rb = { version = "0.14", default-features = false, features = ["xfixes"] }

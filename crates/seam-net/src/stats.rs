@@ -409,6 +409,51 @@ pub struct PeerLinkTelemetrySnapshot {
     pub rx_udp_bytes_total: u64,
     /// UDP audio-lane wire bytes received.
     pub rx_audio_bytes_total: u64,
+    /// The heartbeats and keepalives of this interval one by one, with their times.
+    pub delay_samples: DelaySamples,
+}
+
+/// One timed delay measurement of a link, taken from traffic that flows anyway: a TCP heartbeat
+/// (four a second) or a UDP keepalive (ten a second while nothing else is sent).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DelaySample {
+    /// Microseconds on this process's monotonic clock: when the heartbeat was sent, or when
+    /// the keepalive arrived.
+    pub at_us: u64,
+    /// The heartbeat's round trip; for a keepalive, the receive time minus the sender's send
+    /// time on its own clock, which is the one-way delay plus a constant.
+    pub delay_us: i64,
+    pub keepalive: bool,
+}
+
+/// The delay samples of one drain interval. Fixed size, so the telemetry snapshot stays `Copy`
+/// and recording never allocates; samples beyond the capacity are dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DelaySamples {
+    len: u8,
+    items: [DelaySample; Self::CAPACITY],
+}
+
+impl DelaySamples {
+    /// Four heartbeats and ten keepalives a second, and a little room.
+    pub const CAPACITY: usize = 20;
+
+    pub fn push(&mut self, sample: DelaySample) {
+        if let Some(slot) = self.items.get_mut(self.len as usize) {
+            *slot = sample;
+            self.len += 1;
+        }
+    }
+
+    pub fn as_slice(&self) -> &[DelaySample] {
+        &self.items[..self.len as usize]
+    }
+}
+
+/// Microseconds since the first call in this process: the clock of every [`DelaySample`].
+pub fn delay_clock_us(at: Instant) -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    at.saturating_duration_since(*START.get_or_init(|| at)).as_micros() as u64
 }
 
 #[derive(Debug, Default)]
@@ -457,6 +502,7 @@ pub(crate) struct PeerLinkPeaks {
 #[derive(Debug)]
 pub(crate) struct PeerLinkMetrics {
     rtt_window: Mutex<RttWindow>,
+    delay_samples: Mutex<DelaySamples>,
     tcp_tx_packets: AtomicU64,
     tcp_rx_packets: AtomicU64,
     tcp_tx_bytes: AtomicU64,
@@ -475,6 +521,7 @@ impl Default for PeerLinkMetrics {
     fn default() -> Self {
         Self {
             rtt_window: Mutex::default(),
+            delay_samples: Mutex::default(),
             tcp_tx_packets: AtomicU64::new(0),
             tcp_rx_packets: AtomicU64::new(0),
             tcp_tx_bytes: AtomicU64::new(0),
@@ -510,6 +557,23 @@ impl PeerLinkMetrics {
             .take()
     }
 
+    /// Keep one timed delay measurement for the next drain. Never waits: the UDP receive
+    /// thread calls this, and a sample that meets the drain is dropped.
+    #[inline]
+    pub(crate) fn record_delay_sample(&self, at: Instant, delay_us: i64, keepalive: bool) {
+        if let Ok(mut samples) = self.delay_samples.try_lock() {
+            samples.push(DelaySample {
+                at_us: delay_clock_us(at),
+                delay_us,
+                keepalive,
+            });
+        }
+    }
+
+    pub(crate) fn take_delay_samples(&self) -> DelaySamples {
+        std::mem::take(&mut *self.delay_samples.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     #[inline]
     pub(crate) fn record_tcp_tx(&self, wire_bytes: u64) {
         self.tcp_tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -519,6 +583,12 @@ impl PeerLinkMetrics {
     #[inline]
     pub(crate) fn record_tcp_rx(&self) {
         self.tcp_rx_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Control-stream messages received on this link so far.
+    #[inline]
+    pub(crate) fn tcp_rx_count(&self) -> u64 {
+        self.tcp_rx_packets.load(Ordering::Relaxed)
     }
 
     #[inline]

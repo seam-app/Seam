@@ -1278,6 +1278,7 @@ fn run_with_copy(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn output_buffer_request_is_one_mixer_period_when_the_device_allows_it() {
     let range = cpal::SupportedBufferSize::Range { min: 15, max: 4096 };
@@ -1602,6 +1603,7 @@ fn shared_periods() -> windows::core::Result<(u32, [u32; 4])> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "ten simulated minutes per scenario; use release mode"]
 async fn glass_to_glass() {
+    #[cfg(not(target_os = "linux"))]
     if let Some(dev) = cpal::default_host().default_output_device() {
         println!(
             "default output config (query only): {:?}",

@@ -20,11 +20,51 @@ pub fn protocol_version_mismatch_message(local: u16, remote: u16) -> String {
 /// Stable per-installation host identifier stored in local config.
 pub type HostId = Uuid;
 
-/// Operating system of a Seam host.
+/// Operating system of a Seam host **as protocol 8 writes it**.
+///
+/// Frozen at two values: postcard writes the variant index, and every released 0.8 computer
+/// drops a frame that holds a third one (`Hello`, `JoinRequest`, and the signed member list,
+/// which no older member could read any more). A Linux computer therefore says `Windows`
+/// here, which is also the right answer to what older code asks of this type: the PC key
+/// layout, and "is the peer a Mac". What a computer really runs is [`Platform`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Os {
     Windows,
     MacOs,
+}
+
+/// What a computer really runs. Never inside a protocol-8 message: it is known locally, shown
+/// in the interface and kept in `config.json`. A peer learns it from the platform beacon
+/// (`seam_core::platform_beacon`); without one it is [`Platform::from_wire`] of the peer's `Os`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Platform {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl Platform {
+    /// The value this platform puts into protocol-8 messages.
+    pub const fn wire_os(self) -> Os {
+        match self {
+            Self::Windows | Self::Linux => Os::Windows,
+            Self::MacOs => Os::MacOs,
+        }
+    }
+
+    /// What a peer is taken for when it has announced nothing more than its wire `Os`.
+    pub const fn from_wire(os: Os) -> Self {
+        match os {
+            Os::Windows => Self::Windows,
+            Os::MacOs => Self::MacOs,
+        }
+    }
+}
+
+impl From<Os> for Platform {
+    fn from(os: Os) -> Self {
+        Self::from_wire(os)
+    }
 }
 
 /// Space-wide cross-OS modifier remapping policy.

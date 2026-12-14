@@ -1,6 +1,6 @@
 use seam_net::{LatencySummary, PeerLinkQuality, PeerNetDiagnostics};
 use seam_platform::PermissionStatus;
-use seam_proto::{DisplayInfo, HostId, HostInfo, Layout, Os};
+use seam_proto::{DisplayInfo, HostId, HostInfo, Layout, Platform};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioSnapshot;
@@ -45,7 +45,7 @@ pub enum CodeAdvice {
 pub struct SpaceMemberSnapshot {
     pub host_id: HostId,
     pub name: String,
-    pub os: Os,
+    pub os: Platform,
     pub online: bool,
 }
 
@@ -59,7 +59,7 @@ fn default_true() -> bool {
 pub struct LocalHostSnapshot {
     pub id: HostId,
     pub name: String,
-    pub os: Os,
+    pub os: Platform,
     pub displays: Vec<DisplayInfo>,
     /// Whether this computer's OS display arrangement is locked (`true` = moves as one rigid block
     /// and Seam never modifies its OS display arrangement).
@@ -72,7 +72,7 @@ impl From<&HostInfo> for LocalHostSnapshot {
         Self {
             id: h.id,
             name: h.name.clone(),
-            os: h.os,
+            os: Platform::from_wire(h.os),
             displays: h.displays.clone(),
             lock_arrangement: true,
         }
@@ -112,6 +112,12 @@ pub enum LinkHint {
     LocalUnstable,
     /// The link has bursts and nothing tells which side they come from.
     Unstable,
+    /// The peer is a Mac and the link is held up in the rhythm of AWDL, Apple's peer-to-peer
+    /// Wi-Fi (Handoff, AirPlay Receiver): that Mac's radio keeps leaving the network's channel.
+    PeerAwdl,
+    /// This computer is a Mac, its `awdl0` interface is sending and its links are held up in
+    /// the same seconds: its own radio keeps leaving the network's channel.
+    LocalAwdl,
 }
 
 /// Known peer summary in [`Snapshot`].
@@ -120,7 +126,7 @@ pub enum LinkHint {
 pub struct PeerSnapshot {
     pub id: HostId,
     pub name: String,
-    pub os: Os,
+    pub os: Platform,
     #[serde(default)]
     pub input_status: seam_proto::InputAvailability,
     pub online: bool,
@@ -134,7 +140,8 @@ pub struct PeerSnapshot {
     /// Live path quality metrics (`rttMs`, `jitterMs`, `lossPct`, `transport`) when online.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<PeerLinkQuality>,
-    /// Set while this peer's link keeps having latency bursts. Absent on a steady link.
+    /// Set while this peer's link keeps having latency bursts, and for five minutes after an
+    /// AWDL session was recognised on it. Absent on a steady link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_hint: Option<LinkHint>,
     pub displays: Vec<DisplayInfo>,
@@ -260,6 +267,22 @@ pub struct Snapshot {
     /// taken). The Space is shown, but nothing can connect until Seam is restarted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_error: Option<String>,
+    /// The computer whose screen edges are off ("Stay here"): always the one the cursor is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stay: Option<StaySnapshot>,
+    /// The computers in the order the jump hotkeys number them.
+    #[serde(default)]
+    pub jump_order: Vec<HostId>,
+}
+
+/// "Stay here" is on for `host`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaySnapshot {
+    pub host: HostId,
+    /// On by itself because a full-screen app is in front there, not by the user's switch.
+    #[serde(default)]
+    pub auto: bool,
 }
 
 /// Why Arrange last changed its live display topology.
@@ -304,4 +327,11 @@ pub enum EngineEvent {
     },
     /// Non-fatal runtime/network error to surface to the user (e.g., wrong join code, dial failure).
     Error(String),
+    /// A hotkey could not do what it was asked (`jump:unavailable`, `jump:drag`, `stay:old`,
+    /// ...). `host` is the computer the message is about, when there is one.
+    Cue {
+        code: String,
+        #[serde(default)]
+        host: Option<HostId>,
+    },
 }

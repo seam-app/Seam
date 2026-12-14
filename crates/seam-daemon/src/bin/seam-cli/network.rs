@@ -5,7 +5,7 @@
 #[path = "kernel_tcp.rs"]
 mod kernel_tcp;
 
-use seam_daemon::link_profile::burst_ready;
+use seam_daemon::link_profile::{awdl_ready, burst_ready};
 use super::{
     input_trace, Duration, Input, Instant, LatencySummary, MockHandle, NetworkProfile, Stage,
 };
@@ -31,10 +31,65 @@ struct Traffic {
     tcp_bytes: AtomicU64,
     tcp_recoveries: AtomicU64,
     audio_packets: AtomicU64,
+    path2_packets: AtomicU64,
+    path2_bytes: AtomicU64,
+}
+
+/// What the second network path between the two hosts is like (`SEAM_INPUT_PATH2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SecondPath {
+    /// A cable: nothing is ever late.
+    Clean,
+    /// The same radio as the first path: it is away at the same moments. The honest case in
+    /// which a second address is not a second path.
+    Same,
+    /// Another radio with the same trouble at other times: the profile's clock runs 1.9 s
+    /// ahead, so its bad stretches overlap those of the first path only in part.
+    Shifted,
+    /// A mild Wi-Fi band next to the profile's link: 0-10 ms jitter and 0.5% loss.
+    W1,
+}
+
+impl SecondPath {
+    pub fn from_env() -> Result<Option<Self>> {
+        Ok(Some(match std::env::var("SEAM_INPUT_PATH2").as_deref() {
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Ok("clean") => Self::Clean,
+            Ok("same") => Self::Same,
+            Ok("shifted") => Self::Shifted,
+            Ok("w1") => Self::W1,
+            _ => anyhow::bail!("SEAM_INPUT_PATH2 must be clean, same, shifted or w1"),
+        }))
+    }
+
+    /// When a datagram handed to this path at `now` arrives, and whether it is lost.
+    fn delivery(
+        self,
+        first: NetworkProfile,
+        start: Instant,
+        now: Instant,
+        ordinal: u64,
+        lane: u64,
+    ) -> (Instant, bool) {
+        match self {
+            Self::Clean => (now, false),
+            Self::W1 => NetworkProfile::W1.delivery(start, now, ordinal, lane + 8),
+            Self::Same if first.weak() => first.delivery(start, now, ordinal, lane),
+            Self::Shifted if first.weak() => {
+                let ahead = Duration::from_millis(1_900);
+                let clock = start.checked_sub(ahead).unwrap_or(start);
+                first.delivery(clock, now, ordinal, lane + 8)
+            }
+            Self::Same | Self::Shifted => (resume_at(start, now), false),
+        }
+    }
 }
 
 struct Link {
     profile: NetworkProfile,
+    second_path: Option<SecondPath>,
+    owner_udp: SocketAddr,
     model: bool,
     #[cfg(windows)]
     sockets: Mutex<Option<std::net::TcpStream>>,
@@ -66,6 +121,7 @@ pub(super) struct Report {
     capture_rate_hz: f64,
     unrepaired_tail: usize,
     latency_us: LatencySummary,
+    latency_p95_us: u64,
     /// Time spent waiting for a shared power-save stall to end.
     radio_wait_us: LatencySummary,
     /// For each modeled radio stall containing a capture, time from reopening
@@ -92,6 +148,11 @@ pub(super) struct Report {
     tcp_bytes: u64,
     tcp_recoveries: u64,
     payload_kib_per_s: f64,
+    /// The multipath prototype: the kind of second path and what crossed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    second_path: Option<SecondPath>,
+    path2_packets: u64,
+    path2_bytes: u64,
 }
 
 impl std::fmt::Display for Report {
@@ -106,6 +167,9 @@ impl std::fmt::Display for Report {
         }
         if self.audio_udp_packets > 0 {
             write!(f, "; audio {} packets, {} frames played", self.audio_udp_packets, self.audio_frames_played)?;
+        }
+        if let Some(kind) = self.second_path {
+            write!(f, "; second path {kind:?}: {} packets, {} bytes", self.path2_packets, self.path2_bytes)?;
         }
         Ok(())
     }
@@ -259,6 +323,12 @@ impl Drop for AudioStream {
     }
 }
 
+/// The `awdl` profiles: a session from 0.3 s to 2.4 s of every scenario (a real one lasts 11 to
+/// 99 s), calm before and after. `awdl-long` adds the rare long absences in the cycles that
+/// start at 1.34 s and 1.86 s (420 ms and 300 ms). Microseconds since the scenario started.
+const AWDL_SESSION_US: std::ops::Range<u64> = 300_000..2_400_000;
+const AWDL_LONG_US: std::ops::Range<u64> = 1_340_000..2_380_000;
+
 // Both lanes stop for the same two 100 ms windows in every scenario. A slower source
 // must not encounter an extra outage simply because its last few captures arrive late.
 fn resume_at(start: Instant, at: Instant) -> Instant {
@@ -277,13 +347,15 @@ fn resume_at(start: Instant, at: Instant) -> Instant {
 
 impl NetworkProfile {
     fn weak(self) -> bool {
-        matches!(self, Self::W1 | Self::W2 | Self::W3 | Self::Scan | Self::Bursts)
+        matches!(self, Self::W1 | Self::W2 | Self::W3 | Self::Scan | Self::Bursts | Self::Awdl | Self::AwdlLong)
     }
 
     fn radio_ready(self, start: Instant, at: Instant) -> Instant {
         match self {
             Self::Clean | Self::W1 | Self::W3 => at,
             Self::Bursts => burst_ready(start, at),
+            Self::Awdl => awdl_ready(start, at, &AWDL_SESSION_US, &(0..0)),
+            Self::AwdlLong => awdl_ready(start, at, &AWDL_SESSION_US, &AWDL_LONG_US),
             Self::Scan => {
                 let elapsed = at.duration_since(start).as_micros() as u64;
                 let phase = elapsed % 1_000_000;
@@ -307,7 +379,7 @@ impl NetworkProfile {
         let (delay_us, lost) = match self {
             Self::W1 => ((random >> 16) % 10_001, random % 1000 < 5),
             // A 4 ms round trip and no loss: the radio holds packets, it does not drop them.
-            Self::Bursts => (2_000, false),
+            Self::Bursts | Self::Awdl | Self::AwdlLong => (2_000, false),
             Self::W2 | Self::Scan => {
                 let burst = (now - start).as_millis() % 400 < 100;
                 (
@@ -544,11 +616,55 @@ async fn udp(socket: UdpSocket, owner: SocketAddr, link: Arc<Link>) -> std::io::
     }
 }
 
+/// The second path: datagrams between the two hosts' own UDP sockets, shaped by its kind.
+async fn udp_second_path(socket: UdpSocket, kind: SecondPath, link: Arc<Link>) -> std::io::Result<()> {
+    let mut pending = BinaryHeap::new();
+    let mut queued = 0u64;
+    let mut buf = [0; 2048];
+    // One count per direction, restarted with every scenario like the first path's.
+    let mut index = [0u64; 2];
+    let mut epoch = *link.start.lock().expect("relay clock");
+    loop {
+        let due = pending.peek().map(|Reverse((at, _, _, _))| *at);
+        tokio::select! {
+            biased;
+            _ = async { if let Some(at) = due { sleep_until(at).await; } }, if due.is_some() => {
+                let Reverse((_, _, dst, bytes)): Reverse<(_, u64, SocketAddr, Vec<u8>)> = pending.pop().unwrap();
+                socket.send_to(&bytes, dst).await?;
+            }
+            result = socket.recv_from(&mut buf) => {
+                let (len, src) = result?;
+                let Some(joiner) = *link.joiner.lock().expect("relay endpoint") else { continue };
+                let (dst, direction) = if src == joiner { (link.owner_udp, 0) }
+                    else if src == link.owner_udp { (joiner, 1) }
+                    else { continue };
+                let start = *link.start.lock().expect("relay clock");
+                if start != epoch { index = [0; 2]; epoch = start; }
+                index[direction] += 1;
+                link.traffic.path2_packets.fetch_add(1, Ordering::Relaxed);
+                link.traffic.path2_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                let now = Instant::now();
+                // Lanes 0 and 2 are the first path's forward motion and reverse traffic.
+                let (arrival, lost) =
+                    kind.delivery(link.profile, start, now, index[direction], direction as u64 * 2);
+                if lost { continue; }
+                if arrival <= Instant::now() && pending.is_empty() {
+                    socket.send_to(&buf[..len], dst).await?;
+                } else {
+                    queued += 1;
+                    pending.push(Reverse((tokio::time::Instant::from(arrival), queued, dst, buf[..len].to_vec())));
+                }
+            }
+        }
+    }
+}
+
 impl Relay {
     pub fn start(
         owner: SocketAddr,
         owner_udp: SocketAddr,
         profile: NetworkProfile,
+        second_path: Option<(std::net::UdpSocket, SecondPath)>,
     ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -573,6 +689,8 @@ impl Relay {
         );
         let link = Arc::new(Link {
             profile,
+            second_path: second_path.as_ref().map(|(_, kind)| *kind),
+            owner_udp,
             model,
             #[cfg(windows)]
             sockets: Mutex::new(None),
@@ -583,6 +701,13 @@ impl Relay {
         });
         runtime.spawn(tcp(listener, owner, link.clone()));
         runtime.spawn(udp(socket, owner_udp, link.clone()));
+        if let Some((socket, kind)) = second_path {
+            socket.set_nonblocking(true)?;
+            let link = link.clone();
+            runtime.spawn(async move {
+                udp_second_path(UdpSocket::from_std(socket)?, kind, link).await
+            });
+        }
         Ok(Self {
             addr,
             link,
@@ -673,6 +798,8 @@ impl Relay {
                 &traffic.tcp_recoveries,
                 &traffic.copies,
                 &traffic.audio_packets,
+                &traffic.path2_packets,
+                &traffic.path2_bytes,
             ];
             let before = counters.map(|c| c.load(Ordering::Relaxed));
             if let Some(audio) = audio {
@@ -709,7 +836,7 @@ impl Relay {
             #[cfg(windows)]
             let segments = shim.as_ref().map(|shim| shim.report()).transpose()?;
             let elapsed = start.elapsed();
-            let [udp_packets, udp_bytes, udp_drops, tcp_bytes, tcp_recoveries, udp_input_copies, audio_udp_packets] =
+            let [udp_packets, udp_bytes, udp_drops, tcp_bytes, tcp_recoveries, udp_input_copies, audio_udp_packets, path2_packets, path2_bytes] =
                 std::array::from_fn(|i| counters[i].load(Ordering::Relaxed) - before[i]);
             let audio_frames_played = audio.map_or(0, |a| loud_frames(&a.sink));
             ensure!(
@@ -821,6 +948,11 @@ impl Relay {
                     / (capture[count - 1].1 - capture[0].1).as_secs_f64(),
                 unrepaired_tail,
                 latency_us: LatencySummary::from_samples(&total),
+                latency_p95_us: {
+                    let mut sorted = total.clone();
+                    sorted.sort_unstable();
+                    sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)]
+                },
                 radio_wait_us: LatencySummary::from_samples(&radio_wait),
                 ordered_udp_race_us,
                 injection_gap_us: LatencySummary::from_samples(&gaps),
@@ -840,7 +972,12 @@ impl Relay {
                 udp_drops,
                 tcp_bytes,
                 tcp_recoveries,
-                payload_kib_per_s: (udp_bytes + tcp_bytes) as f64 / 1024.0 / elapsed.as_secs_f64(),
+                payload_kib_per_s: (udp_bytes + tcp_bytes + path2_bytes) as f64
+                    / 1024.0
+                    / elapsed.as_secs_f64(),
+                second_path: self.link.second_path,
+                path2_packets,
+                path2_bytes,
             });
             if unrepaired_tail > 0 {
                 // A reliable event carries the current motion checkpoint. Settle it outside the next trace.
@@ -921,6 +1058,51 @@ mod tests {
         assert!((1_100..=1_300).contains(&open), "{open}");
         assert_eq!((longest, long_holds), (250, 1));
         let (due, lost) = NetworkProfile::Bursts.delivery(start, start, 1, 0);
+        assert_eq!((due - start, lost), (Duration::from_millis(2), false));
+    }
+
+    #[test]
+    fn awdl_leaves_twice_per_cycle_inside_a_session_and_is_calm_outside() {
+        let start = Instant::now();
+        let ready = |ms: u64| {
+            let at = start + Duration::from_millis(ms);
+            (NetworkProfile::Awdl.radio_ready(start, at) - start).as_millis() as u64
+        };
+        // Calm, the first absence (80 ms), open, the second one half a cycle later (65 ms).
+        assert_eq!([ready(0), ready(299), ready(300), ready(379), ready(380)], [0, 299, 380, 380, 380]);
+        assert_eq!([ready(559), ready(560), ready(624), ready(625)], [559, 625, 625, 625]);
+        // The session ends at 2.4 s; the rest of the scenario is calm.
+        assert_eq!([ready(2_400), ready(2_900), ready(5_000)], [2_400, 2_900, 5_000]);
+        let (mut holds, mut longest, mut open) = (0, 0, 0);
+        for ms in 300..2_400 {
+            let wait = ready(ms) - ms;
+            open += u64::from(wait == 0);
+            longest = longest.max(wait);
+            holds += u64::from(wait > 0 && ready(ms - 1) == ms - 1);
+        }
+        // About four absences a second, of 60 to 100 ms; the radio is there 7 ms in 10.
+        assert_eq!((holds, longest), (9, 100));
+        assert!((1_400..=1_500).contains(&open), "{open}");
+        let (due, lost) = NetworkProfile::Awdl.delivery(start, start, 1, 0);
+        assert_eq!((due - start, lost), (Duration::from_millis(2), false));
+    }
+
+    #[test]
+    fn awdl_long_is_the_same_session_with_two_long_absences() {
+        let start = Instant::now();
+        let ready = |profile: NetworkProfile, ms: u64| {
+            let at = start + Duration::from_millis(ms);
+            (profile.radio_ready(start, at) - start).as_millis() as u64
+        };
+        // Identical to `awdl` until the long stretch starts, and calm after the session.
+        for ms in (0..1_340).chain(2_380..5_000) {
+            assert_eq!(ready(NetworkProfile::AwdlLong, ms), ready(NetworkProfile::Awdl, ms), "{ms}");
+        }
+        // One absence of 420 ms, then one of 300 ms, each at the start of its cycle.
+        let long = |ms| ready(NetworkProfile::AwdlLong, ms);
+        assert_eq!([long(1_340), long(1_759), long(1_760), long(1_859)], [1_760, 1_760, 1_760, 1_859]);
+        assert_eq!([long(1_860), long(2_159), long(2_160), long(2_379)], [2_160, 2_160, 2_160, 2_379]);
+        let (due, lost) = NetworkProfile::AwdlLong.delivery(start, start, 1, 0);
         assert_eq!((due - start, lost), (Duration::from_millis(2), false));
     }
 

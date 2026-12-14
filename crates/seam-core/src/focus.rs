@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use seam_proto::keymap::{self, hid, remap_modifier};
 use seam_proto::{
-    Button, FocusState, HostId, Layout, Message, ModifierLayout, MomentumPhase, Motion, Os,
+    Button, FocusState, HostId, Layout, Message, ModifierLayout, MomentumPhase, Motion, Os, Platform,
     ScrollEvent,
 };
 
@@ -10,6 +10,7 @@ use crate::layout::{
     check_local_exit_with_edge, resolve_exit_with_deadzone, Edge, Point, Target,
     DEFAULT_CORNER_DEADZONE,
 };
+use crate::hotkeys::{HotkeyAction, Hotkeys, MASK_KEY};
 
 /// Maximum number of hops an in-flight input message may be relayed between hosts during a
 /// focus transition (prevents any possibility of a relay loop).
@@ -55,6 +56,69 @@ pub const HANDOFF_CARRY_WINDOW_MS: u64 = 1000;
 /// kept. Motion travels over UDP and the grant that starts its epoch over TCP, so the first
 /// samples after a crossing can arrive before the grant.
 pub const EARLY_MOTION_WINDOW_MS: u64 = 500;
+
+/// How many of those samples are kept per peer, in order. When more arrive the oldest go: motion
+/// is cumulative, so no travel is lost, only the path the cursor took before the samples kept.
+pub const EARLY_MOTION_MAX_SAMPLES: usize = 256;
+
+/// "This host understands hand-off echoes" (0.8.6), sent once over TCP when a peer connects.
+///
+/// It travels as a `Motion` with sequence number zero, which every receiver since 0.2 ignores
+/// (`ReceiverTracker::apply_motion` never applies sequence zero), so older computers are not
+/// disturbed and simply never send one.
+pub fn handoff_echo_beacon() -> Motion {
+    Motion { epoch: 0, seq: 0, cum_dx: 1.0, cum_dy: 0.0 }
+}
+
+pub fn is_handoff_echo_beacon(motion: &Motion) -> bool {
+    motion.epoch == 0 && motion.seq == 0 && motion.cum_dx == 1.0 && motion.cum_dy == 0.0
+}
+
+/// Where a jump lands on a computer that says nothing better: the centre of its main display
+/// (its first display when none is marked as main).
+///
+/// The computer that jumps writes this point into the grant, so a 0.8.5 computer lands there.
+/// A newer one recognises the point ([`is_jump_entry`]) and uses the place where its cursor
+/// last was instead. An edge crossing never enters at the centre of a display, and a grant
+/// that answers `FocusTake` at that very point would put the cursor where it already is.
+pub fn jump_entry(host: HostId, displays: &[seam_proto::DisplayInfo]) -> Option<Target> {
+    let display = displays.iter().find(|d| d.primary).or_else(|| displays.first())?;
+    Some(Target {
+        host,
+        display_id: display.id,
+        x: f64::from(display.width / 2),
+        y: f64::from(display.height / 2),
+    })
+}
+
+/// Whether a grant's entry point is the one [`jump_entry`] gives for these displays.
+pub fn is_jump_entry(displays: &[seam_proto::DisplayInfo], display_id: u32, x: f64, y: f64) -> bool {
+    jump_entry(HostId::nil(), displays)
+        .is_some_and(|entry| entry.display_id == display_id && entry.x == x && entry.y == y)
+}
+
+/// "This computer really runs `platform`", for a platform that protocol 8 cannot name: a Linux
+/// computer says `Os::Windows` in every message, because a third `Os` value cannot be decoded
+/// by 0.8.0 to 0.8.5 (`seam-proto/tests/linux_identity.rs`). Sent once over TCP when a peer
+/// connects, in the same disguise as [`handoff_echo_beacon`]: a `Motion` with sequence number
+/// zero, which every receiver ignores. `cum_dx` 2 says "platform", `cum_dy` says which.
+///
+/// `None` for the platforms the wire names itself: they send nothing new.
+pub fn platform_beacon(platform: Platform) -> Option<Motion> {
+    match platform {
+        Platform::Linux => Some(Motion { epoch: 0, seq: 0, cum_dx: 2.0, cum_dy: 1.0 }),
+        Platform::Windows | Platform::MacOs => None,
+    }
+}
+
+/// The platform a [`platform_beacon`] announces. It decides what the interface shows and
+/// nothing else; an unknown code is not a beacon.
+pub fn platform_from_beacon(motion: &Motion) -> Option<Platform> {
+    if motion.epoch != 0 || motion.seq != 0 || motion.cum_dx != 2.0 {
+        return None;
+    }
+    (motion.cum_dy == 1.0).then_some(Platform::Linux)
+}
 
 /// The part of an injected move `(dx, dy)` that the outer `edge` cut off, given the cursor before
 /// (`start`) and after (`end`) the move as `(display_id, x, y)`. The focus host forwards it to the
@@ -214,6 +278,17 @@ impl HeldInputs {
 
     pub fn held_buttons(&self) -> &BTreeSet<Button> {
         &self.buttons
+    }
+
+    /// Release the keys the operating system repeats while they are down: everything but the
+    /// modifiers. Buttons and modifiers stay as they are.
+    pub fn drain_repeating_keys(&mut self) -> Vec<ReleaseEvent> {
+        let repeating: Vec<u16> =
+            self.keys.iter().copied().filter(|usage| !seam_proto::keymap::is_modifier(*usage)).collect();
+        for usage in &repeating {
+            self.keys.remove(usage);
+        }
+        repeating.into_iter().map(|usage| ReleaseEvent::KeyUp { usage }).collect()
     }
 
     /// Clear all held state and return deterministic release events (mouse buttons first, then keys).
@@ -382,6 +457,13 @@ pub struct FocusSession {
     reverse_lunge_guard: bool,
     // Who granted this host the cursor, for which epoch and when. See `accepts_handoff_motion`.
     granted_by: Option<(HostId, u64, u64)>,
+    // Hand-off echo (see `take_echoed_travel`): whether this host takes part, which peers said
+    // they do, and the motion stream this host was sending when it was last granted the cursor.
+    handoff_echo: bool,
+    echo_peers: BTreeSet<HostId>,
+    /// With the time of the grant: an echo is taken only for a short while after it.
+    left_stream: Option<(HostId, Motion, u64)>,
+    early_echo: Option<(HostId, Motion)>,
     // Per-epoch cumulative motion state while forwarding.
     motion_seq: u64,
     cum_dx: f64,
@@ -408,6 +490,100 @@ pub struct FocusSession {
     pending_local_events: Vec<PendingLocalEvent>,
     pending_local_keys: BTreeSet<u16>,
     pending_local_buttons: BTreeSet<Button>,
+    // Jump keys and "stay here".
+    /// `false` makes this host behave like 0.8.5: no hotkey, no pin, no note understood.
+    jump_stay: bool,
+    hotkeys: Hotkeys,
+    /// The settings page is recording a new combination: nothing fires until this time.
+    hotkeys_paused_until: Option<u64>,
+    hotkey_mask: bool,
+    /// Modifier keys that are down on this computer's keyboard, with the time of the press.
+    held_modifiers: BTreeMap<u16, u64>,
+    /// The hotkey the last key event completed, until the engine collects it.
+    fired_hotkey: Option<HotkeyAction>,
+    /// The user pinned the cursor to this computer. Only ever set while it is the focus host.
+    stay: bool,
+    /// A full-screen app is in front here and the user asked for the pin in that case.
+    auto_stay: bool,
+    /// The computer the cursor was on before the one it is on now.
+    back_host: Option<HostId>,
+    /// Peers that announced their pin state, which also says that they understand a request.
+    stay_peers: BTreeSet<HostId>,
+    /// The peer that last said it keeps the cursor, and whether by itself (full screen).
+    peer_stay: Option<(HostId, bool)>,
+}
+
+/// A hotkey's modifiers count as held for this long after their press. A key release that
+/// this computer never saw (it happened on the lock screen or a system prompt) would otherwise
+/// leave a modifier "down" for good, and plain typing would complete a hotkey.
+pub const HOTKEY_MODIFIER_FRESH_MS: u64 = 15_000;
+
+/// Why a jump was not made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpRefusal {
+    /// A mouse button of this computer is down: a jump would drop what is being dragged.
+    ButtonHeld,
+    /// The target is asleep, locked out, disconnected or not accepting input.
+    Unavailable,
+    /// This computer cannot capture its keyboard and mouse, so it could not follow the cursor.
+    NoCapture,
+}
+
+/// Whether edge crossings are off on a computer, and who turned them off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stay {
+    Off,
+    /// The user's pin.
+    On,
+    /// A full-screen app is in front and the user asked for the pin in that case.
+    Auto,
+}
+
+/// What a peer says about the pin without a wire message of its own: like
+/// [`handoff_echo_beacon`] these travel as a `Motion` with epoch and sequence number zero,
+/// which every receiver since 0.2 ignores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StayNote {
+    /// The sender's own state. Sent when a peer connects and whenever it changes, so it also
+    /// says "this computer understands a request".
+    State(Stay),
+    /// "Turn your pin on or off": from the computer whose keyboard drives the cursor there.
+    Request(bool),
+}
+
+const STAY_STATE_CODE: f64 = 4.0;
+const STAY_REQUEST_CODE: f64 = 5.0;
+
+impl StayNote {
+    pub fn into_motion(self) -> Motion {
+        let (cum_dx, cum_dy) = match self {
+            Self::State(Stay::Off) => (STAY_STATE_CODE, 0.0),
+            Self::State(Stay::On) => (STAY_STATE_CODE, 1.0),
+            Self::State(Stay::Auto) => (STAY_STATE_CODE, 2.0),
+            Self::Request(on) => (STAY_REQUEST_CODE, if on { 1.0 } else { 0.0 }),
+        };
+        Motion { epoch: 0, seq: 0, cum_dx, cum_dy }
+    }
+
+    pub fn read(motion: &Motion) -> Option<Self> {
+        if motion.epoch != 0 || motion.seq != 0 {
+            return None;
+        }
+        let value = motion.cum_dy;
+        if motion.cum_dx == STAY_STATE_CODE {
+            Some(Self::State(if value == 1.0 {
+                Stay::On
+            } else if value == 2.0 {
+                Stay::Auto
+            } else {
+                Stay::Off
+            }))
+        } else if motion.cum_dx == STAY_REQUEST_CODE {
+            Some(Self::Request(value == 1.0))
+        } else {
+            None
+        }
+    }
 }
 
 impl FocusSession {
@@ -432,6 +608,10 @@ impl FocusSession {
             own_crossing: None,
             reverse_lunge_guard: true,
             granted_by: None,
+            handoff_echo: true,
+            echo_peers: BTreeSet::new(),
+            left_stream: None,
+            early_echo: None,
             motion_seq: 0,
             cum_dx: 0.0,
             cum_dy: 0.0,
@@ -449,7 +629,42 @@ impl FocusSession {
             pending_local_events: Vec::new(),
             pending_local_keys: BTreeSet::new(),
             pending_local_buttons: BTreeSet::new(),
+            jump_stay: true,
+            hotkeys: Hotkeys::none(),
+            hotkeys_paused_until: None,
+            hotkey_mask: true,
+            held_modifiers: BTreeMap::new(),
+            fired_hotkey: None,
+            stay: false,
+            auto_stay: false,
+            back_host: None,
+            stay_peers: BTreeSet::new(),
+            peer_stay: None,
         }
+    }
+
+    /// Every change of the focus goes through here: it is where "the cursor left this
+    /// computer" is known, which ends a pin and names the computer to go back to.
+    fn set_focus(&mut self, focus: FocusState) {
+        if focus.host != self.focus.host {
+            self.back_host = Some(self.focus.host);
+            // The pin holds the cursor against the screen edges only. Whatever else takes the
+            // cursor away (a jump, the emergency release, sleep, a lost link, another
+            // computer's own devices) also ends the pin, so it can never strand anybody.
+            self.stay = false;
+            if self.peer_stay.is_some_and(|(peer, _)| peer != focus.host) {
+                self.peer_stay = None;
+            }
+        }
+        self.focus = focus;
+    }
+
+    fn forget_jump_stay(&mut self) {
+        self.stay = false;
+        self.back_host = None;
+        self.stay_peers.clear();
+        self.peer_stay = None;
+        self.fired_hotkey = None;
     }
 
     #[inline]
@@ -513,7 +728,7 @@ impl FocusSession {
         self.emergency_released = false;
         self.independent = false;
         if !self.is_focus() || self.focus.epoch == 0 {
-            self.focus = FocusState::new(self.local_host, self.next_epoch());
+            self.set_focus(FocusState::new(self.local_host, self.next_epoch()));
             self.last_granted_epoch = self.focus.epoch;
             self.entry_guard = None;
             self.reset_forwarding_ephemeral();
@@ -571,6 +786,8 @@ impl FocusSession {
         let mut actions = self.release_held_on_focus_change();
         self.reset_forwarding_ephemeral();
         self.observed_modifiers.clear();
+        self.held_modifiers.clear();
+        self.stay = false;
         self.entry_guard = None;
         self.independent = true;
         self.grabbed = false;
@@ -581,6 +798,7 @@ impl FocusSession {
     /// A resume may arrive with no preceding suspend. Preserve keys already
     /// held locally and make repeated wake notifications idempotent.
     pub fn keep_input_local(&mut self) -> Vec<FocusAction> {
+        self.stay = false;
         if self.local_pointer() {
             self.independent = true;
             Vec::new()
@@ -593,6 +811,7 @@ impl FocusSession {
     pub fn resume_input(&mut self) {
         self.released_keys_awaiting_up.clear();
         self.released_buttons_awaiting_up.clear();
+        self.held_modifiers.clear();
     }
 
     /// Highest epoch locally known (focus epoch or observed sleep fence).
@@ -629,7 +848,7 @@ impl FocusSession {
         self.independent |= owner == self.local_host;
         self.reset_forwarding_ephemeral();
         self.entry_guard = None;
-        self.focus = FocusState::new(owner, self.next_epoch());
+        self.set_focus(FocusState::new(owner, self.next_epoch()));
         self.last_granted_epoch = self.focus.epoch;
         self.grabbed = !self.local_pointer() && self.capture_active;
         actions.push(FocusAction::SetGrab(self.grabbed));
@@ -671,6 +890,8 @@ impl FocusSession {
         }
         self.capture_active = active;
         if !active {
+            self.stay = false;
+            self.held_modifiers.clear();
             let mut actions = self.release_forwarded(true);
             self.local_held = HeldInputs::new();
             self.released_keys_awaiting_up.clear();
@@ -725,6 +946,96 @@ impl FocusSession {
                     && epoch == self.focus.epoch
                     && now_ms.saturating_sub(at_ms) <= 2 * HANDOFF_CARRY_WINDOW_MS
             })
+    }
+
+    /// Turn the hand-off echo off: this host then behaves like 0.8.5 towards every peer.
+    pub fn set_handoff_echo(&mut self, on: bool) {
+        self.handoff_echo = on;
+        if !on {
+            self.echo_peers.clear();
+            self.left_stream = None;
+            self.early_echo = None;
+        }
+    }
+
+    pub fn handoff_echo(&self) -> bool {
+        self.handoff_echo
+    }
+
+    /// `peer` announced that it understands hand-off echoes ([`handoff_echo_beacon`]).
+    pub fn note_echo_peer(&mut self, peer: HostId) {
+        if self.handoff_echo && peer != self.local_host {
+            self.echo_peers.insert(peer);
+        }
+    }
+
+    /// The link to `peer` went away: its next connection announces itself again.
+    pub fn forget_echo_peer(&mut self, peer: HostId) {
+        self.echo_peers.remove(&peer);
+    }
+
+    /// Whether a cursor that `mover`'s motion has just pushed home to `mover` is handed over
+    /// with an echo instead of carrying `mover`'s late motion back to it.
+    pub fn echoes_handoff_to(&self, mover: HostId) -> bool {
+        self.handoff_echo && self.echo_peers.contains(&mover)
+    }
+
+    /// An echo that reached this host before the grant it belongs to (the two can travel
+    /// apart, as motion and grants do). Only the focus host of the current epoch can be the
+    /// sender, and it never sends motion of its own for that epoch. Returns whether it was
+    /// kept; collect it with [`Self::take_early_echo`] once the grant has been applied.
+    pub fn hold_early_echo(&mut self, from: HostId, echo: Motion) -> bool {
+        let early = self.handoff_echo
+            && !self.is_focus()
+            && from == self.focus.host
+            && echo.epoch == self.focus.epoch
+            && echo.seq > 0;
+        if early {
+            self.early_echo = Some((from, echo));
+        }
+        early
+    }
+
+    pub fn take_early_echo(&mut self) -> Option<(HostId, Motion)> {
+        self.early_echo.take()
+    }
+
+    /// The host that has just granted this one the cursor says how much of this host's motion
+    /// stream for the old epoch it applied (`echo`: the stream's epoch, the last sequence number
+    /// and the cumulative motion applied). Everything this host sent beyond that was still on
+    /// its way when the cursor left, and the other host will not send it back: it is returned
+    /// here, once, for this host to apply to the cursor itself.
+    ///
+    /// Without the echo that travel went to the other computer and back before it moved the
+    /// cursor, so the cursor came home a round trip behind the hand that drives it.
+    ///
+    /// An echo is taken only within the time in which the granting host may return travel at
+    /// all ([`Self::accepts_handoff_motion`]). The amount it names is the peer's word, so a
+    /// later one would let that peer move this host's cursor once, by any amount, long after
+    /// it gave the cursor away (SEAM-09-06).
+    pub fn take_echoed_travel(
+        &mut self,
+        from: HostId,
+        echo: Motion,
+        now_ms: u64,
+    ) -> Option<(f64, f64)> {
+        let (to, sent, granted_ms) = self.left_stream?;
+        if now_ms.saturating_sub(granted_ms) > 2 * HANDOFF_CARRY_WINDOW_MS {
+            self.left_stream = None;
+            return None;
+        }
+        if !self.handoff_echo
+            || to != from
+            || sent.epoch != echo.epoch
+            || echo.seq > sent.seq
+            || !echo.cum_dx.is_finite()
+            || !echo.cum_dy.is_finite()
+        {
+            return None;
+        }
+        self.left_stream = None;
+        let (dx, dy) = (sent.cum_dx - echo.cum_dx, sent.cum_dy - echo.cum_dy);
+        (dx != 0.0 || dy != 0.0).then_some((dx, dy))
     }
 
     #[inline]
@@ -787,6 +1098,7 @@ impl FocusSession {
     /// peers (epoch 0) yield immediately upon connecting.
     pub fn enter_space_as_creator(&mut self) -> Vec<FocusAction> {
         self.sleep_epoch_floor = 0;
+        self.forget_jump_stay();
         self.independent = false;
         self.emergency_released = false;
         let mut actions = self.release_forwarded(true);
@@ -794,7 +1106,7 @@ impl FocusSession {
         self.released_buttons_awaiting_up.clear();
         self.reset_forwarding_ephemeral();
         self.entry_guard = None;
-        self.focus = FocusState::new(self.local_host, 1);
+        self.set_focus(FocusState::new(self.local_host, 1));
         self.last_granted_epoch = 1;
         if self.grabbed {
             self.grabbed = false;
@@ -807,6 +1119,7 @@ impl FocusSession {
     /// mode only after receiving the Space's current `Focus`.
     pub fn enter_space_as_joiner(&mut self) -> Vec<FocusAction> {
         self.sleep_epoch_floor = 0;
+        self.forget_jump_stay();
         self.independent = false;
         self.emergency_released = false;
         let mut actions = self.release_forwarded(true);
@@ -814,7 +1127,7 @@ impl FocusSession {
         self.released_buttons_awaiting_up.clear();
         self.reset_forwarding_ephemeral();
         self.entry_guard = None;
-        self.focus = FocusState::new(self.local_host, 0);
+        self.set_focus(FocusState::new(self.local_host, 0));
         self.last_granted_epoch = 0;
         if self.grabbed {
             self.grabbed = false;
@@ -826,6 +1139,7 @@ impl FocusSession {
     /// Reset to standalone local mode when leaving a Space or shutting down.
     pub fn leave_space(&mut self) -> Vec<FocusAction> {
         self.sleep_epoch_floor = 0;
+        self.forget_jump_stay();
         self.independent = false;
         self.emergency_released = false;
         let mut actions = self.release_forwarded(true);
@@ -835,7 +1149,7 @@ impl FocusSession {
         self.released_buttons_awaiting_up.clear();
         self.reset_forwarding_ephemeral();
         self.entry_guard = None;
-        self.focus = FocusState::new(self.local_host, 0);
+        self.set_focus(FocusState::new(self.local_host, 0));
         self.last_granted_epoch = 0;
         if self.grabbed {
             self.grabbed = false;
@@ -915,6 +1229,10 @@ impl FocusSession {
                 return (false, Vec::new());
             };
             if target.host == self.local_host || !is_peer_online(target.host) {
+                return (false, Vec::new());
+            }
+            if self.stay() != Stay::Off {
+                // Pinned: the edge is a wall, as on a computer that is in no Space.
                 return (false, Vec::new());
             }
             if let Some(guard) = self.entry_guard {
@@ -1060,11 +1378,17 @@ impl FocusSession {
     /// move beyond the edge. Sent over TCP so that it arrives after the grant and is not lost.
     ///
     /// Obeys the same rule as this host's own devices: nothing is sent unless they may act there.
-    /// One exception: travel is always returned to the computer that made it, so a cursor going
-    /// home to its driver keeps its travel in separate-device mode too.
+    /// Two exceptions keep travel whole in separate-device mode too: travel is always returned
+    /// to the computer that made it (a cursor going home to its driver), and travel made by the
+    /// driver of the cursor follows the cursor on to the next computer. In both cases the
+    /// device that moved is the one that is allowed to; this host only passes it on, and the
+    /// new focus host accepts it from the host that granted it the cursor
+    /// ([`Self::accepts_handoff_motion`]).
     pub fn carry_handoff_motion(&mut self, from: HostId, dx: f64, dy: f64) -> Vec<FocusAction> {
         if self.is_focus()
-            || !(self.should_forward_while_grabbed() || from == self.focus.host)
+            || !(self.should_forward_while_grabbed()
+                || from == self.focus.host
+                || from == self.focus.driver)
             || !dx.is_finite()
             || !dy.is_finite()
             || (dx == 0.0 && dy == 0.0)
@@ -1317,6 +1641,13 @@ impl FocusSession {
                 self.observed_modifiers.remove(&usage);
             }
         }
+        if keymap::is_modifier(usage) {
+            if down {
+                self.held_modifiers.insert(usage, now_ms);
+            } else {
+                self.held_modifiers.remove(&usage);
+            }
+        }
 
         // Engine-level emergency hotkey detection (`Ctrl+Alt+Shift+Esc`): works in every state,
         // repeatedly, unconditionally releasing local devices and blocking remote re-grab.
@@ -1366,6 +1697,15 @@ impl FocusSession {
         // focus host when focus moved away, so it is never delivered twice or onto the new host.
         if self.released_keys_awaiting_up.contains(&usage) {
             return (true, Vec::new());
+        }
+
+        // One of Seam's own hotkeys. Its key is swallowed here, on the computer whose
+        // keyboard was pressed, together with its repeats and its release, so it is typed
+        // nowhere. The engine collects the action with `take_fired_hotkey`.
+        if let Some(action) = self.hotkey_pressed(usage, now_ms) {
+            self.released_keys_awaiting_up.insert(usage);
+            self.fired_hotkey = Some(action);
+            return (true, self.mask_hotkey(&peer_os));
         }
 
         if self.local_pointer() {
@@ -1632,12 +1972,14 @@ impl FocusSession {
     /// and broadcasts `Focus`.
     pub fn on_emergency_release(&mut self) -> Vec<FocusAction> {
         self.observed_modifiers.clear();
+        // The edges work again after the emergency release, whoever pinned the cursor.
+        self.stay = false;
         let mut actions = self.release_forwarded(true);
         self.reset_forwarding_ephemeral();
         self.entry_guard = None;
 
         let new_epoch = self.next_epoch();
-        self.focus = FocusState::new(self.local_host, new_epoch);
+        self.set_focus(FocusState::new(self.local_host, new_epoch));
         self.last_granted_epoch = new_epoch;
         self.independent = true;
         self.emergency_released = true;
@@ -1699,7 +2041,7 @@ impl FocusSession {
         F: Fn(HostId) -> bool,
     {
         self.set_last_local_cursor(display_id, x, y);
-        if !self.is_focus() || self.emergency_released {
+        if !self.is_focus() || self.emergency_released || self.stay() != Stay::Off {
             return Vec::new();
         }
 
@@ -1776,7 +2118,20 @@ impl FocusSession {
             self.release_held_on_focus_change()
         };
 
-        self.focus = focus;
+        // What this host was sending to the focus host until now: the grant may be followed by
+        // an echo that says how much of it arrived (see `take_echoed_travel`).
+        let sending = self.handoff_echo && !self.is_focus() && self.motion_seq > 0;
+        self.left_stream = sending.then_some((
+            self.focus.host,
+            Motion {
+                epoch: self.focus.epoch,
+                seq: self.motion_seq,
+                cum_dx: self.cum_dx,
+                cum_dy: self.cum_dy,
+            },
+            now_ms,
+        ));
+        self.set_focus(focus);
         self.last_granted_epoch = epoch;
         self.grabbed = false;
         self.motion_seq = 0;
@@ -1847,7 +2202,7 @@ impl FocusSession {
 
         self.released_keys_awaiting_up.append(&mut self.pending_local_keys);
         self.released_buttons_awaiting_up.append(&mut self.pending_local_buttons);
-        self.focus = incoming;
+        self.set_focus(incoming);
         self.entry_guard = None;
         self.reset_forwarding_ephemeral();
 
@@ -1940,6 +2295,7 @@ impl FocusSession {
     /// of itself (ungrabbing locally) and broadcasts `Focus` at `epoch + 1` so surviving hosts
     /// converge deterministically via `(epoch, host)` tie-breaking.
     pub fn on_peer_disconnected(&mut self, peer: HostId) -> Vec<FocusAction> {
+        self.forget_stay_peer(peer);
         self.forwarded_keys.retain(|usage, (host, _)| {
             if *host == peer {
                 self.released_keys_awaiting_up.insert(*usage);
@@ -1958,7 +2314,7 @@ impl FocusSession {
         }
 
         let new_epoch = self.next_epoch();
-        self.focus = FocusState::new(self.local_host, new_epoch);
+        self.set_focus(FocusState::new(self.local_host, new_epoch));
         self.last_granted_epoch = new_epoch;
         self.grabbed = false;
         self.entry_guard = None;
@@ -2010,6 +2366,307 @@ impl FocusSession {
         self.grant_focus_to(target, self.focus.driver)
     }
 
+    // ---- Jump keys and "stay here" ----
+
+    /// `false` makes this host behave like 0.8.5 for both features.
+    pub fn set_jump_stay(&mut self, on: bool) {
+        self.jump_stay = on;
+        if !on {
+            self.forget_jump_stay();
+            self.auto_stay = false;
+        }
+    }
+
+    pub fn jump_stay_enabled(&self) -> bool {
+        self.jump_stay
+    }
+
+    /// This computer's keyboard and mouse drive the cursor on another computer right now.
+    pub fn drives_focus(&self) -> bool {
+        !self.is_focus() && self.grabbed && self.should_forward_while_grabbed()
+    }
+
+    pub fn set_hotkeys(&mut self, hotkeys: Hotkeys) {
+        self.hotkeys = hotkeys.tidy();
+    }
+
+    /// While the settings page records a new combination no hotkey fires: the page must see
+    /// the keys, also the ones that are hotkeys now. The pause ends by itself at `until_ms`,
+    /// so a page that never reports back cannot switch the hotkeys off for good.
+    pub fn pause_hotkeys(&mut self, until_ms: Option<u64>) {
+        self.hotkeys_paused_until = until_ms;
+    }
+
+    /// Tests and `SEAM_HOTKEY_MASK=off`: never press [`MASK_KEY`].
+    pub fn set_hotkey_mask(&mut self, on: bool) {
+        self.hotkey_mask = on;
+    }
+
+    /// The hotkey the last key event completed. The caller acts on it at once.
+    pub fn take_fired_hotkey(&mut self) -> Option<HotkeyAction> {
+        self.fired_hotkey.take()
+    }
+
+    fn hotkey_pressed(&mut self, usage: u16, now_ms: u64) -> Option<HotkeyAction> {
+        if !self.jump_stay || keymap::is_modifier(usage) {
+            return None;
+        }
+        if self.hotkeys_paused_until.is_some_and(|until_ms| now_ms < until_ms) {
+            return None;
+        }
+        self.hotkeys_paused_until = None;
+        // A key that was already down when the modifiers joined it is typing, not a hotkey.
+        if self.local_held.held_keys().contains(&usage)
+            || self.forwarded_keys.contains_key(&usage)
+            || self.pending_local_keys.contains(&usage)
+        {
+            return None;
+        }
+        self.held_modifiers
+            .retain(|_, pressed_ms| now_ms.saturating_sub(*pressed_ms) <= HOTKEY_MODIFIER_FRESH_MS);
+        let action = self.hotkeys.action_for(self.held_modifiers.keys(), usage, self.local_os)?;
+        // Held for a row of hotkeys: they stay fresh while they are being used.
+        for pressed_ms in self.held_modifiers.values_mut() {
+            *pressed_ms = now_ms;
+        }
+        Some(action)
+    }
+
+    /// Press and release [`MASK_KEY`] on every Windows computer that holds this hotkey's
+    /// modifiers: this one when its keyboard types here, and each computer they were forwarded
+    /// to. Otherwise their release, with the hotkey's key swallowed, looks to Windows like
+    /// modifiers pressed alone. Sent as an ordinary key, so an older computer handles it too.
+    fn mask_hotkey<F>(&mut self, peer_os: &F) -> Vec<FocusAction>
+    where
+        F: Fn(HostId) -> Option<Os>,
+    {
+        let mut actions = Vec::new();
+        if !self.hotkey_mask || self.held_modifiers.is_empty() {
+            return actions;
+        }
+        if self.local_pointer() {
+            if self.local_os == Os::Windows {
+                for down in [true, false] {
+                    actions.push(FocusAction::ReplayLocal(PendingLocalEvent::Key { usage: MASK_KEY, down }));
+                }
+            }
+            return actions;
+        }
+        let holders: BTreeSet<HostId> = self
+            .forwarded_keys
+            .iter()
+            .filter(|(usage, _)| keymap::is_modifier(**usage))
+            .map(|(_, (host, _))| *host)
+            .collect();
+        for host in holders {
+            if peer_os(host) != Some(Os::Windows) {
+                continue;
+            }
+            let (epoch, motion_seq, cum_dx, cum_dy) = self.motion_sync_for(host);
+            for down in [true, false] {
+                actions.push(FocusAction::SendTcp {
+                    to: host,
+                    message: Message::Key { epoch, motion_seq, cum_dx, cum_dy, usage: MASK_KEY, down, hops: 0 },
+                });
+            }
+        }
+        actions
+    }
+
+    /// The computer the cursor was on before the one it is on now.
+    pub fn back_host(&self) -> Option<HostId> {
+        self.back_host
+    }
+
+    /// Take the cursor to `target` at once, wherever it is now, with this computer's keyboard
+    /// and mouse following it: what an edge crossing does, without the edge.
+    ///
+    /// This computer issues the grant itself, also when the cursor is on another computer: its
+    /// keyboard is the one that was pressed, and `FocusGrant` and `Focus` are all that the
+    /// others need, 0.8.5 included. Two computers that move the cursor in the same instant are
+    /// settled like any two focus changes, by epoch and then host ID.
+    ///
+    /// `target` names where the cursor lands. For this computer that is the place to put it
+    /// back; for another one see [`is_jump_entry`]. Going to the computer the cursor is on
+    /// changes nothing.
+    pub fn jump_to<F>(&mut self, target: Target, is_available: F) -> Result<Vec<FocusAction>, JumpRefusal>
+    where
+        F: Fn(HostId) -> bool,
+    {
+        let home = target.host == self.local_host;
+        if target.host == self.focus.host
+            && (self.is_focus() || (self.grabbed && self.should_forward_while_grabbed()))
+        {
+            return Ok(Vec::new());
+        }
+        // A jump in the middle of a drag would let go of the button where the cursor happens
+        // to be, on the strength of a key press. Refused: nothing is dropped anywhere. A button
+        // that a border crossing has already let go of counts while the finger is still on it,
+        // so the rule is one the user can see: no jump with a mouse button down.
+        if !self.forwarded_buttons.is_empty()
+            || !self.local_held.held_buttons().is_empty()
+            || !self.pending_local_buttons.is_empty()
+            || !self.released_buttons_awaiting_up.is_empty()
+        {
+            return Err(JumpRefusal::ButtonHeld);
+        }
+        if !home {
+            if !self.capture_active {
+                return Err(JumpRefusal::NoCapture);
+            }
+            if !is_available(target.host) {
+                return Err(JumpRefusal::Unavailable);
+            }
+        }
+
+        let had_pointer = self.local_pointer();
+        // Keys that are down stay with the computer they were pressed for and are released
+        // there; their physical release is swallowed later. That includes the hotkey's own
+        // modifiers, so the new computer never sees them. A computer that kept its devices
+        // home and now only claims the cursor keeps its keys.
+        let mut actions = if home && had_pointer {
+            Vec::new()
+        } else {
+            self.release_held_on_focus_change()
+        };
+        self.released_keys_awaiting_up.append(&mut self.pending_local_keys);
+        self.released_buttons_awaiting_up.append(&mut self.pending_local_buttons);
+        self.independent = false;
+        self.emergency_released = false;
+        let epoch = self.next_epoch();
+        self.entry_guard = None;
+        self.granted_by = None;
+        self.own_crossing = None;
+        self.left_stream = None;
+        self.early_echo = None;
+        self.reset_forwarding_ephemeral();
+
+        if home {
+            self.set_focus(FocusState::new(self.local_host, epoch));
+            self.last_granted_epoch = epoch;
+            self.grabbed = false;
+            actions.push(FocusAction::SetGrab(false));
+            if !had_pointer {
+                self.last_local_cursor = (target.display_id, target.x, target.y);
+                actions.push(FocusAction::WarpLocal {
+                    display_id: target.display_id,
+                    x: target.x,
+                    y: target.y,
+                });
+            }
+            actions.push(FocusAction::BroadcastTcp {
+                except: None,
+                message: Message::Focus { driver: self.local_host, host: self.local_host, epoch },
+            });
+            return Ok(actions);
+        }
+
+        self.set_focus(FocusState { host: target.host, epoch, driver: self.local_host });
+        if !self.grabbed {
+            self.grabbed = true;
+            actions.push(FocusAction::SetGrab(true));
+        }
+        actions.push(FocusAction::SendTcp {
+            to: target.host,
+            message: Message::FocusGrant {
+                driver: self.local_host,
+                epoch,
+                to: target.host,
+                display_id: target.display_id,
+                x: target.x as f32,
+                y: target.y as f32,
+            },
+        });
+        actions.push(FocusAction::BroadcastTcp {
+            except: Some(target.host),
+            message: Message::Focus { driver: self.local_host, host: target.host, epoch },
+        });
+        Ok(actions)
+    }
+
+    /// Whether this computer keeps the cursor against its screen edges. Only the computer the
+    /// cursor is on can; the pin ends when the cursor leaves it in any way.
+    pub fn stay(&self) -> Stay {
+        if !self.is_focus() {
+            Stay::Off
+        } else if self.stay {
+            Stay::On
+        } else if self.auto_stay {
+            Stay::Auto
+        } else {
+            Stay::Off
+        }
+    }
+
+    /// Turn the user's pin on or off. Only the computer the cursor is on can be pinned.
+    /// Returns whether [`Self::stay`] changed.
+    pub fn set_stay(&mut self, on: bool) -> bool {
+        let before = self.stay();
+        self.stay = on && self.jump_stay && self.is_focus();
+        before != self.stay()
+    }
+
+    /// A full-screen app came to the front here, or left it, and the user asked for the pin in
+    /// that case. Returns whether [`Self::stay`] changed.
+    pub fn set_auto_stay(&mut self, on: bool) -> bool {
+        let before = self.stay();
+        self.auto_stay = on && self.jump_stay;
+        before != self.stay()
+    }
+
+    /// `peer` announced its pin state. Returns whether [`Self::staying_host`] changed.
+    pub fn on_peer_stay(&mut self, peer: HostId, stay: Stay) -> bool {
+        if !self.jump_stay || peer == self.local_host {
+            return false;
+        }
+        let before = self.staying_host();
+        self.stay_peers.insert(peer);
+        match stay {
+            Stay::Off => {
+                if self.peer_stay.is_some_and(|(host, _)| host == peer) {
+                    self.peer_stay = None;
+                }
+            }
+            Stay::On => self.peer_stay = Some((peer, false)),
+            Stay::Auto => self.peer_stay = Some((peer, true)),
+        }
+        before != self.staying_host()
+    }
+
+    /// `from` asks this computer to turn its pin on or off: its keyboard drives the cursor
+    /// here. Only a computer whose input is accepted here may, and only while the cursor is
+    /// here. Returns whether [`Self::stay`] changed.
+    pub fn on_stay_request(&mut self, from: HostId, on: bool) -> bool {
+        if !self.jump_stay || !self.is_focus() || !self.accepts_remote_input(from) {
+            return false;
+        }
+        self.set_stay(on)
+    }
+
+    /// Whether `peer` runs a version that can be asked to pin its cursor.
+    pub fn peer_understands_stay(&self, peer: HostId) -> bool {
+        self.stay_peers.contains(&peer)
+    }
+
+    /// The link to `peer` went away: it announces itself again when it is back, and a pin
+    /// there is not this computer's to remember.
+    pub fn forget_stay_peer(&mut self, peer: HostId) {
+        self.stay_peers.remove(&peer);
+        if self.peer_stay.is_some_and(|(host, _)| host == peer) {
+            self.peer_stay = None;
+        }
+    }
+
+    /// The computer that keeps the cursor against its edges right now, for showing it, and
+    /// whether it does so by itself (a full-screen app). Always the computer the cursor is on.
+    pub fn staying_host(&self) -> Option<(HostId, bool)> {
+        match self.stay() {
+            Stay::On => Some((self.local_host, false)),
+            Stay::Auto => Some((self.local_host, true)),
+            Stay::Off => self.peer_stay.filter(|(peer, _)| *peer == self.focus.host && !self.is_focus()),
+        }
+    }
+
     fn grant_focus_to(&mut self, target: Target, driver: HostId) -> Vec<FocusAction> {
         let mut actions = if self.independent || self.emergency_released {
             Vec::new()
@@ -2017,11 +2674,11 @@ impl FocusSession {
             self.release_held_on_focus_change()
         };
         let new_epoch = self.next_epoch();
-        self.focus = FocusState {
+        self.set_focus(FocusState {
             host: target.host,
             epoch: new_epoch,
             driver,
-        };
+        });
         self.entry_guard = None;
         self.granted_by = None;
         self.reset_forwarding_ephemeral();
@@ -2097,7 +2754,7 @@ impl FocusSession {
         if !is_peer_online(focus_host) {
             // Current focus host is offline — reclaim locally immediately so user is never trapped.
             let new_epoch = self.next_epoch();
-            self.focus = FocusState::new(self.local_host, new_epoch);
+            self.set_focus(FocusState::new(self.local_host, new_epoch));
             self.last_granted_epoch = new_epoch;
             self.grabbed = false;
             self.motion_seq = 0;
@@ -2275,8 +2932,9 @@ pub struct ReceiverTracker {
     relayed_buttons: HashMap<(HostId, Button), HostId>,
     peer_motion: HashMap<HostId, PeerMotionCursor>,
     handoff: Option<Handoff>,
-    /// Newest motion sample per peer for an epoch this host has not reached, with its arrival.
-    early_motion: HashMap<HostId, (Motion, u64)>,
+    /// Motion samples per peer for one epoch this host has not reached, oldest first, each with
+    /// its arrival. See [`Self::hold_early_motion`].
+    early_motion: HashMap<HostId, VecDeque<(Motion, u64)>>,
 }
 
 /// A hand-off this host made after injected motion crossed an edge. See
@@ -2286,6 +2944,9 @@ struct Handoff {
     old_epoch: u64,
     new_epoch: u64,
     started_ms: u64,
+    /// The peer that was told how much of its motion arrived (a hand-off echo). It applies the
+    /// rest itself, so nothing more of its stream is carried.
+    echoed: Option<HostId>,
 }
 
 impl ReceiverTracker {
@@ -2395,12 +3056,20 @@ impl ReceiverTracker {
         self.peer_motion
             .retain(|_, c| c.epoch == current_focus_epoch || Some(c.epoch) == carried_epoch);
         self.early_motion
-            .retain(|_, (m, _)| m.epoch >= current_focus_epoch);
+            .retain(|_, held| held.back().is_some_and(|(m, _)| m.epoch >= current_focus_epoch));
     }
 
     /// Keep a motion sample that names a focus epoch newer than this host's. It left its sender
-    /// after a hand-off whose grant (or focus announcement) is still on its way over TCP. Motion
-    /// is cumulative, so only the newest sample per peer matters. Returns whether it was kept.
+    /// after a hand-off whose grant (or focus announcement) is still on its way over TCP.
+    /// Returns whether it was kept.
+    ///
+    /// The samples of the newest such epoch are kept in order, up to
+    /// [`EARLY_MOTION_MAX_SAMPLES`], not only the last one. The last one alone is the right
+    /// total but not the path: a hand that went 270 units in and 700 back out before the grant
+    /// arrived would show as one move of 430 straight out of the entry edge, which the entry
+    /// guard refuses, and the travel would be lost. Motion gets that far ahead of a grant when
+    /// it travels another way (the multipath prototype with a cable beside a radio that is
+    /// away) or when the grant waits for a retransmission.
     pub fn hold_early_motion(
         &mut self,
         from: HostId,
@@ -2416,26 +3085,33 @@ impl ReceiverTracker {
         {
             return false;
         }
-        match self.early_motion.get(&from) {
-            Some((held, _)) if (held.epoch, held.seq) >= (motion.epoch, motion.seq) => false,
-            _ => {
-                self.early_motion.insert(from, (motion, now_ms));
-                true
-            }
+        let held = self.early_motion.entry(from).or_default();
+        match held.back() {
+            Some((last, _)) if (last.epoch, last.seq) >= (motion.epoch, motion.seq) => return false,
+            Some((last, _)) if last.epoch != motion.epoch => held.clear(),
+            _ => {}
         }
+        if held.len() == EARLY_MOTION_MAX_SAMPLES {
+            held.pop_front();
+        }
+        held.push_back((motion, now_ms));
+        true
     }
 
     /// The samples held by [`Self::hold_early_motion`] for `epoch`, now that this host has become
-    /// its focus host. Samples older than [`EARLY_MOTION_WINDOW_MS`] and samples for epochs that
-    /// have passed are dropped.
+    /// its focus host, each peer's in the order they arrived. A peer's samples are dropped when
+    /// its newest is older than [`EARLY_MOTION_WINDOW_MS`] or their epoch has passed.
     pub fn take_early_motion(&mut self, epoch: u64, now_ms: u64) -> Vec<(HostId, Motion)> {
         let mut due = Vec::new();
-        self.early_motion.retain(|from, (motion, at_ms)| {
-            if motion.epoch > epoch {
+        self.early_motion.retain(|from, held| {
+            let Some(&(newest, at_ms)) = held.back() else {
+                return false;
+            };
+            if newest.epoch > epoch {
                 return true;
             }
-            if motion.epoch == epoch && now_ms.saturating_sub(*at_ms) <= EARLY_MOTION_WINDOW_MS {
-                due.push((*from, *motion));
+            if newest.epoch == epoch && now_ms.saturating_sub(at_ms) <= EARLY_MOTION_WINDOW_MS {
+                due.extend(held.iter().map(|(motion, _)| (*from, *motion)));
             }
             false
         });
@@ -2450,7 +3126,28 @@ impl ReceiverTracker {
             old_epoch,
             new_epoch,
             started_ms: now_ms,
+            echoed: None,
         });
+    }
+
+    /// The hand-off that has just begun sends the cursor home to `mover`, whose motion pushed it
+    /// over the edge, and `mover` understands echoes. Returns the echo to send right behind the
+    /// grant: `mover`'s motion stream for the old epoch as far as it was applied here. From now
+    /// on nothing of that stream is carried: `mover` applies the rest itself
+    /// ([`FocusSession::take_echoed_travel`]). `None` when the stream was never tracked.
+    pub fn echo_handoff(&mut self, mover: HostId) -> Option<Motion> {
+        let handoff = self.handoff.as_mut()?;
+        let cursor = self.peer_motion.get(&mover)?;
+        if cursor.epoch != handoff.old_epoch || cursor.reconnecting || cursor.last_seq == 0 {
+            return None;
+        }
+        handoff.echoed = Some(mover);
+        Some(Motion {
+            epoch: cursor.epoch,
+            seq: cursor.last_seq,
+            cum_dx: cursor.last_cum_dx,
+            cum_dy: cursor.last_cum_dy,
+        })
     }
 
     /// Travel a peer sent for the epoch this host has just handed on, as a delta to forward to the
@@ -2472,6 +3169,7 @@ impl ReceiverTracker {
             return None;
         }
         if motion.epoch != handoff.old_epoch
+            || handoff.echoed == Some(from)
             || !motion.cum_dx.is_finite()
             || !motion.cum_dy.is_finite()
         {
@@ -2696,6 +3394,34 @@ impl ReceiverTracker {
         self.drain_peer_held_and_relayed(from)
     }
 
+    /// `from`'s control stream has brought nothing for a while, so the release of a key it
+    /// holds here cannot arrive either, and the operating system would repeat that key until
+    /// it does. Let go of the keys that repeat; modifiers and buttons wait for the stream or
+    /// for the link's end. The late release, when it comes, finds nothing held and is ignored.
+    pub fn on_peer_control_silent(
+        &mut self,
+        from: HostId,
+    ) -> (Vec<ReleaseEvent>, Vec<(HostId, ReleaseEvent)>) {
+        let local = self
+            .held_by_peer
+            .get_mut(&from)
+            .map(|held| held.drain_repeating_keys())
+            .unwrap_or_default();
+        let mut relayed: Vec<(HostId, u16)> = self
+            .relayed_keys
+            .iter()
+            .filter(|((origin, usage), _)| *origin == from && !seam_proto::keymap::is_modifier(*usage))
+            .map(|((_, usage), target)| (*target, *usage))
+            .collect();
+        relayed.sort_unstable();
+        for (_, usage) in &relayed {
+            self.relayed_keys.remove(&(from, *usage));
+        }
+        let relayed =
+            relayed.into_iter().map(|(target, usage)| (target, ReleaseEvent::KeyUp { usage })).collect();
+        (local, relayed)
+    }
+
     fn drain_peer_held_and_relayed(
         &mut self,
         from: HostId,
@@ -2760,6 +3486,10 @@ impl ReceiverTracker {
         all
     }
 }
+
+#[cfg(test)]
+#[path = "jump_stay_tests.rs"]
+mod jump_stay_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4405,6 +5135,175 @@ mod tests {
     }
 
     #[test]
+    fn with_combine_devices_off_the_drivers_travel_follows_the_cursor_to_a_third_computer() {
+        let (a, b, c, d) = (h(1), h(2), h(3), h(4));
+        // B held the cursor that C drives and has handed it on to A.
+        let mut sb = FocusSession::new(b, Os::Windows);
+        sb.set_options(false, ModifierLayout::Positional, DEFAULT_CORNER_DEADZONE);
+        let _ = sb.on_focus_message(FocusState { host: a, driver: c, epoch: 7 }, |_| true);
+        // What C sent before it heard of the hand-off goes on to A: 0.8.5 dropped it here.
+        assert_eq!(
+            sb.carry_handoff_motion(c, -25.0, 4.0),
+            vec![FocusAction::SendTcp {
+                to: a,
+                message: Message::Motion(motion(7, 1, -25.0, 4.0)),
+            }]
+        );
+        // A computer that neither holds nor drives the cursor still has no say.
+        assert!(sb.carry_handoff_motion(d, -5.0, 0.0).is_empty());
+    }
+
+    #[test]
+    fn the_platform_beacon_is_a_motion_that_every_receiver_ignores() {
+        let peer = h(1);
+        assert_eq!(platform_beacon(Platform::Windows), None);
+        assert_eq!(platform_beacon(Platform::MacOs), None);
+        let beacon = platform_beacon(Platform::Linux).expect("Linux announces itself");
+        assert_eq!(platform_from_beacon(&beacon), Some(Platform::Linux));
+        // Neither beacon is taken for the other, and ordinary motion is neither.
+        assert!(!is_handoff_echo_beacon(&beacon));
+        assert_eq!(platform_from_beacon(&handoff_echo_beacon()), None);
+        assert_eq!(platform_from_beacon(&motion(0, 1, 2.0, 1.0)), None);
+        assert_eq!(platform_from_beacon(&motion(1, 0, 2.0, 1.0)), None);
+        assert_eq!(platform_from_beacon(&motion(0, 0, 2.0, 7.0)), None, "an unknown platform code");
+        // What 0.8.5 and older do with it, as focus host and while handing on: nothing. Their
+        // receiver is this one (`apply_motion` and `carry_handoff_motion` refuse sequence zero).
+        for epoch in [0, 1, 4] {
+            let mut rx = ReceiverTracker::new();
+            assert_eq!(rx.apply_motion(peer, beacon, epoch), None);
+            assert_eq!(rx.apply_motion(peer, motion(epoch, 1, -30.0, 0.0), epoch), Some((-30.0, 0.0)));
+            assert_eq!(rx.apply_motion(peer, beacon, epoch), None);
+            assert_eq!(rx.apply_motion(peer, motion(epoch, 2, -40.0, 0.0), epoch), Some((-10.0, 0.0)));
+            rx.begin_handoff(epoch, epoch + 1, 100);
+            assert_eq!(rx.carry_handoff_motion(peer, beacon, epoch + 1, 110), None);
+        }
+    }
+
+    #[test]
+    fn the_echo_beacon_is_a_motion_that_every_receiver_ignores() {
+        let peer = h(1);
+        let beacon = handoff_echo_beacon();
+        assert!(is_handoff_echo_beacon(&beacon));
+        assert!(!is_handoff_echo_beacon(&motion(0, 1, 1.0, 0.0)));
+        assert!(!is_handoff_echo_beacon(&motion(1, 0, 1.0, 0.0)));
+        // What 0.8.5 does with it, as focus host and while handing on: nothing.
+        for epoch in [0, 1, 4] {
+            let mut rx = ReceiverTracker::new();
+            assert_eq!(rx.apply_motion(peer, beacon, epoch), None);
+            assert_eq!(rx.apply_motion(peer, motion(epoch, 1, -30.0, 0.0), epoch), Some((-30.0, 0.0)));
+            assert_eq!(rx.apply_motion(peer, beacon, epoch), None);
+            rx.begin_handoff(epoch, epoch + 1, 100);
+            assert_eq!(rx.carry_handoff_motion(peer, beacon, epoch + 1, 110), None);
+            // The stream goes on where it was.
+            assert_eq!(
+                rx.carry_handoff_motion(peer, motion(epoch, 2, -40.0, 0.0), epoch + 1, 111),
+                Some((-10.0, 0.0))
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_that_hands_the_cursor_home_echoes_the_stream_and_stops_carrying_it() {
+        let (driver, other) = (h(1), h(3));
+        let mut rx = ReceiverTracker::new();
+        // Nothing to echo without a hand-off or without a tracked stream.
+        assert_eq!(rx.echo_handoff(driver), None);
+        assert!(rx.apply_motion(driver, motion(4, 1, -30.0, 0.0), 4).is_some());
+        assert!(rx.apply_motion(driver, motion(4, 2, -40.0, 2.0), 4).is_some());
+        assert!(rx.apply_motion(other, motion(4, 1, 10.0, 0.0), 4).is_some());
+        assert_eq!(rx.echo_handoff(driver), None);
+        rx.begin_handoff(4, 5, 100);
+        assert_eq!(rx.echo_handoff(h(9)), None);
+
+        assert_eq!(rx.echo_handoff(driver), Some(motion(4, 2, -40.0, 2.0)));
+        // The driver applies the rest of its stream itself: carrying it too would double it.
+        assert_eq!(rx.carry_handoff_motion(driver, motion(4, 3, -55.0, 4.0), 5, 110), None);
+        // Another computer's stream is carried as before.
+        assert_eq!(
+            rx.carry_handoff_motion(other, motion(4, 2, 15.0, 0.0), 5, 111),
+            Some((5.0, 0.0))
+        );
+    }
+
+    /// B drives the cursor on A (epoch 7) and has sent two samples when A hands it home.
+    fn driver_that_gets_its_cursor_back() -> (FocusSession, HostId, HostId) {
+        let (a, b) = (h(1), h(2));
+        let mut sb = FocusSession::new(b, Os::Windows);
+        let _ = sb.on_focus_message(FocusState::new(a, 7), |_| true);
+        assert_eq!(sb.carry_handoff_motion(a, -25.0, 4.0).len(), 1);
+        assert_eq!(sb.carry_handoff_motion(a, -5.0, 0.0).len(), 1);
+        (sb, a, b)
+    }
+
+    #[test]
+    fn the_driver_applies_itself_what_the_echo_says_never_arrived() {
+        let (mut sb, a, b) = driver_that_gets_its_cursor_back();
+        let home = FocusState { host: b, driver: b, epoch: 8 };
+        assert!(!sb.on_focus_grant_at(home, 2, 0.0, 100.0, 50).is_empty());
+        // Not an echo of the stream that was left: another sender, another epoch, or more
+        // than was ever sent.
+        assert_eq!(sb.take_echoed_travel(h(3), motion(7, 1, -25.0, 4.0), 60), None);
+        assert_eq!(sb.take_echoed_travel(a, motion(6, 1, -25.0, 4.0), 60), None);
+        assert_eq!(sb.take_echoed_travel(a, motion(7, 3, -25.0, 4.0), 60), None);
+        assert_eq!(sb.take_echoed_travel(a, motion(7, 1, f64::NAN, 4.0), 60), None);
+        // A applied the first sample: the second one is applied here, once.
+        assert_eq!(sb.take_echoed_travel(a, motion(7, 1, -25.0, 4.0), 60), Some((-5.0, 0.0)));
+        assert_eq!(sb.take_echoed_travel(a, motion(7, 1, -25.0, 4.0), 60), None);
+
+        // Everything arrived: nothing to apply.
+        let (mut sb, a, b) = driver_that_gets_its_cursor_back();
+        let _ = sb.on_focus_grant_at(FocusState { host: b, driver: b, epoch: 8 }, 2, 0.0, 100.0, 50);
+        assert_eq!(sb.take_echoed_travel(a, motion(7, 2, -30.0, 4.0), 60), None);
+
+        // Switched off, the echo is not used and the travel comes back the old way.
+        let (mut sb, a, b) = driver_that_gets_its_cursor_back();
+        sb.set_handoff_echo(false);
+        let _ = sb.on_focus_grant_at(FocusState { host: b, driver: b, epoch: 8 }, 2, 0.0, 100.0, 50);
+        assert_eq!(sb.take_echoed_travel(a, motion(7, 1, -25.0, 4.0), 60), None);
+    }
+
+    /// SEAM-09-06.
+    #[test]
+    fn an_echo_is_taken_only_shortly_after_the_grant() {
+        let window = 2 * HANDOFF_CARRY_WINDOW_MS;
+        let home = |sb: &mut FocusSession, b| {
+            assert!(!sb.on_focus_grant_at(FocusState { host: b, driver: b, epoch: 8 }, 2, 0.0, 100.0, 50).is_empty());
+        };
+        // At the end of the window the echo still counts.
+        let (mut sb, a, b) = driver_that_gets_its_cursor_back();
+        home(&mut sb, b);
+        assert_eq!(sb.take_echoed_travel(a, motion(7, 1, -25.0, 4.0), 50 + window), Some((-5.0, 0.0)));
+
+        // After it, the host that once held the cursor can no longer move this one's cursor by
+        // naming an amount, however long it waits, and not by trying again either.
+        let (mut sb, a, b) = driver_that_gets_its_cursor_back();
+        home(&mut sb, b);
+        assert_eq!(sb.take_echoed_travel(a, motion(7, 1, 9_000.0, 9_000.0), 51 + window), None);
+        assert_eq!(sb.take_echoed_travel(a, motion(7, 1, 9_000.0, 9_000.0), 60), None);
+    }
+
+    #[test]
+    fn an_echo_that_overtakes_its_grant_waits_for_it() {
+        let (mut sb, a, _) = driver_that_gets_its_cursor_back();
+        assert!(!sb.hold_early_echo(h(3), motion(7, 1, -25.0, 4.0)), "not the focus host");
+        assert!(!sb.hold_early_echo(a, motion(6, 1, -25.0, 4.0)), "not this epoch");
+        assert!(!sb.hold_early_echo(a, handoff_echo_beacon()));
+        assert!(sb.hold_early_echo(a, motion(7, 1, -25.0, 4.0)));
+        assert_eq!(sb.take_early_echo(), Some((a, motion(7, 1, -25.0, 4.0))));
+        assert_eq!(sb.take_early_echo(), None);
+
+        // Only peers that sent the beacon are sent an echo.
+        assert!(!sb.echoes_handoff_to(a));
+        sb.note_echo_peer(a);
+        assert!(sb.echoes_handoff_to(a));
+        sb.forget_echo_peer(a);
+        assert!(!sb.echoes_handoff_to(a));
+        sb.note_echo_peer(a);
+        sb.set_handoff_echo(false);
+        assert!(!sb.echoes_handoff_to(a));
+    }
+
+    #[test]
     fn a_local_crossing_sends_on_what_the_border_cut_off_the_crossing_move() {
         let (a, b) = (h(1), h(2));
         let layout = Layout::new(1, a, vec![p(a, 1, 0, 0, 800, 600), p(b, 2, 800, 0, 800, 600)]);
@@ -4476,12 +5375,45 @@ mod tests {
         assert!(!sa.accepts_handoff_motion(b, 500));
     }
 
+
+    /// The connection matrix: a letter that is down when the link falls silent stays down on
+    /// the receiving computer, which repeats it, until the link is declared dead four seconds
+    /// later or the stalled stream moves again.
+    #[test]
+    fn a_silent_control_stream_lets_go_of_the_keys_that_repeat_and_of_nothing_else() {
+        let [a, b, c] = [1, 2, 3].map(HostId::from_u128);
+        let mut rx = ReceiverTracker::new();
+        // Held here for `a`: a letter, Shift and the left button.
+        assert_eq!(rx.on_key(a, hid::KEY_A, true, true, b, 0), ReceiverDirective::InjectLocal);
+        assert_eq!(rx.on_key(a, hid::KEY_LEFT_SHIFT, true, true, b, 0), ReceiverDirective::InjectLocal);
+        assert_eq!(rx.on_button(a, Button::Left, true, true, b, 0), ReceiverDirective::InjectLocal);
+        // Held here for `c`, whose stream is fine.
+        assert_eq!(rx.on_key(c, hid::KEY_B, true, true, b, 0), ReceiverDirective::InjectLocal);
+
+        let (local, relayed) = rx.on_peer_control_silent(a);
+        assert_eq!(local, vec![ReleaseEvent::KeyUp { usage: hid::KEY_A }]);
+        assert!(relayed.is_empty());
+        // Once per key: nothing is left to let go of.
+        assert_eq!(rx.on_peer_control_silent(a), (vec![], vec![]));
+        // The release that was stuck in the stream arrives at last and finds nothing held.
+        assert_eq!(rx.on_key(a, hid::KEY_A, false, true, b, 0), ReceiverDirective::Ignore);
+        // Shift and the button are still held and still end with the link.
+        let (local, _) = rx.on_peer_release_or_disconnect(a);
+        assert_eq!(
+            local,
+            vec![
+                ReleaseEvent::MouseButtonUp { button: Button::Left },
+                ReleaseEvent::KeyUp { usage: hid::KEY_LEFT_SHIFT },
+            ]
+        );
+        assert_eq!(rx.on_key(c, hid::KEY_B, false, true, b, 0), ReceiverDirective::InjectLocal);
+    }
     #[test]
     fn motion_for_an_epoch_not_reached_yet_is_held_until_that_epoch_begins() {
         let (driver, other) = (h(1), h(3));
         let mut rx = ReceiverTracker::new();
 
-        // Only motion for a later epoch is held, and only the newest sample per peer.
+        // Only motion for a later epoch is held, in order, and never an older sample again.
         assert!(!rx.hold_early_motion(driver, motion(4, 1, 5.0, 0.0), 4, 100));
         assert!(!rx.hold_early_motion(driver, motion(3, 1, 5.0, 0.0), 4, 100));
         assert!(!rx.hold_early_motion(driver, motion(5, 0, 5.0, 0.0), 4, 100));
@@ -4492,11 +5424,16 @@ mod tests {
         assert!(rx.hold_early_motion(driver, motion(5, 3, 20.0, 1.0), 4, 102));
         assert!(rx.hold_early_motion(other, motion(6, 1, 9.0, 9.0), 4, 103));
 
-        // The grant for epoch 5 lands: the newest sample is the whole travel so far, and it is
-        // applied through the normal path, so later samples continue from it.
+        // The grant for epoch 5 lands: the samples come out in the order they arrived and are
+        // applied through the normal path, so the cursor takes the path the hand took and
+        // later samples continue from the last one.
         rx.prune_old_motion(5);
-        assert_eq!(rx.take_early_motion(5, 110), vec![(driver, motion(5, 3, 20.0, 1.0))]);
-        assert_eq!(rx.apply_motion(driver, motion(5, 3, 20.0, 1.0), 5), Some((20.0, 1.0)));
+        assert_eq!(
+            rx.take_early_motion(5, 110),
+            vec![(driver, motion(5, 2, 12.0, 1.0)), (driver, motion(5, 3, 20.0, 1.0))]
+        );
+        assert_eq!(rx.apply_motion(driver, motion(5, 2, 12.0, 1.0), 5), Some((12.0, 1.0)));
+        assert_eq!(rx.apply_motion(driver, motion(5, 3, 20.0, 1.0), 5), Some((8.0, 0.0)));
         assert_eq!(rx.apply_motion(driver, motion(5, 4, 26.0, 1.0), 5), Some((6.0, 0.0)));
         assert_eq!(rx.take_early_motion(5, 111), vec![]);
 
@@ -4507,6 +5444,24 @@ mod tests {
         assert!(rx.hold_early_motion(driver, motion(8, 1, 3.0, 0.0), 7, 400));
         assert_eq!(rx.take_early_motion(9, 401), vec![]);
         assert_eq!(rx.take_early_motion(8, 402), vec![]);
+
+        // A newer epoch replaces what was held for an older one; the window counts from the
+        // newest sample; and beyond the limit the oldest samples go, never the total.
+        assert!(rx.hold_early_motion(driver, motion(10, 1, 1.0, 0.0), 9, 500));
+        assert!(rx.hold_early_motion(driver, motion(11, 1, 2.0, 0.0), 9, 501));
+        assert!(rx.hold_early_motion(driver, motion(11, 2, 4.0, 0.0), 9, 900));
+        assert_eq!(rx.take_early_motion(10, 901), vec![]);
+        assert_eq!(
+            rx.take_early_motion(11, 900 + EARLY_MOTION_WINDOW_MS),
+            vec![(driver, motion(11, 1, 2.0, 0.0)), (driver, motion(11, 2, 4.0, 0.0))]
+        );
+        for seq in 1..=EARLY_MOTION_MAX_SAMPLES as u64 + 10 {
+            assert!(rx.hold_early_motion(driver, motion(13, seq, seq as f64, 0.0), 12, 1_000));
+        }
+        let held = rx.take_early_motion(13, 1_001);
+        assert_eq!(held.len(), EARLY_MOTION_MAX_SAMPLES);
+        assert_eq!(held[0], (driver, motion(13, 11, 11.0, 0.0)));
+        assert_eq!(held.last(), Some(&(driver, motion(13, EARLY_MOTION_MAX_SAMPLES as u64 + 10, 266.0, 0.0))));
     }
 
     /// The 0.8.3 bounce at its last line of defence: the report after the park warp carries

@@ -10,6 +10,243 @@ notice in the app show, so it must be readable in fifteen seconds:
 - No Markdown beyond the bullets (no bold, code or links): the app shows this text as it is.
 - Everything else, with every number and caveat, goes under `### Details` in the same section.
 
+## 0.8.6 (unreleased, protocol 8)
+- New: Seam for Linux (AppImage, .deb, .rpm). Experimental: tested by machine only, not yet on a real Linux desktop.
+- New: jump keys (Ctrl+Alt+Shift+1, 2, 3 go straight to that computer) and Stay here, which keeps the pointer on one computer.
+- New: "By meaning" in Settings, Input. Shortcuts from a Mac keyboard do on a PC what they do on a Mac, and the other way round.
+- Better: the pointer freezes and stutters far less while a Mac's Wi-Fi keeps dropping out, and Seam says when that is the cause.
+- Fixed: lost travel on fast crossings, three-computer faults, and a letter that kept repeating when the network stopped.
+
+Works with 0.8.0 to 0.8.5; computers can update one at a time. Each fix and Stay here need the new version on the computers they involve.
+
+### Details
+The summary above groups these, as they were written when each was added:
+- New: "By meaning" in Settings → Input. Shortcuts from a Mac keyboard do on a PC what they do on the Mac, and the other way round (copy, paste, switching apps, moving by words). Off unless you choose it; set it on the computer you control.
+- New: Seam for Linux (64-bit Intel and AMD) as an AppImage, a .deb and an .rpm. Experimental: so far it was tested by machine only, never on a real Linux desktop. It is built for X11 sessions; in a Wayland session the other computers can control it, and it does not control them yet.
+- Better: when the Mac's Wi-Fi keeps dropping out for a moment (AirDrop, Handoff, AirPlay nearby), the pointer freezes about a third as often and no longer runs late by mistake.
+- Fixed: a fast move to another computer and straight back could lose part of the way on a slow connection.
+- Fixed: with three computers and "Combine devices" off, the cursor could arrive short on the third computer.
+- Fixed: with three computers, a lost connection between two of them could stop the pointer and keys between the other two.
+- Fixed: when the network stopped while a letter was down, it could keep repeating on the other computer for up to four seconds; and keys typed into a dead connection are no longer replayed later.
+- New: when a Mac's Wi-Fi is the cause of a stuttering pointer, that computer's connection details say so and list what helps.
+- Better: after a pause of the hand, the first movement no longer stutters while the Mac's Wi-Fi keeps dropping out, and the pointer catches up sooner and without a leap once the Wi-Fi is fine again.
+- New: jump keys. Ctrl+Alt+Shift+1, 2, 3 take the pointer and keyboard straight to that computer; ] and [ go to the next and previous one, ` goes back. Change them in Settings.
+- New: Stay here. A switch in Settings and the tray (or Ctrl+Alt+Shift+0) keeps the pointer on the computer it is on, so screen edges stop switching computers.
+
+Compatibility in full: works with 0.8.0 to 0.8.5. The crossing fix needs the new version on both computers of a crossing, and the three-computer fix on all three; with an older one they behave as before. Jump keys work from an updated computer; Stay here needs the update on the computer it holds the pointer on.
+
+- **Shortcuts that mean the same thing (2026-12-14, simulated and type-checked only; no real keyboard, Windows input or Mac has run it).**
+  A fourth choice next to the Space's modifier layouts, but a local one: `options.shortcutTranslation` of the computer that is
+  controlled, default off, never sent. Keys that arrive there from a computer of the other kind are translated: modifiers by fixed
+  rules (Command ⇄ Ctrl, Option ⇄ Alt, the Windows key is the Mac's Control), and 62 chords by a table with sources (app switcher,
+  words and lines, Home/End, quit, lock, screenshots, Spotlight/Start and more). Typing is not touched: AltGr chords and
+  Option/Shift with a typing key are never shortcuts. Deliberately not translated: Ctrl+Alt+Del, F-keys on their own, deleting
+  files, Command+Backspace, and a few Ctrl chords from a PC keyboard that would quit, log out or take a screenshot as Command; the app
+  lists them under "See the shortcuts". Locking a Windows PC from a Mac keyboard calls the system (`LockWorkStation`), because
+  Windows reserves Win+L. No wire change: a 0.8.5 peer sees nothing, and with the option off the injected keys are the same as
+  before (tested). Key latency on the clean link is unchanged: keys scenario, 8 interleaved rounds, median of the runs (range of the runs): the 0.8.5 base binary p50 450 µs (163 to 703), the same binary again 380 (155 to 635), the branch with the option off 256 (168 to 543), the branch translating every key 298 (204 to 709); p99 664 / 720 / 721 / 739 µs. One binary differs from itself by more than the binaries differ from each other, so the bench shows no cost; buttons, scroll and motion likewise. The translator alone costs 28 to 54 ns per key event (release build, `translator_cost_per_key`), plus one uncontended lock per key and one more for a modifier press.
+
+- **Jump keys and Stay here (2026-12-14, simulated and type-checked only; nothing was pressed on a real keyboard).** No new wire
+  message. Seam's own shortcuts, set per computer in Settings: Ctrl+Alt+Shift+1 to 9 go to a computer, ] and [ to the next and
+  previous one, ` back, 0 turns Stay here on or off. A jump is refused with a short message in the Seam window when the computer
+  is asleep, locked out, disconnected or a mouse button is down. A jump or anything else that moves the pointer to another
+  computer ends Stay here; it is not kept over a restart. With a computer on 0.8.5: a jump to it works and lands in the middle
+  of its main display; it has no jump keys itself and cannot be set to Stay here. These shortcuts are taken on the keyboard
+  they are pressed on and never reach "By meaning" on another computer. The emergency release Ctrl+Alt+Shift+Esc always comes
+  first.
+
+**Linux.** Experimental. None of it has run on a real Linux desktop: it was built and tested on GitHub's Ubuntu runner, which
+has no desktop and no person, against an X server, a Wayland compositor, the kernel's input devices, a sound server and a keyring
+started for the test, and the packages were installed there and in a Fedora container. The table of what ran where is in the
+project's state file. What changed for Windows and macOS: the interface knows a third system; a few shared files of the engine
+gained Linux cases (their tests are unchanged and pass); the release publishes for Windows and macOS whether or not the Linux
+build succeeds, and then says that it has no Linux packages.
+
+- **X11 sessions** (Xfce, Cinnamon, MATE, KDE and GNOME when started on Xorg): pointer, keyboard, buttons and scroll in both
+  directions, edge crossing, the hidden parked pointer, `Ctrl+Alt+Shift+Esc`. No privileges. Scroll arrives in whole wheel
+  notches. Keys and buttons that Seam holds down for another computer are let go when Seam ends in any way, also when it is
+  killed: a small second process does it (on the runner, about 6 ms after `kill -9`). Not covered: Seam and that process
+  killed in the same instant; then the next start of Seam lets go.
+- **Sleep, a locked screen, another session in front:** Seam lets go of everything it holds, as on Windows and macOS. It learns
+  of them from `systemd-logind`; on a system without it, and with a screen locker that does not tell logind, it does not.
+  Tested against a stand-in for logind only.
+- **Wayland sessions:** the computer is controlled through two virtual input devices ("Seam virtual pointer", "Seam virtual
+  keyboard"). They need a permission that is **off until you allow it**: with it, every program you run can type and click as
+  you, not only Seam. The app and the install script say so and give the command; removing the package takes the permission
+  away. The computer's own mouse and keyboard do not reach the other computers yet; the app says so. How GNOME, KDE and others
+  place the virtual pointer on a desktop with several monitors or scaling is not verified.
+- **Clipboard:** text, formatted text, images and files through the X clipboard, in an X11 session. In a GNOME Wayland session
+  the same code may work through XWayland; that is not verified. On KDE and wlroots Wayland sessions the clipboard is not
+  shared. Files are fetched when they are copied on the other computer, not when they are pasted.
+- **Sound:** needs PipeWire (with its PulseAudio service, the default) or PulseAudio; Seam connects again when the sound server
+  is restarted. A Linux computer that sends its sound keeps playing it on its own speakers too.
+- **App:** tray icon (GNOME needs the AppIndicator extension, which Ubuntu ships), start at login, one instance, the Space password
+  in the desktop keyring (or only until Seam exits when there is none). The AppImage updates itself. A copy installed from the
+  .deb or .rpm says that a new version exists and does not install it: installing a package needs the administrator, and the
+  way the updater would do that was not safe enough.
+- **Install script:** installs nothing unless the download matches the checksum the release publishes; a release without one is
+  refused. The packages carry no apt or rpm signature.
+- **Compatibility:** protocol 8, no new message. A Linux computer announces itself as Windows to every version and adds a marker
+  that only this version and newer read; 0.8.0 to 0.8.5 therefore work with it and show a Windows icon.
+- **Not on Linux yet:** controlling other computers from a Wayland session, the clipboard on KDE and wlroots Wayland, muting the
+  sender's speakers, files that are fetched only when pasted, arranging the system's monitors from Seam's map, ARM computers,
+  Flatpak and Snap.
+
+Stability of the pointer and keys on a weak network. Protocol 8, no new wire message. Everything below is simulated: crossing bench
+(real engines on loopback, mock hosts), weak-link bench (virtual time), relay bench (real engines, shaped loopback). Nothing has run on
+hardware. The shape of the weak link is measured (the owner's Mac, 2026-12-13): during a peer-to-peer Wi-Fi session (AWDL, 11 to 99 s,
+13% of the time) the radio leaves twice per 0.52 s for 60 to 100 ms; nothing is lost.
+
+- **Session playout.** Since 0.8.3 the controlled computer plays motion out evenly and up to 60 ms late while stalls recur, and catches
+  up 300 ms after the last one. On the measured link that did little: stalls can only be seen while the hand moves, so after every pause
+  the next movement started on time and froze at its first stall. Now the playout stays as late as it was for the whole session: for
+  10 s after the last stall seen, or until motion has arrived evenly for 0.6 s (more than one cycle of the radio). A movement that starts
+  inside a session starts 60 ms late and passes its stalls without standing still. The cost: inside a session all motion is 60 ms late
+  (the limit the owner chose), where it used to be late for about half of it; a click flushes what the playout holds, as before, which
+  now happens a little more often (jump frames). `SEAM_MOTION_EPISODE=0.8.5` restores the old behaviour; `SEAM_MOTION_STEADY` still sets
+  the limit.
+- **Pointer delay loop (2026-12-14, simulated).** Three further changes to the session playout, each with a switch. (1) The UDP keepalives a resting computer
+  already sends (every 100 ms, with its clock) now tell the controlled computer that a session is on: two of them 40 ms late within
+  a second start it before the hand moves. `awdl` with a hand that rests: frozen frames 343 → 160, jump frames 35 → 3
+  (`SEAM_MOTION_IDLE=off`). (2) Ten punctual keepalives end a session that only keepalives showed. (3) A session ends after 0.45 s of
+  even motion instead of 0.6 s, and the motion still held is shown 25% faster than the hand made it instead of three times as fast:
+  the mean delay after a session falls from 29.5 to 23.6 ms (busy hand) and 44.3 to 41.2 ms (with rests), with fewer jump frames
+  (`SEAM_MOTION_EXIT=off`). Clean, lossy, jittery and slow links are unchanged to the last digit. Costs: `bad-second` median 2.3 → 2.7 ms,
+  `awdl` with rests 95th percentile 75.9 → 77.3 ms. A playout that follows the rhythm of the radio is in the code but off
+  (`SEAM_MOTION_PHASE=on`): no setting won on every link.
+- **When a session starts.** At the third stall within 2 s (as before), now also at the second when it follows the first within a second,
+  and at the first for ten seconds after a session. A delivery gap counts towards starting one only when at least four packets arrive
+  together after it; 0.8.5 took a pause of the hand followed by two packets that a retry had pushed together for a stall and then ran up
+  to 60 ms late on links without stalls.
+- **Hand-off echo.** When the cursor goes home to the computer that drives it, what the driver sent before it heard of the hand-off used
+  to come back a round trip later. If the hand had turned by then, the driver crossed again from an incomplete position and travel was
+  lost, sometimes with the cursor on the wrong computer. Reproduced with every position checked: fast there and back over a 16 ms link
+  18 of 36 plays wrong, 20 ms 9 of 36, 24 ms 1 of 36, 30 ms and more 0 (which is why the bench, at 30 ms, saw it only once under load).
+  Now the old focus host tells the driver how much of its stream it applied and the driver applies the rest itself at once: 0 of 36 at
+  16, 20 and 24 ms, 0 in 11 further sets (8 to 70 ms, `bursts`, three computers, Combine devices off). This also removes the second round
+  trip for travel made while the hand-off message is on its way. The echo and its capability beacon are ordinary `Motion` messages that
+  older versions ignore; an echo is sent only to a computer that sent the beacon. `SEAM_HANDOFF_ECHO=off` disables it.
+- **Three computers, Combine devices off.** The old focus host dropped the driver's travel while the cursor moved on to a third computer:
+  18 of 18 plays ended up to 260 units short. It is carried now: 0 of 18.
+- **Weak-link bench** (`engine/weak_link_bench.rs`, in the normal test run, two seconds): a scripted hand (1000 Hz mouse, 125 Hz mouse,
+  trackpad; aimed strokes, clicks, a drag, typing), a model of the sender's pacing and of eleven links, and the real replay, in virtual
+  time. 0.8.5's rules against today's, 8 seeds. `awdl` is the measured link (one 13 s session in a 20 s run; `awdl-long` adds 3 s of
+  absences of 200 to 420 ms); `bursts` is the shape guessed earlier from one-second samples. Pointer delay in ms, frames of 60 Hz:
+
+  | Link | Device | Median | p95 | Frozen frames | Jump frames | Longest freeze |
+  |---|---|---|---|---|---|---|
+  | awdl | 1000 Hz | 39.1 → 62.0 | 78.4 → 78.7 | 351 → 118 | 11 → 7 | 100 → 83 ms |
+  | awdl | 125 Hz | 2.0 → 62.0 | 76.9 → 77.0 | 368 → 147 | 13 → 7 | 100 → 83 ms |
+  | awdl | trackpad | 20.0 → 62.0 | 76.6 → 76.5 | 361 → 137 | 13 → 13 | 100 → 83 ms |
+  | awdl-long | 1000 Hz | 47.4 → 62.2 | 191.5 → 191.5 | 640 → 428 | 51 → 48 | 417 → 350 ms |
+  | awdl-long | 125 Hz | 2.0 → 62.0 | 219.9 → 219.9 | 633 → 433 | 49 → 46 | 417 → 367 ms |
+  | awdl-long | trackpad | 46.5 → 62.0 | 218.8 → 218.8 | 650 → 452 | 56 → 54 | 417 → 350 ms |
+  | bursts | 1000 Hz | 63.0 → 63.0 | 87.9 → 87.6 | 287 → 206 | 21 → 27 | 183 → 183 ms |
+  | bursts | 125 Hz | 62.0 → 62.0 | 93.0 → 93.1 | 323 → 225 | 34 → 24 | 183 → 183 ms |
+  | bursts | trackpad | 62.0 → 62.0 | 91.0 → 91.0 | 326 → 217 | 39 → 26 | 183 → 183 ms |
+  | single bad seconds | 1000 Hz | 3.0 → 3.0 | 75.2 → 75.6 | 116 → 92 | 9 → 8 | 250 → 250 ms |
+  | single bad seconds | trackpad | 2.0 → 2.0 | 75.2 → 75.2 | 126 → 103 | 14 → 11 | 250 → 250 ms |
+  | 3% loss | 1000 Hz | 4.0 → 4.0 | 15.9 → 13.9 | 8 → 1 | 0 → 0 | 50 → 17 ms |
+  | 8% loss | 1000 Hz | 8.2 → 7.2 | 64.0 → 16.3 | 21 → 10 | 1 → 0 | 50 → 17 ms |
+  | jitter 0 to 30 ms | 1000 Hz | 26.9 → 26.7 | 32.7 → 31.8 (p99 84.1 → 33.1) | 41 → 34 | 0 → 0 | 50 → 33 ms |
+  | jitter 0 to 30 ms | trackpad | 21.5 → 20.4 | 72.2 → 30.5 | 166 → 160 | 7 → 5 | 50 → 17 ms |
+
+  The frames counted are those in which the hand moved or the pointer owed motion: about 3,700 per row on `awdl`, 1,900 on `bursts`,
+  1,700 elsewhere. The median on `awdl` moves because the delay inside a session is now the same for all motion; the tail (p95, p99,
+  worst) does not grow on any link. An ideal playout of the same 60 ms that knew exactly when the session is on would leave 63 to 73
+  frozen frames on `awdl`; a limit of 80 ms would leave 74 to 101 with today's rules (not changed: the owner chose 60). Clean, slow
+  (40 ms), 1% loss, two stalls 1.4 s apart, and 125 Hz and trackpad under loss: the same to within one frame and 0.1 ms, except two
+  stalls at 125 Hz, p95 34.9 → 28.1 ms. Keys and buttons: in order and complete on every link, delays identical before and after (they
+  never wait in the replay): median 2 ms; worst 97 ms on `awdl`, 409 ms on `awdl-long`, 224 ms on `bursts` (the hold itself); 202 to
+  217 ms when a stream segment is lost (the retransmission); 32 ms under jitter.
+- **Relay bench** (real engines, real time, old and new rules from one binary in interleaved pairs, medians; frozen frames of about
+  200 per scenario). Its `awdl` session lasts only 2.1 s of each 3 s scenario, two of its nine absences are spent on recognising it,
+  and two of the three motion scenarios never pause, so it shows the direction, not the size: `awdl` (4 pairs) 1000 Hz 17.1 → 13.5
+  (ranges 16.8 to 17.8 and 13.2 to 14.0), jump frames 6.8 → 4.5, median delay 45 → 64 ms, p99 92 → 93 ms; 125 Hz 15.6 → 13.8 and stop
+  and start 11.6 → 10.2 (ranges overlap). `bursts` (3 pairs): 1000 Hz 36.0 → 33.0, the other two within their ranges. `w2` (4 pairs):
+  1000 Hz and 125 Hz unchanged (frozen 11.2 / 11.4 and 15.9 / 14.9, median delay 2.5 / 2.4 and 0.4 / 0.5 ms); stop and start median
+  delay 16.2 → 2.5 ms, frozen 13.9 → 11.8 (0.8.5 mistook the hand's stops for stalls there). `clean`, `w1`, `scan`, `w3` (2 pairs):
+  no difference beyond run-to-run noise. Keys and buttons: the same in every profile (`awdl`: median 3.9 ms, p99 83 ms, both).
+- **Early motion in order.** Motion that reaches a computer before the grant that starts its epoch used to be kept as its newest
+  sample only. That is the right total but not the path: a hand that went in and back out before the grant arrived became one move
+  straight out of the entry edge, which the entry guard refuses, and the travel was lost (425 units in every run of the crossing bench
+  on a link where motion runs up to 250 ms ahead of the control stream). The samples are now kept in order, up to 256 per peer, and
+  applied one by one after the grant. On one path motion is rarely more than a sample or two ahead of a grant (a grant that waits for
+  a retransmission is the exception); the case that showed it is the prototype below.
+- **Prototype, off by default: input over several network paths** (`SEAM_MULTIPATH=1` on both computers; without it nothing new is
+  sent and the relay bench cannot tell the build from the one before: `awdl`, clean and `bursts`, interleaved, every median within the
+  run-to-run range). With it, motion datagrams and copies of keys, buttons and scroll go to every address the two computers share that
+  answers; the first copy counts, once and in order. Relay bench with a simulated second path, `awdl`, 5 rounds: 1000 Hz pointer p99
+  93 ms and 13.5 frozen frames of 208 on one path, 2.9 ms and none with a cable beside it, 10.4 ms and none with mild Wi-Fi, no gain
+  in delay with a second address on the same radio; keys p99 83 → 0.8 ms with the cable. With the rare long absences (`awdl-long`):
+  395 → 3.0 ms, 46 frozen frames → 0. The session playout then stays out of the way (virtual bench: no packet held with a cable).
+  The hand-off echo works with it (crossing bench with real engines and a loopback second path, every position checked). **Never
+  run on two computers:** whether the systems send each copy out of the intended interface is unknown, and no UI shows it. A
+  security review found nothing above low severity and tightened it (the source-address check is relaxed only for a peer that
+  announced multipath and never for audio; only local-network addresses are offered or probed); it lists what must be decided
+  before the switch may default to on.
+- **One measured-link profile.** `awdl` and `awdl-long` mean the same in the relay bench and the weak-link bench
+  (`link_profile::awdl_ready`).
+- **The cause of the stutter, named in the app (simulated; the macOS part is type-checked only, nothing ran on a Mac).** While a
+  Mac's peer-to-peer Wi-Fi runs (AWDL: Handoff, AirPlay Receiver), its radio keeps leaving the network. Seam now recognises such a
+  session and says so in the connection popover of the affected computer (hover or focus it in the list): one sentence, then
+  "What helps": connect the Mac with a network cable; set the router's 5 GHz channel to 44 or 149; turn off Handoff; turn off
+  AirPlay Receiver (System Settings, General, AirDrop & Handoff). The note stays for five minutes after a session, never appears
+  as a banner or notification, and "Don't show again" removes it for good (Settings, General, "Connection tips" brings it back).
+  The channel advice is common practice, not documented by Apple, and none of the four has been tried on the measured Mac yet.
+  - On any computer the session is recognised from the timing of the heartbeats and keepalives that are sent anyway: late ones
+    and punctual ones fall on opposite sides of a cycle of about 262 ms. The hint is shown when the other computer is a Mac. On
+    the measured shape, 27 sessions: 27 found within 6 s while the Mac is idle or being driven; 19 found, after 16 s in the
+    middle, while the Mac sends audio or motion (the 8 missed are short).
+  - On the Mac itself the sent-packet counter of the `awdl0` interface is read once a second while a computer is connected, and
+    counts only together with seconds in which the Mac's connections were held up: 27 of 27 within 4 s in simulation. No new
+    permission, no prompt, nothing sent. Whether the real counter behaves as simulated is not verified.
+  - Not a session, in simulation: a calm link with the counter rising, loss of 1 to 8%, a slow link, jitter, pauses at random
+    times or on another grid, a single bad second (0 false seconds in about 180,000). Known limit: on a Mac a stutter of another
+    cause that starts beside a chance counter rise can be named as a session (11 of 240 such episodes).
+  - Each computer decides by itself: no wire change, no extra traffic. A peer that is not a Mac never gets this note; the plain
+    "connection is unsteady" line of 0.8.3 stays as it was.
+- `link-quality.tsv` has four new columns: `awdl_tx_pkts` (packets the Mac sent on `awdl0`), `awdl_rhythm` (0 to 200, about 120
+  in a session), `awdl_period_us` and `awdl_session` (0 no, 1 by the link's rhythm, 2 by the Mac's counter). The file of the older
+  version is kept once as `link-quality.previous.tsv`.
+
+Staying connected when the network misbehaves (branch `t3/connection-stability-hardening`). Protocol 8, no new wire message, every
+rule one-sided. **All of it is simulated:** real engines with the product's timing on loopback, mock devices, a relay that misbehaves
+on a script, a scripted user who moves, types, holds Shift and clicks (41 faults).
+A stalled TCP stream is a model (retransmissions 0.3, 0.9, 2.1, 4.5, 9.3 s after the first send), not a measurement. Nothing has
+run on two computers.
+
+- **Three computers, one broken link.** The user at computer B works on computer C; A and B lose each other. A used to repair the
+  focus of B and C over its whole link to C, C then refused B's input as old, and B was told nothing: pointer and keys stopped for
+  as long as the other link was down (2.3 s and 18 keys in the matrix, only because the fault ended there). Now a computer that
+  neither drives nor holds the cursor leaves the focus to the two that share it: freeze 8 to 18 ms, no key lost. A 0.8.5 computer
+  in the bystander's place behaves as before. `SEAM_BYSTANDER_REPAIRS_FOCUS=1` restores the old rule.
+- **A control stream that stands still ends the link.** Keys, buttons and focus travel on the TCP stream; datagrams alone used to
+  keep the link "connected", so the pointer moved and nothing typed arrived, and when the stream opened everything was replayed
+  (22 keys and clicks 9 s late, after the emergency hotkey). Now 6 s without a message on the stream (pings are 250 ms apart)
+  ends the link like a timeout: keys released, cursor home, a new connection dialled at once (up 0.1 to 0.3 s after the path
+  opens; in the model the old stream moved again only 18.9 s after it stopped). What was in the old stream is dropped.
+  `SEAM_CONTROL_TIMEOUT_MS=0` restores the old rule; a number sets another limit.
+- **A letter that is down when the network stops** stayed down on the other computer, repeating, until the link was declared dead
+  (4.0 s) or the stream moved (2.1 s after 1 s of silence, 4.5 s after 3 s). After 1 s of silence on the stream the receiving
+  computer now lets go of that peer's keys that repeat (all but modifiers): at most 1.4 s longer than under the hand. Mouse
+  buttons and modifiers are not touched, so a drag survives what it survived before. Cost: a key really held through more than
+  1 s of silence stops and must be pressed again. `SEAM_HELD_KEY_GUARD_MS=0` restores the old rule; a number sets another time.
+- **A computer that changed its address** was reached 1.2 to 2.7 s after its new address was known, because each dead old address
+  was waited out first. A peer's addresses are now tried 150 ms apart in the same order of preference, and a new address joins a
+  round already in flight (at most once in 2 s): 175 to 190 ms. `SEAM_DIAL_STAGGER_MS=0` restores one address at a time.
+- **One connection per drop.** A peer known from a typed address and from discovery was dialled by two tasks; every drop was
+  followed by two or three connections, each of which released keys and synced the focus again. The manual dialler now leaves
+  the peer to discovery's dialler while that one has the address. `SEAM_DIAL_TWICE=1` restores the old rule.
+- **UDP that does not get through is named.** While a link runs on its TCP fallback, the connection popover says that the fast
+  packets are not arriving and that a firewall or a VPN usually blocks them (syntax-checked; not seen in the running app). No
+  stuck state was found in the fallback logic: it returns to UDP 0.1 s after the path opens.
+- **Unchanged, and measured:** silence up to 3 s is ridden out with no key lost; after it keys come back later than the pointer
+  (2.1 s after 1 s, 4.4 s after 3 s in the model), because the stream waits for its next retransmission. A link silent for more
+  than 4 s is dropped at 4.0 s: every key and button released, cursor home, keys typed into it lost, reconnect 0.3 to 0.4 s after
+  the network returns (after 30 s of silence: 1.4 s with no announcement from the peer, 0.03 s with one). AWDL sessions: nothing dropped, keys at most as
+  late as the longest absence. 40 reconnects in a row: handles 278 to 278, memory +0.2 MiB.
+
 ## 0.8.5 (2026-12-11, protocol 8)
 - Fixed: a security weakness in how a space is found by its join code. Update every computer, then create a new join code.
 - Better: "Allow new computers" turns itself off after a computer joins, or after 10 minutes.

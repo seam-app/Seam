@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use seam_clipboard::DEFAULT_CLIPBOARD_MAX_FILE_MB;
+use seam_core::hotkeys::Hotkeys;
 use seam_net::{set_dir_restricted, write_file_restricted, DEFAULT_PORT};
-use seam_proto::{DisplayInfo, HostId, Layout, ModifierLayout, Os, SpaceOptions, SpaceState};
+use seam_proto::{DisplayInfo, HostId, Layout, ModifierLayout, Os, Platform, SpaceOptions, SpaceState};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -32,16 +33,26 @@ pub fn default_config_dir() -> PathBuf {
         .join("Seam")
 }
 
-/// Detect the compile-time target OS as [`Os`].
-pub const fn current_os() -> Os {
+/// What this build runs on.
+pub const fn current_platform() -> Platform {
     #[cfg(target_os = "macos")]
     {
-        Os::MacOs
+        Platform::MacOs
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        Os::Windows
+        Platform::Linux
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Platform::Windows
+    }
+}
+
+/// What this build says it runs on in protocol-8 messages: a Linux computer says `Windows`
+/// (see [`seam_proto::Os`]).
+pub const fn current_os() -> Os {
+    current_platform().wire_os()
 }
 
 /// Best-effort local computer hostname for initial config creation.
@@ -143,6 +154,12 @@ struct OptionsSerde {
     audio_send_enabled: bool,
     #[serde(default, alias = "update_channel")]
     update_channel: UpdateChannel,
+    #[serde(default = "default_true", alias = "connection_tips")]
+    connection_tips: bool,
+    #[serde(default)]
+    hotkeys: Hotkeys,
+    #[serde(default, alias = "shortcut_translation")]
+    shortcut_translation: bool,
 }
 
 /// User-configurable daemon options persisted in `config.json` and exposed in `Snapshot`.
@@ -175,6 +192,19 @@ pub struct Options {
     /// Update channel of this computer (default `stable`). Read by the app shell's updater; the
     /// engine only stores it.
     pub update_channel: UpdateChannel,
+    /// Whether a computer's connection popover explains a cause Seam recognised and what helps
+    /// (today: AWDL sessions of a Mac). Default `true`; "Don't show again" turns it off. Local
+    /// to this computer, never sent to others.
+    pub connection_tips: bool,
+    /// This keyboard's hotkeys for going to a computer and for "Stay here". Local to this
+    /// computer. Changed through `Engine::set_hotkey`, which checks them.
+    pub hotkeys: Hotkeys,
+    /// Whether keys that arrive from a computer of the other kind (a Mac's keyboard on a PC, a
+    /// PC's keyboard on a Mac) are translated so that shortcuts mean the same thing. Default
+    /// `false`. Local to this computer and applied here, where the keys are injected; never
+    /// sent to others. While it is on, the Space's `modifier_layout` does not apply to keys
+    /// that arrive here.
+    pub shortcut_translation: bool,
 }
 
 impl From<OptionsSerde> for Options {
@@ -190,6 +220,9 @@ impl From<OptionsSerde> for Options {
             port: raw.port,
             audio_send_enabled: raw.audio_send_enabled,
             update_channel: raw.update_channel,
+            connection_tips: raw.connection_tips,
+            hotkeys: raw.hotkeys.tidy(),
+            shortcut_translation: raw.shortcut_translation,
         }
     }
 }
@@ -207,6 +240,9 @@ impl Default for Options {
             port: DEFAULT_PORT,
             audio_send_enabled: true,
             update_channel: UpdateChannel::Stable,
+            connection_tips: true,
+            hotkeys: Hotkeys::default(),
+            shortcut_translation: false,
         }
     }
 }
@@ -287,7 +323,11 @@ impl SpaceConfig {
 pub struct KnownPeer {
     pub id: HostId,
     pub name: String,
+    /// As the peer's messages say it, so that older versions of Seam can read this file.
     pub os: Os,
+    /// What the peer announced beyond that (a Linux computer). Absent for Windows and macOS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
     #[serde(default)]
     pub displays: Vec<DisplayInfo>,
 }
@@ -559,6 +599,20 @@ mod tests {
         let migrated = Config::load_or_create(&dir, None, None).unwrap();
         assert!(!migrated.local_lock_arrangement);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connection_tips_are_on_until_turned_off_and_stay_off_after_a_save() {
+        // A config written before the option existed, and the default.
+        let old: Options = serde_json::from_str("{}").unwrap();
+        assert!(old.connection_tips);
+        assert!(Options::default().connection_tips);
+        // "Don't show again" in the UI writes `connectionTips: false`.
+        let off: Options = serde_json::from_str(r#"{"connectionTips":false}"#).unwrap();
+        assert!(!off.connection_tips);
+        assert_eq!(serde_json::to_value(&off).unwrap()["connectionTips"], false);
+        let reloaded: Options = serde_json::from_value(serde_json::to_value(&off).unwrap()).unwrap();
+        assert!(!reloaded.connection_tips);
     }
 
     #[test]

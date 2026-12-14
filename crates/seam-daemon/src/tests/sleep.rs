@@ -38,6 +38,7 @@ impl Pair {
                 reorder_depth: 3,
                 seed: 19,
                 block_udp: false,
+                ..Default::default()
             };
         }
         let b = Engine::start_with_backend(dir_b.clone(), back_b, receiver_opts).unwrap();

@@ -8,6 +8,7 @@ pub mod error;
 #[cfg(feature = "input-bench")]
 pub mod input_trace;
 pub mod membership;
+pub mod multipath;
 pub mod node;
 pub mod priority;
 pub mod qos;
@@ -48,7 +49,7 @@ pub use node::{
 };
 pub use priority::set_current_thread_high_priority;
 pub use qos::{
-    collect_network_hints, detect_awdl_active, detect_network_hints, dscp_to_tos,
+    awdl_tx_packets, collect_network_hints, detect_awdl_active, detect_network_hints, dscp_to_tos,
     set_sock_ref_dscp, set_socket_dscp, set_socket_service_type, ServiceType, DSCP_AF41, DSCP_CS1,
     DSCP_EF,
 };
@@ -56,13 +57,14 @@ pub use secret::{
     compute_code_tag_hex, generate_join_code, legacy_code_tag_hex, normalize_join_code, SpaceSecret, JOIN_CODE_CHARS,
 };
 pub use stats::{
-    BenchReport, LatencySummary, LinkTelemetry, MotionJitterTracker, MotionStatsSnapshot,
-    PeerLinkQuality, PeerLinkTelemetrySnapshot, PeerNetDiagnostics, RingRecorder,
+    delay_clock_us, BenchReport, DelaySample, DelaySamples, LatencySummary, LinkTelemetry, MotionJitterTracker,
+    MotionStatsSnapshot, PeerLinkQuality, PeerLinkTelemetrySnapshot, PeerNetDiagnostics, RingRecorder,
 };
 pub use transport::{
     CONN_MODE_JOIN, CONN_MODE_MEMBER, DEFAULT_PORT, HANDSHAKE_TIMEOUT, MAX_NOISE_MESSAGE,
     MAX_NOISE_PLAINTEXT, NOISE_PATTERN,
 };
+pub use multipath::MultipathConfig;
 pub use udp::{
     ReplayWindow, UdpFaultConfig, DEFAULT_UDP_FALLBACK_TIMEOUT, DEFAULT_UDP_KEEPALIVE_INTERVAL,
     MAX_AUDIO_DATAGRAM_PAYLOAD, MAX_UDP_PACKET, REPLAY_WINDOW_SIZE,
@@ -70,6 +72,11 @@ pub use udp::{
 
 #[cfg(test)]
 mod tests {
+    // The file sits in `src/tests/` because a `#[path]` through a folder that does not exist ("../x.rs" from this
+    // inline module) only resolves on Windows.
+    #[path = "multipath_tests.rs"]
+    mod multipath_net;
+
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -698,6 +705,7 @@ mod tests {
             drop_percent: 20,
             reorder_depth: 4,
             seed: 42,
+            ..Default::default()
         };
 
         let applied_sum = Arc::new(Mutex::new((0u64, 0.0f64, 0.0f64, 0usize)));

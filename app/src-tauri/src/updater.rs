@@ -176,6 +176,26 @@ pub struct UpdateSnapshot {
     pub progress: Option<f64>,
     pub message: Option<String>,
     pub interrupts: UpdateInterrupts,
+    /// This copy of Seam does not install updates itself: it says that one exists and where
+    /// to get it. See `installs_its_own_updates`.
+    #[serde(default)]
+    pub manual: bool,
+}
+
+/// What `begin_download` answers on a copy that does not install updates itself.
+pub const MANUAL_INSTALL_MESSAGE: &str = "This copy of Seam was installed from a .deb or .rpm package and does not update itself. Download the new package and install it over this one.";
+
+/// Whether this copy of Seam downloads and installs an update itself.
+///
+/// On Linux only the AppImage does: its update is one file of the person's own, replaced in
+/// place. A copy installed from a .deb or .rpm package would have to become root to update
+/// itself. The updater plugin does that by handing a package file in a folder of the same user
+/// to `pkexec`, where any other program of that user can replace the file while the password
+/// is being typed, and it asks for the password in a window of its own when `pkexec` is
+/// refused. Such a copy says that a new version exists and leaves installing it to the person
+/// and the system's package tools.
+pub fn installs_its_own_updates(linux: bool, appimage: bool) -> bool {
+    !linux || appimage
 }
 
 /// One-shot state saved right before restarting into an updated build.
@@ -361,6 +381,7 @@ pub struct UpdateMachine {
     progress_override: Option<f64>,
     message: Option<String>,
     updated_notice: bool,
+    manual: bool,
 }
 
 impl UpdateMachine {
@@ -377,7 +398,14 @@ impl UpdateMachine {
             progress_override: None,
             message: None,
             updated_notice: false,
+            manual: false,
         }
+    }
+
+    /// For a copy that does not install updates itself (see `installs_its_own_updates`).
+    pub fn with_manual_install(mut self, manual: bool) -> Self {
+        self.manual = manual;
+        self
     }
 
     pub fn channel(&self) -> UpdateChannel {
@@ -442,6 +470,7 @@ impl UpdateMachine {
             progress_override: progress,
             message: v["message"].as_str().map(ToString::to_string),
             updated_notice: false,
+            manual: v["manual"].as_bool().unwrap_or(false),
         }
     }
 
@@ -588,6 +617,7 @@ impl UpdateMachine {
                 None
             },
             interrupts: compute_interrupts(base_snapshot),
+            manual: self.manual,
         }
     }
 
@@ -664,6 +694,9 @@ impl UpdateMachine {
     pub fn begin_download(&mut self) -> Result<(), String> {
         if !self.configured {
             return Err("Automatic updates are not configured in this build.".into());
+        }
+        if self.manual {
+            return Err(MANUAL_INSTALL_MESSAGE.into());
         }
         if self.state == UpdateState::Downloading {
             return Err("An update is already being downloaded.".into());
@@ -745,7 +778,12 @@ impl UpdateController {
     pub fn new(app: &AppHandle, show_updated_notice: bool, channel: UpdateChannel) -> Self {
         let current = app.package_info().version.to_string();
         let configured = configured_pubkey_from_config(app).is_some_and(|k| is_pubkey_configured(&k));
-        let mut machine = UpdateMachine::new(current, configured).with_channel(channel);
+        // An AppImage is started with the path of its own file in `APPIMAGE`.
+        let own_updates =
+            installs_its_own_updates(cfg!(target_os = "linux"), std::env::var_os("APPIMAGE").is_some());
+        let mut machine = UpdateMachine::new(current, configured)
+            .with_channel(channel)
+            .with_manual_install(!own_updates);
         machine.set_updated_notice(show_updated_notice);
         Self {
             inner: Mutex::new(ControllerInner {
@@ -1955,6 +1993,43 @@ mod tests {
         assert_eq!(m.current(), "0.8.1");
         assert_eq!(m.available(), None);
         assert!(m.has_updated_notice());
+    }
+
+    #[test]
+    fn a_copy_installed_from_a_linux_package_announces_updates_and_installs_none() {
+        // Windows and macOS: as before. Linux: only the AppImage updates itself.
+        assert!(installs_its_own_updates(false, false));
+        assert!(installs_its_own_updates(true, true));
+        assert!(!installs_its_own_updates(true, false));
+
+        let base = json!({ "space": null });
+        let mut m = UpdateMachine::new("0.8.5", true).with_manual_install(true);
+        assert_eq!(m.begin_check(false), Ok(true));
+        m.finish_check_available("0.8.6".into(), Some("notes".into())).unwrap();
+        let snap = m.snapshot(&base);
+        // The person is told that a new version exists...
+        assert_eq!(snap.state, UpdateState::Available);
+        assert_eq!(snap.available.as_deref(), Some("0.8.6"));
+        assert!(snap.manual);
+        assert_eq!(serde_json::to_value(&snap).unwrap()["manual"], json!(true));
+        // ...and nothing is downloaded or installed, whatever asks for it.
+        assert_eq!(m.begin_download(), Err(MANUAL_INSTALL_MESSAGE.to_string()));
+        assert_eq!(m.state(), UpdateState::Available);
+
+        // The same steps on every other copy start the download, as before.
+        let mut m = UpdateMachine::new("0.8.5", true);
+        assert_eq!(m.begin_check(false), Ok(true));
+        m.finish_check_available("0.8.6".into(), None).unwrap();
+        assert!(!m.snapshot(&base).manual);
+        assert_eq!(m.begin_download(), Ok(()));
+        // A snapshot written before this field existed reads as "updates itself".
+        let old: UpdateSnapshot = serde_json::from_value(json!({
+            "current": "0.8.5", "configured": true, "available": null, "notes": null,
+            "state": "idle", "progress": null, "message": null,
+            "interrupts": serde_json::to_value(m.snapshot(&base).interrupts).unwrap(),
+        }))
+        .unwrap();
+        assert!(!old.manual);
     }
 
     #[test]

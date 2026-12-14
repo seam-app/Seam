@@ -24,6 +24,11 @@ struct Pair {
 impl Pair {
     /// A (a Mac with the trackpad) is left of B (Windows). A creates the Space and holds the cursor.
     fn new() -> Self {
+        Self::with_echo_on_b(true)
+    }
+
+    /// `b_echoes: false` makes B hand the cursor over as 0.8.5 did: it never sends an echo.
+    fn with_echo_on_b(b_echoes: bool) -> Self {
         let a_id = Uuid::from_u128(1101);
         let b_id = Uuid::from_u128(1102);
         let dir_a = temp_config_dir("handoff-a");
@@ -38,7 +43,8 @@ impl Pair {
             ..loopback_start_opts(id, name)
         };
         let a = Engine::start_with_backend(dir_a.clone(), back_a, opts(a_id, "trackpad")).unwrap();
-        let b = Engine::start_with_backend(dir_b.clone(), back_b, opts(b_id, "controlled")).unwrap();
+        let opts_b = EngineStartOptions { handoff_echo: b_echoes, ..opts(b_id, "controlled") };
+        let b = Engine::start_with_backend(dir_b.clone(), back_b, opts_b).unwrap();
         let code = a.create_space("Handoff", None).unwrap();
         b.join_space_at(&code, None, &[a.listen_addr().unwrap()])
             .unwrap();
@@ -317,4 +323,54 @@ fn a_secure_desktop_prompt_on_the_controlled_computer_hands_everything_back() {
         p.mock_a.emit(CapturedEvent::Move { x: 799.0, y: 300.0, dx: 10.0, dy: 0.0 });
         p.a.snapshot().active_host == p.b_id
     }));
+}
+
+/// B held the cursor that A drives and has given it back without an echo of its own (it hands
+/// over as 0.8.5 did), so A is still owed one. Returns the pair, an echo that B could forge
+/// (the amount in it is B's word) and where A's cursor rests.
+fn driver_that_is_owed_an_echo() -> (Pair, seam_proto::Motion, (u32, f64, f64), Instant) {
+    let p = Pair::with_echo_on_b(false);
+    p.cross_to_b();
+    let epoch_on_b = p.a.test_focus_epoch();
+    for _ in 0..10 {
+        p.hand(8.0, 0.0);
+    }
+    assert!(wait_until(WAIT, || p.mock_b.cursor_pos().1 >= 80.0));
+    for _ in 0..40 {
+        p.hand(-8.0, 0.0);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(wait_until(WAIT, || p.a.snapshot().active_host == p.a_id && !p.mock_a.is_grabbed()));
+    let home_at = Instant::now();
+    // What B carries back the old way has arrived.
+    std::thread::sleep(Duration::from_millis(200));
+    let settled = p.mock_a.cursor_pos();
+    let forged = seam_proto::Motion { epoch: epoch_on_b, seq: 1, cum_dx: 300.0, cum_dy: -200.0 };
+    (p, forged, settled, home_at)
+}
+
+/// Security review of the hand-off echo. The echo lets the computer that gave the cursor back
+/// say once how much of the driver's motion it applied; the driver applies the rest to its
+/// own cursor. While the driver's computer refuses remote input (here: a prompt on the secure
+/// desktop) the echo must move nothing, as the travel it replaces would not have. This held
+/// before the review too (the block ends the hand-off the echo belongs to); the test keeps it so.
+#[test]
+fn an_echo_moves_nothing_while_this_computer_refuses_remote_input() {
+    let (p, forged, settled, _) = driver_that_is_owed_an_echo();
+    p.mock_a.block_input(InputBlock::Desktop, true);
+    std::thread::sleep(Duration::from_millis(150));
+    p.a.test_inject_udp_motion(p.b_id, forged);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(p.mock_a.cursor_pos(), settled, "an echo moved the cursor while input was refused");
+}
+
+/// SEAM-09-06. The same echo long after the hand-off: the computer that once held the cursor
+/// must not keep a way to move the driver's cursor by an amount of its choosing.
+#[test]
+fn an_echo_long_after_the_hand_off_moves_nothing() {
+    let (p, forged, settled, home_at) = driver_that_is_owed_an_echo();
+    std::thread::sleep((home_at + Duration::from_millis(2_300)).saturating_duration_since(Instant::now()));
+    p.a.test_inject_udp_motion(p.b_id, forged);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(p.mock_a.cursor_pos(), settled, "a late echo moved the cursor");
 }

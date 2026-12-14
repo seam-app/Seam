@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.5"
+version = "0.8.6-beta.1"
 edition = "2021"
 license = "MIT"
 
@@ -63,3 +63,9 @@ opt-level = 2
 
 [profile.test.package.chacha20poly1305]
 opt-level = 2
+
+# Linux only. This crate zeroes a 1 MiB buffer before every read of the sound server's socket.
+# Without optimisation that takes longer than the 5 ms between two requests, so its read loop
+# never ends and playback starves: the sound tests would measure the build, not the program.
+[profile.dev.package.pulseaudio]
+opt-level = 3

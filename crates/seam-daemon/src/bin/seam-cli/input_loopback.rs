@@ -351,7 +351,12 @@ fn summarize(
     })
 }
 
-fn start(root: &Path, name: &str, network: Option<NetworkProfile>) -> Result<(Engine, MockHandle)> {
+fn start(
+    root: &Path,
+    name: &str,
+    network: Option<NetworkProfile>,
+    second_path: Option<std::net::SocketAddr>,
+) -> Result<(Engine, MockHandle)> {
     let dir = root.join(name);
     fs::create_dir_all(&dir)?;
     let display = DisplayInfo {
@@ -364,8 +369,14 @@ fn start(root: &Path, name: &str, network: Option<NetworkProfile>) -> Result<(En
         scale: 1.0,
         primary: true,
     };
+    // With shortcut translation measured, the keyboard's computer is of the other kind.
+    let os = match current_os() {
+        seam_daemon::Os::Windows if translate_shortcuts() && name == "joiner" => seam_daemon::Os::MacOs,
+        seam_daemon::Os::MacOs if translate_shortcuts() && name == "joiner" => seam_daemon::Os::Windows,
+        os => os,
+    };
     let (mock, backend) = MockPlatform::with_os_and_downloads(
-        current_os(),
+        os,
         vec![display],
         Some(dir.join("downloads")),
     );
@@ -383,10 +394,24 @@ fn start(root: &Path, name: &str, network: Option<NetworkProfile>) -> Result<(En
             },
             enable_mdns: false,
             host_name: Some(name.into()),
+            // The multipath prototype, with the relay's second socket as the only other path.
+            udp_fault: seam_net::UdpFaultConfig {
+                multipath: seam_net::MultipathConfig {
+                    enabled: second_path.map(|_| true),
+                    announce: second_path,
+                },
+                ..Default::default()
+            },
             ..Default::default()
         },
     )?;
     Ok((engine, mock))
+}
+
+/// `SEAM_INPUT_SHORTCUTS=1`: the injecting host translates shortcuts and the keyboard belongs
+/// to a computer of the other kind, so every key passes through the translator.
+fn translate_shortcuts() -> bool {
+    std::env::var("SEAM_INPUT_SHORTCUTS").is_ok_and(|v| v == "1")
 }
 
 fn wait_for(label: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
@@ -415,8 +440,16 @@ fn loopback(
     profile: Option<NetworkProfile>,
     audio: Option<AudioFlow>,
 ) -> Result<Output> {
-    let (a, mock_a) = start(root, "owner", profile)?;
-    let (b, mock_b) = start(root, "joiner", profile)?;
+    // SEAM_INPUT_PATH2 gives the two hosts a second network path through the relay and turns
+    // the multipath prototype on in both. Its socket must exist before the engines start.
+    let second_path = match (profile, network::SecondPath::from_env()?) {
+        (Some(_), Some(kind)) => Some((std::net::UdpSocket::bind("127.0.0.1:0")?, kind)),
+        (None, Some(_)) => anyhow::bail!("SEAM_INPUT_PATH2 needs --input-network"),
+        _ => None,
+    };
+    let path_addr = second_path.as_ref().map(|(s, _)| s.local_addr()).transpose()?;
+    let (a, mock_a) = start(root, "owner", profile, path_addr)?;
+    let (b, mock_b) = start(root, "joiner", profile, path_addr)?;
     let code = a.create_space("Input bench", None)?;
     let owner = a.listen_addr().context("missing listener")?;
     let relay = profile
@@ -425,6 +458,7 @@ fn loopback(
                 owner,
                 a.udp_listen_addr().context("missing UDP listener")?,
                 p,
+                second_path,
             )
         })
         .transpose()?;
@@ -440,6 +474,14 @@ fn loopback(
                     .any(|p| p.link.as_ref().is_some_and(|l| l.transport == "udp"))
             })
     })?;
+    if path_addr.is_some() {
+        wait_for("the second path", || a.live_paths() == 1 && b.live_paths() == 1)?;
+    }
+    if translate_shortcuts() {
+        let mut options = a.snapshot().options;
+        options.shortcut_translation = true;
+        a.set_options(options);
+    }
     let aid = a.snapshot().local.id;
     let bid = b.snapshot().local.id;
     let layout = Layout::new(

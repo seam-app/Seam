@@ -14,6 +14,7 @@ const ICON = {
   update:'<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M11.5 7A4.5 4.5 0 113.2 4.6M2.8 2v2.8h2.8"/></svg>',
   win: '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><rect x="1.5" y="1.5" width="6" height="6" rx=".6"/><rect x="8.5" y="1.5" width="6" height="6" rx=".6"/><rect x="1.5" y="8.5" width="6" height="6" rx=".6"/><rect x="8.5" y="8.5" width="6" height="6" rx=".6"/></svg>',
   mac: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M6 4v8M10 4v8M4 6h8M4 10h8M6 4A2 2 0 1 0 4 6M10 4A2 2 0 1 1 12 6M4 10A2 2 0 1 0 6 12M12 10A2 2 0 1 1 10 12"/></svg>',
+  linux: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.8c-1.6 0-2.5 1.2-2.5 2.9 0 1.5-.3 2.2-1.2 3.6-.9 1.4-1.3 2.6-1.3 3.7 0 .9.5 1.5 1.3 1.5h7.4c.8 0 1.3-.6 1.3-1.5 0-1.1-.4-2.3-1.3-3.7-.9-1.4-1.2-2.1-1.2-3.6 0-1.7-.9-2.9-2.5-2.9z"/><path d="M6.7 5h.01M9.3 5h.01M7 7l1 .7 1-.7"/></svg>',
   copy: '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="4.5" y="4.5" width="7.5" height="7.5" rx="1.5"/><path d="M9.5 2.5V2a.5.5 0 00-.5-.5H2.5a1 1 0 00-1 1V9a.5.5 0 00.5.5h.5"/></svg>',
   check: '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 7.4l3 3 6-6.4"/></svg>',
   cursor: '<svg width="14" height="18" viewBox="0 0 14 18"><path d="M1 1v14l3.6-3.4 2.4 5.4 2.2-1-2.4-5.3H12z" fill="currentColor" stroke="#000" stroke-width="1" stroke-linejoin="round"/></svg>',
@@ -30,7 +31,10 @@ const hosts = new Map();
 const peerRows = new Map();
 const hostOf = id => hosts.get(id);
 const allDisplays = () => [...hosts.values()].flatMap(host => host.displays);
-const osIcon = os => String(os).toLowerCase().startsWith('win') ? 'win' : 'mac';
+// The snapshot says "Windows", "MacOs" or "Linux". Anything unknown is drawn as a Mac, as before Linux existed.
+const osIcon = os => { const name = String(os).toLowerCase(); return name.startsWith('win') ? 'win' : name.startsWith('lin') ? 'linux' : 'mac'; };
+// Window controls and key names: Linux uses the Windows set (PC keyboard, controls on the right).
+const osChrome = os => osIcon(os) === 'mac' ? 'mac' : 'win';
 let snapshot, drag, queuedSnapshot, conflicted = false, applying = false, optionsPending = false;
 let fit = {x:0, y:0, scale:.1, ox:0, oy:0};
 
@@ -114,7 +118,7 @@ function receive(next) {
   const previousSnapshot = snapshot;
   snapshot = next;
   syncLinkPolling();
-  win.dataset.chrome = osIcon(local.os);
+  win.dataset.chrome = osChrome(local.os);
   win.dataset.view = next.space ? 'arrange' : sameSpace && win.dataset.view === 'join' ? 'join' : 'welcome';
   if (!sameSpace) {
     setTab('arrange'); hideJoinError(); hideToast(); resetJoin(); closeModal(false);
@@ -130,7 +134,7 @@ function receive(next) {
   for (const label of $$('.code > span')) label.textContent = codeText;
   for (const button of $$('.code .copy')) button.hidden = !!next.space && !next.space.code;
   renderCodeAdvice();
-  trackLinks(); renderPeers(); renderBanners();
+  trackLinks(); renderPeers(); renderBanners(); renderStay();
   renderTransfers();
   renderSettings();
   renderUpdate(next.update);
@@ -179,6 +183,7 @@ async function refresh() {
 }
 
 function setTab(tab) {
+  if (tab !== 'settings' && typeof setRecording === 'function') setRecording(null);
   closePop(); setPicker(false);
   if (win.dataset.tab === 'settings' && tab !== 'settings') { clearManualUpToDate(); hideSpacePassword(); }
   win.dataset.tab = tab;
@@ -194,6 +199,8 @@ const keymaps = {
   ctrlCmdSwap: ['Command', 'Control', 'Option'],
   none: ['Control', 'Command', 'Option']
 };
+// "By meaning" moves the modifiers as Ctrl ⇄ Cmd does and translates shortcuts on top (shortcuts.js).
+keymaps.meaning = keymaps.ctrlCmdSwap;
 function renderKeymap(mode) {
   const map = $('#keymap');
   if (map.dataset.mode === mode) return;
@@ -276,14 +283,17 @@ function renderSettings() {
     const disabled = field === 'clipboardMaxFileMb' && !options.clipboardSync;
     group.setAttribute('aria-disabled', disabled);
     const buttons = [...group.children];
-    const index = buttons.findIndex(b => choiceValue(b,field) === options[field]);
+    const shown = field === 'modifierLayout' ? shownLayout(options) : options[field];
+    const index = buttons.findIndex(b => choiceValue(b,field) === shown);
     buttons.forEach((b,i) => {
       b.setAttribute('aria-checked', i === index);
       b.tabIndex = i === Math.max(0,index) ? 0 : -1;
       b.disabled = optionsPending || disabled;
     });
   }
-  renderKeymap(options.modifierLayout);
+  renderKeymap(shownLayout(options));
+  renderShortcuts(options);
+  renderHotkeys();
   renderAudio();
 }
 
@@ -380,19 +390,45 @@ function renderTransfers() {
 async function setOption(field, value) {
   if (optionsPending || audioPending) return;
   optionsPending = true; renderSettings();
-  try { await invoke('set_options',{options:{...snapshot.options,[field]:value}}); await refresh(); }
+  const patch = field === 'modifierLayout' ? layoutPatch(value) : {[field]:value};
+  try { await invoke('set_options',{options:{...snapshot.options,...patch}}); await refresh(); }
   catch (e) { toast(String(e)); }
   finally { optionsPending = false; renderSettings(); }
 }
 let permGrantClicked = false;
+const MAC_PERM_HINT = $('#perm-hint').textContent;
+// Linux has no permissions to grant in a settings window. What the session can and cannot do is
+// decided by the kind of session, and the engine explains it in `permissions.note`.
+function renderLinuxSession(p) {
+  const captureInactive = p.captureActive === false;
+  const controls = p.inputMonitoring && !captureInactive;
+  const showBanner = !p.accessibility || !controls || !!p.note;
+  win.dataset.banner = showBanner ? 'perm' : '';
+  $('.banner .ttl').textContent = 'This session';
+  const chips = [['Can be controlled', p.accessibility], ['Controls other computers', controls]].map(([label, ok]) => {
+    const chip = node('span', 'chip ' + (ok ? 'ok' : 'missing'));
+    chip.append(node('span', 'perm-dot'), label);
+    return chip;
+  });
+  $('.perm-list').replaceChildren(...chips);
+  $('#perm-ax').hidden = $('#perm-im').hidden = true;
+  // Capture that could start but did not: a restart tries again.
+  $('#perm-restart').hidden = !(p.inputMonitoring && captureInactive);
+  $('#perm-hint').textContent = p.note || '';
+  $('#perm-hint').hidden = !p.note;
+}
 function renderPermissions() {
   const p = snapshot.permissions;
+  if (osIcon(snapshot.local.os) === 'linux') return renderLinuxSession(p);
   const missingAny = !p.accessibility || !p.inputMonitoring;
   const needsRestart = !!p.needsRestart;
   const captureInactive = p.captureActive === false;
   const showBanner = win.dataset.chrome === 'mac' && (missingAny || needsRestart || captureInactive);
   win.dataset.banner = showBanner ? 'perm' : '';
   if (!showBanner) permGrantClicked = false;
+  $('.banner .ttl').textContent = 'Permissions';
+  $('#perm-hint').textContent = MAC_PERM_HINT;
+  $('#perm-hint').hidden = false;
 
   const chips = [['Accessibility', p.accessibility], ['Input Monitoring', p.inputMonitoring]].map(([label, ok]) => {
     const chip = node('span', 'chip ' + (ok ? 'ok' : 'missing'));
@@ -823,6 +859,7 @@ async function start() {
   });
   await event.listen('layout-apply-error', ({payload}) => layoutError(payload));
   await event.listen('protocol-version-mismatch', ({payload}) => protocolMismatch(payload));
+  await event.listen('hotkey-cue', ({payload}) => showCue(payload));
   await event.listen('engine-error', ({payload}) => {
     if (!isReportedError(String(payload))) toast(String(payload));
   });

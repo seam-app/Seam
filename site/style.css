@@ -150,8 +150,9 @@ kbd.inline{display:inline;height:auto;padding:1px 5px;font:400 12px/1.4 var(--mo
 .installer-note{margin-top:14px;font-size:13px;color:var(--text-2)}
 
 /* show the panel and note that match html[data-os] (set in <head>, changed by the tabs) */
-html[data-os="win"] [data-os-panel="mac"],html[data-os="win"] [data-note-mac],html[data-os="win"] [data-where-mac],
-html[data-os="mac"] [data-os-panel="win"],html[data-os="mac"] [data-note-win],html[data-os="mac"] [data-where-win]{display:none}
+html[data-os]:not([data-os="win"]) :is([data-os-panel="win"],[data-note-win],[data-where-win]),
+html[data-os]:not([data-os="mac"]) :is([data-os-panel="mac"],[data-note-mac],[data-where-mac]),
+html[data-os]:not([data-os="linux"]) :is([data-os-panel="linux"],[data-note-linux],[data-where-linux]){display:none}
 .no-js .installer [role="tablist"],.no-js .installer-where{display:none}
 .no-js .installer .panel-label{display:block;margin:4px 4px 6px;font-size:12px;color:var(--text-2)}
 .no-js .installer-panel + .installer-panel{margin-top:10px}
@@ -288,6 +289,7 @@ h3{font-weight:600;letter-spacing:-.015em;color:var(--text-1)}
 /* ============================================================ install */
 .platforms{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:64px}
 .platform{display:flex;flex-direction:column;padding:28px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface-1)}
+.platform-wide{grid-column:1/-1}
 .platform-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;color:var(--text-1)}
 .platform-head h3{margin-right:4px;font-size:20px;letter-spacing:-.02em}
 .platform .label{margin:24px 0 8px;font-size:12px;font-weight:500;color:var(--text-2);letter-spacing:.02em}

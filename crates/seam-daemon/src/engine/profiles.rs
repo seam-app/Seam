@@ -428,7 +428,7 @@ pub(super) fn reconcile(shared: &SharedEngine, state: &mut EngineState, changed:
     state.pending_profile = None;
     state.layout = next;
     state.config.layout = Some(state.layout.clone());
-    shared.hot.lock().expect("hot lock").set_layout(state.layout.clone());
+    shared.hot.lock().expect("hot lock").set_space(state);
 }
 
 pub(super) fn receive(shared: &SharedEngine, profile: LayoutProfile, update: TopologyUpdate) {
@@ -518,13 +518,13 @@ pub(super) fn receive(shared: &SharedEngine, profile: LayoutProfile, update: Top
                     next.set_host_locked(state.local_host.id, state.config.local_lock_arrangement);
                 }
                 state.layout = next;
-                shared.hot.lock().expect("hot lock").set_layout(state.layout.clone());
+                shared.hot.lock().expect("hot lock").set_space(&state);
                 if corrected {
                     state.publish_topology();
                 }
             }
         }
-        snapshot_peers_and_layout(&mut state)
+        snapshot_peers_and_layout(shared, &mut state)
     };
     shared.persister.schedule(snap.0, snap.1);
     let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
@@ -586,7 +586,7 @@ pub(super) fn initialize(shared: &SharedEngine) {
     } else {
         state.layout = live_layout(&state, state.layout.clone(), None);
         state.config.layout = Some(state.layout.clone());
-        shared.hot.lock().expect("hot lock").set_layout(state.layout.clone());
+        shared.hot.lock().expect("hot lock").set_space(&state);
     }
     let snap = state.next_config_snapshot();
     clamp_cursor(shared, &state.local_host.displays);
