@@ -19,6 +19,8 @@ pub mod target {
     pub const GNOME_COPIED_FILES: &str = "x-special/gnome-copied-files";
     /// What Dolphin adds when files were cut, not copied.
     pub const KDE_CUT_SELECTION: &str = "application/x-kde-cutselection";
+    /// What KeePassXC and KDE's own programs offer beside a password. Never content to read.
+    pub const KDE_PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 }
 
 /// What to fetch from a clipboard owner, decided from the list of targets it offers. The order is

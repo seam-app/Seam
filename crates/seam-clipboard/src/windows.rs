@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::formats::{dib_to_png, encode_dropfiles_wide, format_cf_html, parse_cf_html, png_to_dib};
-use crate::{quick_content_fingerprint, ClipboardBackend, ClipboardContent};
+use crate::{marks, quick_content_fingerprint, ClipboardBackend, ClipboardContent, MarkedContent};
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
@@ -216,9 +216,30 @@ fn read_unicode_text() -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-fn read_windows_clipboard() -> Result<Option<ClipboardContent>> {
+/// The content and its mark, read while the clipboard is open, so nobody can change it between.
+fn read_windows_clipboard_marked() -> Result<Option<MarkedContent>> {
     let _guard = ClipboardGuard::open()?;
+    let Some(content) = read_open_clipboard()? else { return Ok(None) };
+    Ok(Some(MarkedContent { content, private: open_clipboard_is_private() }))
+}
 
+/// Caller holds an open [`ClipboardGuard`].
+fn open_clipboard_is_private() -> bool {
+    let format = |name: &str| unsafe { RegisterClipboardFormatW(&HSTRING::from(name)) };
+    let present = |format: u32| unsafe { IsClipboardFormatAvailable(format) }.is_ok();
+    for name in marks::WINDOWS_PRIVATE_FORMATS {
+        let id = format(name);
+        if id == 0 || present(id) {
+            return true;
+        }
+    }
+    let history = format(marks::WINDOWS_HISTORY_FORMAT);
+    history == 0
+        || (present(history) && !marks::windows_history_allowed(read_global_bytes(history).as_deref()))
+}
+
+/// Caller holds an open [`ClipboardGuard`].
+fn read_open_clipboard() -> Result<Option<ClipboardContent>> {
     if unsafe { IsClipboardFormatAvailable(ole::marker()) }.is_ok() {
         return Ok(None);
     }
@@ -276,8 +297,8 @@ fn read_windows_clipboard() -> Result<Option<ClipboardContent>> {
 }
 
 impl ClipboardBackend for WindowsClipboard {
-    fn read(&self) -> Result<Option<ClipboardContent>> {
-        read_windows_clipboard()
+    fn read_marked(&self) -> Result<Option<MarkedContent>> {
+        read_windows_clipboard_marked()
     }
 
     fn write(&self, content: &ClipboardContent) -> Result<()> {
@@ -554,9 +575,10 @@ unsafe extern "system" fn clipboard_wnd_proc(
                 };
                 if !seq_matched {
                     let fp_matched = if let Some(expected) = expected_fp {
-                        match read_windows_clipboard() {
+                        match read_windows_clipboard_marked() {
                             Ok(Some(ref current))
-                                if quick_content_fingerprint(current) == expected =>
+                                if !current.private
+                                    && quick_content_fingerprint(&current.content) == expected =>
                             {
                                 let _lock = data
                                     .suppress

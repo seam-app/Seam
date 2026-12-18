@@ -265,6 +265,7 @@ fn hide_window(app: &AppHandle) {
         bridge.set_app_window_focused(false);
     }
     if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("seam-window-hidden", ());
         let _ = window.hide();
         #[cfg(target_os = "windows")]
         let _ = window.set_skip_taskbar(true);
@@ -387,6 +388,10 @@ fn main() {
             bridge::set_hotkey,
             bridge::reset_hotkey,
             bridge::record_hotkeys,
+            bridge::clipboard_history,
+            bridge::restore_clipboard_item,
+            bridge::remove_clipboard_item,
+            bridge::clear_clipboard_history,
             bridge::set_stay,
             bridge::get_shortcuts,
             bridge::cancel_transfer,

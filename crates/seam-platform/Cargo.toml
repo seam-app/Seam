@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+seam-core.workspace = true
 seam-proto.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -37,12 +38,16 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+# The focus cue: its window's layer, its animation, its text and the main queue.
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-text = { version = "0.3", default-features = false, features = ["std", "CTFont", "CTLine", "CTStringAttributes", "objc2-core-graphics"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CAAnimation", "CALayer", "CAMediaTiming", "CATransaction", "objc2-core-foundation"] }
 objc2 = "0.6"
 block2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSGraphics", "NSScreen", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSColor", "NSEvent", "NSGraphics", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace", "objc2-quartz-core"] }
 objc2-application-services = { version = "0.3", default-features = false, features = ["std", "AXUIElement", "HIServices"] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "CFBase", "CFCGTypes", "CFDate", "CFDictionary", "CFMachPort", "CFNotificationCenter", "CFNumber", "CFRunLoop", "CFString", "libc"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBase", "CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGGeometry", "CGRemoteOperation", "CGSession", "bitflags", "libc"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "CFAttributedString", "CFBase", "CFCGTypes", "CFDate", "CFDictionary", "CFMachPort", "CFNotificationCenter", "CFNumber", "CFRunLoop", "CFString", "libc"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBase", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage", "CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGGeometry", "CGRemoteOperation", "CGSession", "bitflags", "libc"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSGeometry", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSString", "NSThread", "NSValue", "NSNotification", "NSDistributedNotificationCenter", "NSOperation", "block2"] }
 tracing.workspace = true
 

@@ -50,6 +50,7 @@ use super::logic::{
     CG_MOUSE_SUBTYPE_DEFAULT, CG_SCROLL_PHASE_BEGAN, CG_SCROLL_PHASE_CANCELLED,
     CG_SCROLL_PHASE_CHANGED, CG_SCROLL_PHASE_ENDED, CG_SCROLL_PHASE_MAY_BEGIN,
 };
+use crate::remainder::MoveDeltas;
 use crate::{Inject, MoveOutcome, SEAM_MAGIC};
 
 // Compile-time checks verifying pure-logic constants match Apple's CoreGraphics SDK enums.
@@ -157,6 +158,7 @@ struct InjectState {
     held_buttons: HeldButtons,
     last_click: Option<LastClick>,
     modifiers: ModifierState,
+    move_deltas: MoveDeltas,
     scroll: MacScrollInjector,
     scroll_end_deadline: Option<Instant>,
     timer_stopped: bool,
@@ -175,6 +177,7 @@ impl InjectState {
             held_buttons: HeldButtons::default(),
             last_click: None,
             modifiers: ModifierState::new(initial_caps),
+            move_deltas: MoveDeltas::default(),
             scroll: MacScrollInjector::new(),
             scroll_end_deadline: None,
             timer_stopped: false,
@@ -527,7 +530,7 @@ fn create_event_source() -> Option<CFRetained<CGEventSource>> {
     Some(source)
 }
 
-fn query_os_cursor_global() -> Option<(f64, f64)> {
+pub(super) fn query_os_cursor_global() -> Option<(f64, f64)> {
     let ev = CGEvent::new(None)?;
     let pt = CGEvent::location(Some(&ev));
     Some((pt.x, pt.y))
@@ -601,8 +604,7 @@ impl Inject for MacInject {
                 );
             }
             set_default_mouse_subtype(&ev);
-            let delta_x = if dx.is_finite() { dx.round() as i64 } else { 0 };
-            let delta_y = if dy.is_finite() { dy.round() as i64 } else { 0 };
+            let (delta_x, delta_y) = st.move_deltas.step(dx, dy);
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaX, delta_x);
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaY, delta_y);
             CGEvent::set_flags(Some(&ev), flags);
@@ -736,6 +738,12 @@ impl Inject for MacInject {
 
     fn key_repeat(&self, usage: u16) {
         self.inject_key(usage, true, true);
+    }
+
+    fn keep_remainders(&self, on: bool) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.move_deltas.set_keep(on);
+        st.scroll.set_keep(on);
     }
 
     fn cursor_pos(&self) -> (u32, f64, f64) {

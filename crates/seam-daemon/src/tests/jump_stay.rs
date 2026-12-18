@@ -11,6 +11,8 @@ use super::*;
 use crate::mock::MockHandle;
 use seam_platform::InputBlock;
 
+mod focus_cue;
+
 const WAIT: Duration = Duration::from_secs(5);
 const CTRL: u16 = hid::KEY_LEFT_CONTROL;
 const ALT: u16 = hid::KEY_LEFT_ALT;
@@ -18,22 +20,22 @@ const SHIFT: u16 = hid::KEY_LEFT_SHIFT;
 const MASK: u16 = hid::KEY_F24;
 
 /// Computers 0, 1 and 2 stand left to right: Windows, a Mac, Windows.
-struct Trio {
-    engine: Vec<Engine>,
-    mock: Vec<MockHandle>,
-    id: Vec<Uuid>,
-    dir: Vec<PathBuf>,
+pub(super) struct Trio {
+    pub(super) engine: Vec<Engine>,
+    pub(super) mock: Vec<MockHandle>,
+    pub(super) id: Vec<Uuid>,
+    pub(super) dir: Vec<PathBuf>,
     /// Keys of each computer's own keyboard that Seam let through to its own system.
     typed: Vec<Vec<(u16, bool)>>,
 }
 
 impl Trio {
-    fn new(combine: bool) -> Self {
+    pub(super) fn new(combine: bool) -> Self {
         Self::with_old(combine, [false; 3])
     }
 
     /// `old[i]` makes computer `i` know nothing of jump keys and the pin, as 0.8.5 did.
-    fn with_old(combine: bool, old: [bool; 3]) -> Self {
+    pub(super) fn with_old(combine: bool, old: [bool; 3]) -> Self {
         let os = [Os::Windows, Os::MacOs, Os::Windows];
         let mut trio = Self { engine: Vec::new(), mock: Vec::new(), id: Vec::new(), dir: Vec::new(), typed: vec![Vec::new(); 3] };
         for i in 0..3 {
@@ -90,7 +92,7 @@ impl Trio {
     }
 
     /// A key of computer `i`'s own keyboard. Returns whether Seam swallowed it.
-    fn key(&mut self, i: usize, usage: u16, down: bool) -> bool {
+    pub(super) fn key(&mut self, i: usize, usage: u16, down: bool) -> bool {
         let swallowed = self.mock[i].emit(CapturedEvent::Key { usage, down });
         if !swallowed {
             self.typed[i].push((usage, down));
@@ -99,7 +101,7 @@ impl Trio {
     }
 
     /// Ctrl+Alt+Shift+`key` on computer `i`'s keyboard, pressed and released like a hand does.
-    fn hotkey(&mut self, i: usize, key: u16) {
+    pub(super) fn hotkey(&mut self, i: usize, key: u16) {
         for modifier in [CTRL, ALT, SHIFT] {
             self.key(i, modifier, true);
         }
@@ -114,7 +116,7 @@ impl Trio {
         self.engine.iter().map(|e| e.snapshot().active_host).collect()
     }
 
-    fn wait_active(&self, host: usize) {
+    pub(super) fn wait_active(&self, host: usize) {
         assert!(
             wait_until(WAIT, || self.active().iter().all(|a| *a == self.id[host])
                 && (0..3).all(|i| self.mock[i].is_grabbed() == (i != host))),
@@ -157,7 +159,7 @@ impl Trio {
     }
 
     /// Nothing is left down on any computer, and none of them ever saw `hotkey_keys`.
-    fn assert_clean(&self, hotkey_keys: &[u16]) {
+    pub(super) fn assert_clean(&self, hotkey_keys: &[u16]) {
         // Key releases travel behind the focus change.
         std::thread::sleep(Duration::from_millis(150));
         for i in 0..3 {
@@ -185,7 +187,7 @@ impl Trio {
         self.mock[i].emit(CapturedEvent::Move { x: 799.0, y: 300.0, dx: 12.0, dy: 0.0 })
     }
 
-    fn cue(events: &mut tokio::sync::broadcast::Receiver<EngineEvent>) -> Option<(String, Option<Uuid>)> {
+    pub(super) fn cue(events: &mut tokio::sync::broadcast::Receiver<EngineEvent>) -> Option<(String, Option<Uuid>)> {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             match events.try_recv() {
@@ -371,6 +373,22 @@ fn stay_here_turns_the_edges_off_and_every_computer_shows_it() {
         }));
         t.assert_clean(&[hid::KEY_0, hid::KEY_2]);
     }
+}
+
+/// The pin was announced once, when it was made. A computer that repaired its focus after that
+/// (a link was gone for a moment) took the cursor's place back from the next `Focus`, but showed
+/// no pin any more, for as long as the pin lasted.
+#[test]
+fn a_computer_that_lost_sight_of_the_pin_shows_it_again() {
+    let t = Trio::new(true);
+    t.engine[0].set_stay(true).unwrap();
+    t.wait_stay(Some(0), &[0, 1, 2]);
+    t.engine[1].test_forget_stay(t.id[0]);
+    t.wait_stay(None, &[1]);
+    // With every tenth report at the latest, one a second.
+    assert!(wait_until(Duration::from_secs(15), || {
+        t.engine[1].snapshot().stay.map(|stay| stay.host) == Some(t.id[0])
+    }));
 }
 
 #[test]
@@ -578,4 +596,67 @@ fn hotkeys_are_changed_checked_saved_and_paused_while_settings_record() {
     assert_eq!(text(&engine)["back"], "Ctrl+Alt+Shift+Backquote");
     engine.shutdown();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_computer_takes_the_cursor_again_after_its_own_emergency_release() {
+    for combine in [true, false] {
+        let mut t = Trio::new(combine);
+        t.mock[1].emit(CapturedEvent::EmergencyRelease);
+        t.wait_cursor(1);
+        t.mock[0].emit(CapturedEvent::EmergencyRelease);
+        t.wait_cursor(0);
+        assert!(!t.mock[1].is_grabbed(), "its own keyboard and mouse stay with it");
+
+        // The jump, and the way back.
+        t.hotkey(0, hid::KEY_2);
+        t.wait_cursor(1);
+        assert!(t.mock[0].is_grabbed());
+        t.hotkey(0, hid::KEY_1);
+        t.wait_cursor(0);
+        // The border.
+        let _ = t.push_right(0);
+        t.wait_cursor(1);
+        assert!(!t.mock[1].is_grabbed());
+    }
+}
+
+#[test]
+fn jump_back_lands_at_cursor_moved_by_focus_take_replay() {
+    let mut t = Trio::new(false);
+    t.wait_active(0);
+    assert!(t.mock[2].is_grabbed());
+    let (_, start_x, start_y) = t.mock[2].cursor_pos();
+
+    // Moving grabbed computer 2's mouse with combine_devices=false triggers FocusTake ->
+    // FocusGrant -> ReplayLocal(MoveRel), shifting computer 2's cursor without a subsequent
+    // local capture Move event.
+    t.mock[2].emit(CapturedEvent::Move {
+        x: start_x,
+        y: start_y,
+        dx: -200.0,
+        dy: -40.0,
+    });
+    t.wait_active(2);
+    assert!(
+        wait_until(WAIT, || {
+            let (_, x, y) = t.mock[2].cursor_pos();
+            (x - (start_x - 200.0)).abs() <= 2.0 && (y - (start_y - 40.0)).abs() <= 2.0
+        }),
+        "replayed move must move computer 2's cursor, got {:?}",
+        t.mock[2].cursor_pos()
+    );
+    let (_, moved_x, moved_y) = t.mock[2].cursor_pos();
+
+    // Jump from computer 1 to computer 1, then Back to computer 2: must land at (moved_x, moved_y),
+    // NOT at the stale pre-replay position (start_x, start_y)!
+    t.hotkey(1, hid::KEY_2);
+    t.wait_active(1);
+    t.hotkey(1, hid::KEY_GRAVE);
+    t.wait_active(2);
+    let (_, back_x, back_y) = t.mock[2].cursor_pos();
+    assert!(
+        (back_x - moved_x).abs() <= 2.0 && (back_y - moved_y).abs() <= 2.0,
+        "Jump Back landed at ({back_x:.1}, {back_y:.1}), expected ({moved_x:.1}, {moved_y:.1}) (stale start was ({start_x:.1}, {start_y:.1}))"
+    );
 }

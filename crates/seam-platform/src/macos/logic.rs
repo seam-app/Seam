@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use seam_proto::keymap::{self, hid};
 use seam_proto::{Button, DisplayInfo, MomentumPhase, PointerDevice, ScrollEvent, ScrollPhase};
 
+use crate::remainder::whole_steps;
 use crate::{BlockedEdge, CapturedEvent, DisplayPosition, MoveOutcome};
 
 // Device-dependent modifier flag bitmasks from `<IOKit/hidsystem/IOLLEvent.h>`.
@@ -1519,11 +1520,14 @@ struct AxisAccumulator {
     rem_y: f64,
     last_scale: f64,
     last_time: Option<Instant>,
+    /// See [`crate::Inject::keep_remainders`].
+    keep: bool,
 }
 
 impl AxisAccumulator {
     fn new() -> Self {
         Self {
+            keep: false,
             rem_x: 0.0,
             rem_y: 0.0,
             last_scale: 0.0,
@@ -1542,7 +1546,7 @@ impl AxisAccumulator {
     fn step(&mut self, dx: f64, dy: f64, scale: f64, now: Instant) -> (i32, i32) {
         let stale = self
             .last_time
-            .is_some_and(|t| now.duration_since(t) > SCROLL_REMAINDER_IDLE);
+            .is_some_and(|t| !self.keep && now.duration_since(t) > SCROLL_REMAINDER_IDLE);
         if stale || (self.last_scale - scale).abs() > f64::EPSILON {
             self.clear();
         }
@@ -1565,8 +1569,8 @@ impl AxisAccumulator {
         let total_x = unit_x + self.rem_x;
         let total_y = unit_y + self.rem_y;
 
-        let step_x = total_x.trunc();
-        let step_y = total_y.trunc();
+        let step_x = whole_steps(total_x, self.keep);
+        let step_y = whole_steps(total_y, self.keep);
 
         self.rem_x = total_x - step_x;
         self.rem_y = total_y - step_y;
@@ -1599,6 +1603,14 @@ impl MacScrollInjector {
             synthesized_gesture: false,
             idle_deadline: None,
         }
+    }
+
+    /// See [`crate::Inject::keep_remainders`].
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn set_keep(&mut self, keep: bool) {
+        self.mouse_accum.clear();
+        self.mouse_accum.keep = keep;
+        self.trackpad_accum.keep = keep;
     }
 
     /// Current idle deadline for a synthesized trackpad gesture, if any.
@@ -2533,6 +2545,33 @@ mod tests {
                 decode_cg_momentum_phase(encode_cg_momentum_phase(mom)),
                 mom
             );
+        }
+    }
+
+    /// Input from another computer scrolled at a quarter of its speed: one notch every half
+    /// second is a quarter of a line each, and the pause must not eat it.
+    #[test]
+    fn slowed_scrolling_adds_up_across_pauses_when_remainders_are_kept() {
+        let notch = |dy: f32| ScrollEvent { dy, device: PointerDevice::Mouse, ..ScrollEvent::default() };
+        let lines = |inj: &mut MacScrollInjector, dy: f32, count: u64| {
+            let t0 = Instant::now();
+            (0..count)
+                .flat_map(|i| inj.process(notch(dy), t0 + Duration::from_millis(500 * i)).as_vec())
+                .map(|op| match op {
+                    MacScrollOp::MouseLines { wheel1, .. } => i64::from(wheel1),
+                    other => panic!("a wheel stays a wheel: {other:?}"),
+                })
+                .sum::<i64>()
+        };
+        let mut plain = MacScrollInjector::new();
+        assert_eq!(lines(&mut plain, 30.0, 40), 0, "without it every pause eats the fraction");
+        for percent in (5..=60).map(|k| k * 5) {
+            let mut kept = MacScrollInjector::new();
+            kept.set_keep(true);
+            let step = 120.0 * percent as f32 / 100.0;
+            assert_eq!(lines(&mut kept, -step, 100), -i64::from(percent), "{percent} %");
+            // Turning round drops what is left, so the first step back is not eaten.
+            assert_eq!(lines(&mut kept, step, 100), i64::from(percent), "{percent} % back");
         }
     }
 

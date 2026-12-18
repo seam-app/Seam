@@ -9,6 +9,8 @@
 #[cfg(target_os = "macos")]
 mod capture;
 #[cfg(target_os = "macos")]
+mod cue;
+#[cfg(target_os = "macos")]
 mod displays;
 #[cfg(target_os = "macos")]
 mod ffi;

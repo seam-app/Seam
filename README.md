@@ -107,7 +107,7 @@ sudo sh /usr/share/seam/wayland-control.sh enable
 [Releases page](https://github.com/seam-app/Seam/releases), for example:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/seam-app/Seam/main/scripts/install-linux.sh | SEAM_VERSION=0.8.6-beta.1 bash
+curl -fsSL https://raw.githubusercontent.com/seam-app/Seam/main/scripts/install-linux.sh | SEAM_VERSION=0.8.6-beta.2 bash
 ```
 
 **Firewall** with `ufw` (Ubuntu, Linux Mint):
@@ -235,6 +235,9 @@ Closing the window keeps Seam running in the tray. Choose **Quit** in the tray m
   counted from the left. You can change the keys. From 0.8.6.
 - **Stay here.** Pin the cursor to one computer, so that a screen edge does not take it away in a game or a full-screen
   video. From 0.8.6.
+- **Clipboard history.** Get back any of the last 20 texts and images a computer's clipboard held, from any of your
+  computers. In memory only, and never what a password manager marks as private. Off by default: turn it on in
+  **Settings → Clipboard**. From 0.8.6.
 - **Combine devices.** Use the mouse of one computer with the keyboard of another.
 - **Files on demand.** A file copy is instant; the transfer starts when you paste.
 - **Windows and macOS together.** Modifier keys are mapped between the two layouts.

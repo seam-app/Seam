@@ -45,7 +45,7 @@ pub use tokio::sync::broadcast::error::RecvError as EventRecvError;
 pub use tokio::sync::broadcast::Receiver as EventReceiver;
 pub use types::{
     LinkHint,
-    ArrangementNotice, CodeAdvice, EngineDiagnostics, EngineEvent, EngineNotice, JoinsAutoClosed,
+    ArrangementNotice, ClipboardHistoryItem, ClipboardHistorySource, CodeAdvice, EngineDiagnostics, EngineEvent, EngineNotice, JoinsAutoClosed,
     LocalHostSnapshot, PeerCompatibility, PeerSnapshot,
     PermissionsSnapshot, Snapshot, SpaceMemberSnapshot, SpaceSnapshot, TransferDirection,
     TransferSnapshot, TransferState,
@@ -3262,10 +3262,12 @@ mod tests {
         std::fs::remove_dir_all(&dir_b).unwrap();
     }
 
+    mod clipboard_history;
     mod combine_focus;
     mod connection_matrix;
     mod crossing_bench;
     mod fault_link;
+    mod feel;
     mod handoff;
     mod jump_stay;
     mod join_failures;
@@ -3274,6 +3276,7 @@ mod tests {
     mod layout_profiles;
     mod linux_identity;
     mod pointer_overlay;
+    mod random_stress;
     mod reliable_input;
     mod review_fixes;
     mod security;

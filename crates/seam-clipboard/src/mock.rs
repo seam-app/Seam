@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::{ClipboardBackend, ClipboardContent};
+use crate::{ClipboardBackend, ClipboardContent, MarkedContent};
 
 type WatchCallback = Box<dyn Fn() + Send + Sync>;
 
@@ -14,6 +14,8 @@ struct MockClipboardInner {
     promise: Mutex<Option<Arc<crate::FilePromise>>>,
     promised: Condvar,
     content: Mutex<Option<ClipboardContent>>,
+    /// The content carries the mark of a password manager.
+    private: AtomicBool,
     writes: Mutex<Vec<ClipboardContent>>,
     writes_cv: Condvar,
     watch_cb: Mutex<Option<WatchCallback>>,
@@ -22,6 +24,7 @@ struct MockClipboardInner {
     /// number after Seam wrote to the clipboard.
     echo_on_write: AtomicBool,
     promises_unavailable: AtomicBool,
+    fail_writes: AtomicBool,
 }
 
 /// Thread-safe in-memory [`ClipboardBackend`] that never touches the host OS clipboard.
@@ -36,11 +39,13 @@ impl Default for MockClipboardInner {
             promise: Mutex::default(),
             promised: Condvar::new(),
             content: Mutex::new(None),
+            private: AtomicBool::new(false),
             writes: Mutex::new(Vec::new()),
             writes_cv: Condvar::new(),
             watch_cb: Mutex::new(None),
             echo_on_write: AtomicBool::new(false),
             promises_unavailable: AtomicBool::new(false),
+            fail_writes: AtomicBool::new(false),
         }
     }
 }
@@ -71,10 +76,20 @@ impl MockClipboard {
     /// Simulate an external user copy (e.g. Ctrl+C / Cmd+C): replaces the clipboard content AND
     /// fires the registered watcher callback if any.
     pub fn set_external(&self, content: ClipboardContent) {
+        self.copy(content, false);
+    }
+
+    /// Simulate a copy that a password manager marked as private.
+    pub fn set_external_private(&self, content: ClipboardContent) {
+        self.copy(content, true);
+    }
+
+    fn copy(&self, content: ClipboardContent, private: bool) {
         self.inner.promise.lock().unwrap().take();
         {
             let mut slot = self.inner.content.lock().expect("mock clipboard content");
             *slot = Some(content);
+            self.inner.private.store(private, Ordering::Release);
         }
         let cb_guard = self.inner.watch_cb.lock().expect("mock clipboard watch_cb");
         if let Some(cb) = cb_guard.as_ref() {
@@ -85,6 +100,11 @@ impl MockClipboard {
     /// Simulate a platform where delayed pasteboard registration fails.
     pub fn set_promises_unavailable(&self, unavailable: bool) {
         self.inner.promises_unavailable.store(unavailable, Ordering::Release);
+    }
+
+    /// Simulate a busy OS clipboard where [`ClipboardBackend::write`] fails.
+    pub fn set_fail_writes(&self, fail: bool) {
+        self.inner.fail_writes.store(fail, Ordering::Release);
     }
 
     pub fn promise(&self) -> Option<Arc<crate::FilePromise>> {
@@ -163,8 +183,10 @@ impl MockClipboard {
 }
 
 impl ClipboardBackend for MockClipboard {
-    fn read(&self) -> Result<Option<ClipboardContent>> {
-        Ok(self.current())
+    fn read_marked(&self) -> Result<Option<MarkedContent>> {
+        let slot = self.inner.content.lock().expect("mock clipboard content");
+        let private = self.inner.private.load(Ordering::Acquire);
+        Ok(slot.clone().map(|content| MarkedContent { content, private }))
     }
 
     fn offer_files(&self, promise: Arc<crate::FilePromise>) -> Result<()> {
@@ -179,10 +201,14 @@ impl ClipboardBackend for MockClipboard {
     }
 
     fn write(&self, content: &ClipboardContent) -> Result<()> {
+        if self.inner.fail_writes.load(Ordering::Acquire) {
+            anyhow::bail!("mock clipboard write failed");
+        }
         self.inner.promise.lock().unwrap().take();
         {
             let mut slot = self.inner.content.lock().expect("mock clipboard content");
             *slot = Some(content.clone());
+            self.inner.private.store(false, Ordering::Release);
         }
         {
             let mut writes = self.inner.writes.lock().expect("mock clipboard writes");

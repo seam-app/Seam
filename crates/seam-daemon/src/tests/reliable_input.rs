@@ -66,8 +66,9 @@ fn held_edges_release_once_on_focus_change_and_peer_restart() {
         == [true, false, true, false, true, false]));
     assert!(wait_until(timeout, || receiver.snapshot().active_host == sender_id));
     source.emit(key(false));
-    // Deliberate local click on sender exits emergency release (SEAM-08-03), then receiver takes
-    // focus back so sender grabs again.
+    // Deliberate local click on sender exits emergency release, then receiver takes focus back so
+    // sender grabs again. The receiver used its own emergency release for that and still takes
+    // the cursor at the next crossing.
     source.emit(CapturedEvent::Button {
         button: Button::Left,
         down: true,
@@ -78,15 +79,6 @@ fn held_edges_release_once_on_focus_change_and_peer_restart() {
     });
     receiver.force_local();
     assert!(wait_until(timeout, || ready(&sender) && source.is_grabbed()));
-    // Local click on receiver exits receiver's emergency release so later crossings can grant to it.
-    sink.emit(CapturedEvent::Button {
-        button: Button::Left,
-        down: true,
-    });
-    sink.emit(CapturedEvent::Button {
-        button: Button::Left,
-        down: false,
-    });
     assert!(key_states(&source.injected()).is_empty());
 
     sink.clear_injected();

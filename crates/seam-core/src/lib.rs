@@ -3,13 +3,15 @@
 //!
 //! This crate has no OS or async dependencies.
 
+pub mod cue;
+pub mod feel;
 pub mod focus;
 pub mod layout;
 pub mod hotkeys;
 pub mod shortcuts;
 
 pub use focus::{
-    blocked_remainder, focus_precedes, is_emergency_hotkey, merge_focus, next_wire_counter, wire_counter_valid,
+    blocked_remainder, focus_precedes, merge_focus, next_wire_counter, wire_counter_valid,
     FocusAction, FocusSession, HeldInputs, PendingLocalEvent, ReceiverDirective, ReceiverTracker,
     ReleaseEvent, CROSSING_INWARD_CLEAR_PX, CROSSING_REVERSE_COOLDOWN_MS,
     FOCUS_TAKE_MOTION_THRESHOLD, FOCUS_TAKE_MOTION_WINDOW_MS, MAX_COUNTER_JUMP,

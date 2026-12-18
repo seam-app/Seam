@@ -29,7 +29,13 @@ mod macos;
 #[cfg(any(test, target_os = "linux"))]
 pub mod linux;
 
+mod cue;
+pub use cue::CueSurface;
+
 pub mod warp;
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod remainder;
 
 /// Marker value attached to events injected by Seam so the capture backend can ignore its own
 /// synthetic events (`dwExtraInfo` on Windows, `kCGEventSourceUserData` on macOS).
@@ -225,9 +231,15 @@ pub trait Displays: Send + Sync {
     fn apply_arrangement(&self, _positions: &[DisplayPosition]) -> Result<()> {
         anyhow::bail!("changing OS display arrangement is not supported on this backend")
     }
+
+    /// Something that can draw a focus cue on this computer's screens, for the calling thread
+    /// only. `None` where the system has no safe way to do it.
+    fn cue_surface(&self) -> Option<Box<dyn CueSurface>> {
+        None
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum InputBlock {
     System = 1,
@@ -394,6 +406,12 @@ pub trait Inject: Send + Sync {
     fn key_repeat(&self, usage: u16) {
         self.key(usage, true);
     }
+
+    /// On while this computer multiplies the input it gets from others ("Input from other
+    /// computers" in Settings). Amounts below one unit are then ordinary, so a backend must not
+    /// round them away or drop what is left of them after a pause. Off (the default) must
+    /// behave exactly as if this method did not exist. Not called per event.
+    fn keep_remainders(&self, _on: bool) {}
 
     /// Lock this computer's screen through the system's own call.
     ///

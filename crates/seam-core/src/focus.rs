@@ -52,6 +52,11 @@ pub const FOCUS_TAKE_PENDING_TIMEOUT_MS: u64 = 350;
 /// the hand-off, so this only bounds a driver that never does.
 pub const HANDOFF_CARRY_WINDOW_MS: u64 = 1000;
 
+/// A hand whose last report is older than this had come to rest. Longer than a link holds
+/// things back as a rule, shorter than it takes to change from one computer's mouse to
+/// another's and cross a border with it. See [`FocusSession::returns_own_travel`].
+const OWN_HAND_STILL_MS: u64 = 500;
+
 /// How long (milliseconds) a motion sample for a focus epoch this host has not reached yet is
 /// kept. Motion travels over UDP and the grant that starts its epoch over TCP, so the first
 /// samples after a crossing can arrive before the grant.
@@ -187,10 +192,13 @@ pub const fn next_wire_counter(current: u64, ceiling: u64) -> u64 {
 pub const MAX_HELD_KEYS_PER_PEER: usize = 128;
 
 /// Return `true` if `incoming` supersedes `current` according to the Space-wide focus LWW rule:
-/// higher `epoch` wins; equal `epoch` breaks ties by higher `host` [`HostId`].
+/// higher `epoch` wins; equal `epoch` breaks ties by higher `host` [`HostId`], then by higher
+/// `driver`. The order is total: two computers that know the same claims hold the same one, also
+/// when two keyboards sent the cursor to the same computer in the same instant. (Up to
+/// 0.8.6-beta.1 the driver did not count, and those two kept different drivers for good.)
 #[inline]
 pub fn focus_precedes(incoming: FocusState, current: FocusState) -> bool {
-    (incoming.epoch, incoming.host) > (current.epoch, current.host)
+    (incoming.epoch, incoming.host, incoming.driver) > (current.epoch, current.host, current.driver)
 }
 
 /// Deterministic focus conflict resolution: returns whichever state wins under [`focus_precedes`]
@@ -268,6 +276,20 @@ impl HeldInputs {
         }
     }
 
+    fn holds(&self, what: Pressed) -> bool {
+        match what {
+            Pressed::Key(usage) => self.keys.contains(&usage),
+            Pressed::Button(button) => self.buttons.contains(&button),
+        }
+    }
+
+    fn set(&mut self, what: Pressed, down: bool) {
+        match what {
+            Pressed::Key(usage) => self.on_key(usage, down),
+            Pressed::Button(button) => self.on_button(button, down),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
     }
@@ -318,16 +340,13 @@ fn is_emergency_modifier(usage: u16) -> bool {
 }
 
 /// Check whether pressing `usage` triggers the emergency release hotkey `Ctrl+Alt+Shift+Esc`.
-pub fn is_emergency_hotkey(held_keys: &BTreeSet<u16>, usage: u16, down: bool) -> bool {
-    if !down || usage != hid::KEY_ESCAPE {
-        return false;
-    }
-    let ctrl =
-        held_keys.contains(&hid::KEY_LEFT_CONTROL) || held_keys.contains(&hid::KEY_RIGHT_CONTROL);
-    let alt = held_keys.contains(&hid::KEY_LEFT_ALT) || held_keys.contains(&hid::KEY_RIGHT_ALT);
-    let shift =
-        held_keys.contains(&hid::KEY_LEFT_SHIFT) || held_keys.contains(&hid::KEY_RIGHT_SHIFT);
-    ctrl && alt && shift
+fn is_emergency_hotkey(held: &BTreeMap<u16, SeenModifier>, usage: u16, down: bool) -> bool {
+    let either = |left, right| held.contains_key(&left) || held.contains_key(&right);
+    down
+        && usage == hid::KEY_ESCAPE
+        && either(hid::KEY_LEFT_CONTROL, hid::KEY_RIGHT_CONTROL)
+        && either(hid::KEY_LEFT_ALT, hid::KEY_RIGHT_ALT)
+        && either(hid::KEY_LEFT_SHIFT, hid::KEY_RIGHT_SHIFT)
 }
 
 /// A local input event queued on a non-focus host (`combine_devices == false`) while waiting for
@@ -436,12 +455,19 @@ pub struct FocusSession {
     focus: FocusState,
     last_granted_epoch: u64,
     sleep_epoch_floor: u64,
+    /// The highest epoch another computer claimed that this one did not take over (yet). See
+    /// [`Self::hear_claim`].
+    heard_epoch: u64,
     capture_active: bool,
     independent: bool,
     // Released by Ctrl+Alt+Shift+Esc: no remote message (Focus, FocusGrant, FocusTake/device call)
-    // can clear this or re-grab local devices. Only a deliberate local edge crossing or a local
-    // click with Combine devices on (making this host the caller) ends it.
+    // can clear this or re-grab local devices. Only a deliberate local edge crossing, a jump key
+    // pressed here or a local click with Combine devices on (making this host the caller) ends it.
+    // It protects this computer's own devices and nothing else: the cursor may still be sent
+    // here and may leave again.
     emergency_released: bool,
+    /// Tests: behave like 0.8.0 to 0.8.6-beta.1 (see [`Self::set_old_focus_rules`]).
+    old_focus_rules: bool,
     // The lock screen is showing. A device call never takes a password off this computer.
     screen_locked: bool,
     grabbed: bool,
@@ -457,6 +483,9 @@ pub struct FocusSession {
     reverse_lunge_guard: bool,
     // Who granted this host the cursor, for which epoch and when. See `accepts_handoff_motion`.
     granted_by: Option<(HostId, u64, u64)>,
+    /// The last two computers this host's own device moved the cursor on, newest first, and
+    /// when it last did. See [`FocusSession::returns_own_travel`].
+    own_motion: [Option<(HostId, u64)>; 2],
     // Hand-off echo (see `take_echoed_travel`): whether this host takes part, which peers said
     // they do, and the motion stream this host was sending when it was last granted the cursor.
     handoff_echo: bool,
@@ -480,7 +509,7 @@ pub struct FocusSession {
     released_keys_awaiting_up: BTreeSet<u16>,
     released_buttons_awaiting_up: BTreeSet<Button>,
     // Modifiers observed across local/forward transitions for Ctrl+Alt+Shift+Esc detection.
-    observed_modifiers: BTreeSet<u16>,
+    observed_modifiers: BTreeMap<u16, SeenModifier>,
     // `combine_devices == false` focus-take state.
     take_pending: bool,
     take_pending_since_ms: Option<u64>,
@@ -517,6 +546,19 @@ pub struct FocusSession {
 /// this computer never saw (it happened on the lock screen or a system prompt) would otherwise
 /// leave a modifier "down" for good, and plain typing would complete a hotkey.
 pub const HOTKEY_MODIFIER_FRESH_MS: u64 = 15_000;
+
+/// A modifier of Ctrl+Alt+Shift+Esc that was down at an emergency release counts for the next one
+/// for this long after its press. Without an end, three releases this computer never saw would
+/// make an emergency of every Esc; forgotten at once, a second Ctrl+Alt+Shift+Esc would do
+/// nothing until the hand let go of everything.
+const KEPT_MODIFIER_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, Copy)]
+struct SeenModifier {
+    pressed_ms: u64,
+    /// An emergency release has happened since the press.
+    used: bool,
+}
 
 /// Why a jump was not made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -595,9 +637,11 @@ impl FocusSession {
             focus: FocusState::new(local_host, 0),
             last_granted_epoch: 0,
             sleep_epoch_floor: 0,
+            heard_epoch: 0,
             capture_active: true,
             independent: false,
             emergency_released: false,
+            old_focus_rules: false,
             screen_locked: false,
             grabbed: false,
             combine_devices: true,
@@ -608,6 +652,7 @@ impl FocusSession {
             own_crossing: None,
             reverse_lunge_guard: true,
             granted_by: None,
+            own_motion: [None; 2],
             handoff_echo: true,
             echo_peers: BTreeSet::new(),
             left_stream: None,
@@ -620,7 +665,7 @@ impl FocusSession {
             local_held: HeldInputs::new(),
             released_keys_awaiting_up: BTreeSet::new(),
             released_buttons_awaiting_up: BTreeSet::new(),
-            observed_modifiers: BTreeSet::new(),
+            observed_modifiers: BTreeMap::new(),
             take_pending: false,
             take_pending_since_ms: None,
             take_motion_dx: 0.0,
@@ -655,6 +700,14 @@ impl FocusSession {
             if self.peer_stay.is_some_and(|(peer, _)| peer != focus.host) {
                 self.peer_stay = None;
             }
+        }
+        // The receiver counts this computer's motion by epoch. Within one epoch the count goes on
+        // whatever happens here (the devices left and were called back, capture restarted):
+        // started again from one, it would be ignored until it passed the old count.
+        if (focus.epoch, focus.host) != (self.focus.epoch, self.focus.host) {
+            self.motion_seq = 0;
+            self.cum_dx = 0.0;
+            self.cum_dy = 0.0;
         }
         self.focus = focus;
     }
@@ -754,6 +807,15 @@ impl FocusSession {
         actions
     }
 
+    /// Whether a key or button of this computer's own is down for this computer.
+    pub fn holds_local(&self, event: PendingLocalEvent) -> bool {
+        match event {
+            PendingLocalEvent::Key { usage, .. } => self.local_held.held_keys().contains(&usage),
+            PendingLocalEvent::Button { button, .. } => self.local_held.held_buttons().contains(&button),
+            PendingLocalEvent::MoveRel { .. } | PendingLocalEvent::Scroll(_) => false,
+        }
+    }
+
     /// A device call from the focus host ends local independence, except at the lock screen.
     fn on_device_call<F>(&mut self, from: HostId, epoch: u64, requester: HostId, is_peer_online: F) -> Vec<FocusAction>
     where
@@ -834,8 +896,39 @@ impl FocusSession {
         }
     }
 
+    /// Another computer claimed this epoch and this one could not take the claim over: it names
+    /// a computer that is not connected here, or that has not said here that it is awake. The
+    /// next thing the user does on this computer still comes after it, so that it counts
+    /// everywhere. A repair that this computer makes by itself does not: it would take a cursor
+    /// away that others are using, on the word of the one computer that knows less.
+    pub fn hear_claim(&mut self, epoch: u64) {
+        if self.is_valid_wire_epoch(epoch) {
+            self.heard_epoch = self.heard_epoch.max(epoch);
+        }
+    }
+
+    /// The epoch for something the user does here.
     fn next_epoch(&self) -> u64 {
-        next_wire_counter(self.epoch_anchor(), MAX_WIRE_EPOCH)
+        next_wire_counter(self.epoch_anchor().max(self.heard_epoch), MAX_WIRE_EPOCH)
+    }
+
+    /// Whether `incoming` supersedes `current`: [`focus_precedes`].
+    pub fn supersedes(&self, incoming: FocusState, current: FocusState) -> bool {
+        if self.old_focus_rules {
+            return (incoming.epoch, incoming.host) > (current.epoch, current.host);
+        }
+        focus_precedes(incoming, current)
+    }
+
+    /// Tests only: the focus rules of 0.8.0 to 0.8.6-beta.1. The driver does not break a tie, and
+    /// a computer that used its emergency release refuses the cursor.
+    #[doc(hidden)]
+    pub fn set_old_focus_rules(&mut self, on: bool) {
+        self.old_focus_rules = on;
+    }
+
+    fn refuses_cursor(&self) -> bool {
+        self.old_focus_rules && self.emergency_released
     }
 
     pub fn repair_focus(&mut self, owner: HostId) -> Vec<FocusAction> {
@@ -846,9 +939,11 @@ impl FocusSession {
         };
         // A lease timeout or disconnect can be the only evidence of suspend.
         self.independent |= owner == self.local_host;
+        self.forget_pending_local();
         self.reset_forwarding_ephemeral();
         self.entry_guard = None;
-        self.set_focus(FocusState::new(owner, self.next_epoch()));
+        let epoch = next_wire_counter(self.epoch_anchor(), MAX_WIRE_EPOCH);
+        self.set_focus(FocusState::new(owner, epoch));
         self.last_granted_epoch = self.focus.epoch;
         self.grabbed = !self.local_pointer() && self.capture_active;
         actions.push(FocusAction::SetGrab(self.grabbed));
@@ -946,6 +1041,49 @@ impl FocusSession {
                     && epoch == self.focus.epoch
                     && now_ms.saturating_sub(at_ms) <= 2 * HANDOFF_CARRY_WINDOW_MS
             })
+    }
+
+    /// Whether motion that arrives from `from` was made by this host's own device: the cursor
+    /// has come home from `from`, and the part of the crossing move beyond the edge and what
+    /// was still on its way there come back in `from`'s motion stream, right behind the grant.
+    /// With this host as `from`: the same for travel that an echo gave back
+    /// ([`Self::take_echoed_travel`]).
+    ///
+    /// Only a hand that was moving can have travel on its way. Without that the travel is a
+    /// third computer's, which this one had passed on.
+    ///
+    /// A peer with the hand-off echo returns travel ahead of the echo and nothing after it. One
+    /// without it (0.8.5 and older) does so for [`HANDOFF_CARRY_WINDOW_MS`], and so does any
+    /// peer when the hand has just crossed a third computer on its way: what that one still had
+    /// comes back through `from`, behind the echo or, when it pushed the cursor over the last
+    /// edge itself, without one and with that computer named as the driver.
+    pub fn returns_own_travel(&self, from: HostId, now_ms: u64) -> bool {
+        let Some((host, epoch, at_ms)) = self.granted_by else {
+            return false;
+        };
+        let lately = |on: &&(HostId, u64)| at_ms.saturating_sub(on.1) <= OWN_HAND_STILL_MS;
+        let mut moved_on = self.own_motion.iter().flatten().filter(lately).peekable();
+        if epoch != self.focus.epoch || !self.is_focus() || moved_on.peek().is_none() {
+            return false;
+        }
+        if from == self.local_host {
+            return true;
+        }
+        host == from
+            && self.focus.driver != from
+            && now_ms.saturating_sub(at_ms) <= HANDOFF_CARRY_WINDOW_MS
+            && (self.focus.driver != self.local_host
+                || self.left_stream.is_some()
+                || !self.echo_peers.contains(&from)
+                || moved_on.any(|on| on.0 != from))
+    }
+
+    fn note_own_motion(&mut self, now_ms: u64) {
+        let on = self.focus.host;
+        if self.own_motion[0].is_some_and(|(last, _)| last != on) {
+            self.own_motion[1] = self.own_motion[0];
+        }
+        self.own_motion[0] = Some((on, now_ms));
     }
 
     /// Turn the hand-off echo off: this host then behaves like 0.8.5 towards every peer.
@@ -1098,6 +1236,7 @@ impl FocusSession {
     /// peers (epoch 0) yield immediately upon connecting.
     pub fn enter_space_as_creator(&mut self) -> Vec<FocusAction> {
         self.sleep_epoch_floor = 0;
+        self.heard_epoch = 0;
         self.forget_jump_stay();
         self.independent = false;
         self.emergency_released = false;
@@ -1119,6 +1258,7 @@ impl FocusSession {
     /// mode only after receiving the Space's current `Focus`.
     pub fn enter_space_as_joiner(&mut self) -> Vec<FocusAction> {
         self.sleep_epoch_floor = 0;
+        self.heard_epoch = 0;
         self.forget_jump_stay();
         self.independent = false;
         self.emergency_released = false;
@@ -1139,6 +1279,7 @@ impl FocusSession {
     /// Reset to standalone local mode when leaving a Space or shutting down.
     pub fn leave_space(&mut self) -> Vec<FocusAction> {
         self.sleep_epoch_floor = 0;
+        self.heard_epoch = 0;
         self.forget_jump_stay();
         self.independent = false;
         self.emergency_released = false;
@@ -1272,6 +1413,7 @@ impl FocusSession {
                 },
             ));
             actions.extend(self.carry_handoff_motion(self.local_host, rest_dx, rest_dy));
+            self.note_own_motion(now_ms);
             return (true, actions);
         }
 
@@ -1281,6 +1423,7 @@ impl FocusSession {
             if dx == 0.0 && dy == 0.0 {
                 return (true, Vec::new());
             }
+            self.note_own_motion(now_ms);
             self.motion_seq += 1;
             self.cum_dx += dx;
             self.cum_dy += dy;
@@ -1636,7 +1779,7 @@ impl FocusSession {
         }
         if is_emergency_modifier(usage) {
             if down {
-                self.observed_modifiers.insert(usage);
+                self.observed_modifiers.insert(usage, SeenModifier { pressed_ms: now_ms, used: false });
             } else {
                 self.observed_modifiers.remove(&usage);
             }
@@ -1651,8 +1794,19 @@ impl FocusSession {
 
         // Engine-level emergency hotkey detection (`Ctrl+Alt+Shift+Esc`): works in every state,
         // repeatedly, unconditionally releasing local devices and blocking remote re-grab.
+        if usage == hid::KEY_ESCAPE {
+            self.observed_modifiers
+                .retain(|_, seen| !seen.used || now_ms.saturating_sub(seen.pressed_ms) <= KEPT_MODIFIER_MS);
+        }
         if is_emergency_hotkey(&self.observed_modifiers, usage, down) {
-            return (true, self.on_emergency_release());
+            // The same Esc, still held after it did its work. There is nothing left to release,
+            // and saying so to the Space with every repeat would take the cursor from everybody.
+            let repeat = self.released_keys_awaiting_up.contains(&usage)
+                && self.observed_modifiers.values().all(|seen| seen.used)
+                && self.emergency_released
+                && self.local_pointer()
+                && !self.grabbed;
+            return (true, if repeat { Vec::new() } else { self.on_emergency_release() });
         }
 
         self.expire_stale_take_pending(now_ms);
@@ -1971,10 +2125,18 @@ impl FocusSession {
     /// unconditionally releases forwarded inputs, takes Space-wide focus for this host, ungrabs,
     /// and broadcasts `Focus`.
     pub fn on_emergency_release(&mut self) -> Vec<FocusAction> {
-        self.observed_modifiers.clear();
+        // The modifiers may stay down, and the chord must work again before they are let go. Its
+        // Esc was swallowed, here or by the system's hook, and so must be its repeats and release.
+        if is_emergency_hotkey(&self.observed_modifiers, hid::KEY_ESCAPE, true) {
+            self.released_keys_awaiting_up.insert(hid::KEY_ESCAPE);
+        }
+        for seen in self.observed_modifiers.values_mut() {
+            seen.used = true;
+        }
         // The edges work again after the emergency release, whoever pinned the cursor.
         self.stay = false;
         let mut actions = self.release_forwarded(true);
+        self.forget_pending_local();
         self.reset_forwarding_ephemeral();
         self.entry_guard = None;
 
@@ -2041,7 +2203,7 @@ impl FocusSession {
         F: Fn(HostId) -> bool,
     {
         self.set_last_local_cursor(display_id, x, y);
-        if !self.is_focus() || self.emergency_released || self.stay() != Stay::Off {
+        if !self.is_focus() || self.refuses_cursor() || self.stay() != Stay::Off {
             return Vec::new();
         }
 
@@ -2085,6 +2247,10 @@ impl FocusSession {
     }
 
     /// Handle an incoming `Message::FocusGrant` at monotonic timestamp `now_ms`.
+    ///
+    /// Also after an emergency release here. The grant lets go of this computer's devices at most
+    /// and never takes them, and the computer that sent it has already hidden its own cursor: a
+    /// refusal would leave the user there with no cursor anywhere.
     pub fn on_focus_grant_at(
         &mut self,
         focus: FocusState,
@@ -2094,7 +2260,7 @@ impl FocusSession {
         now_ms: u64,
     ) -> Vec<FocusAction> {
         let epoch = focus.epoch;
-        if self.emergency_released
+        if self.refuses_cursor()
             || focus.host != self.local_host
             || focus.driver.is_nil()
             || !self.is_valid_wire_epoch(epoch)
@@ -2104,7 +2270,7 @@ impl FocusSession {
             return Vec::new();
         }
 
-        let accept = focus_precedes(focus, self.focus)
+        let accept = self.supersedes(focus, self.focus)
             || (epoch == self.focus.epoch
                 && self.focus.host == self.local_host
                 && epoch > self.last_granted_epoch);
@@ -2134,9 +2300,6 @@ impl FocusSession {
         self.set_focus(focus);
         self.last_granted_epoch = epoch;
         self.grabbed = false;
-        self.motion_seq = 0;
-        self.cum_dx = 0.0;
-        self.cum_dy = 0.0;
         self.take_pending = false;
         self.take_pending_since_ms = None;
         self.take_motion_dx = 0.0;
@@ -2174,7 +2337,7 @@ impl FocusSession {
         {
             return Vec::new();
         }
-        if !focus_precedes(incoming, self.focus) {
+        if !self.supersedes(incoming, self.focus) {
             return Vec::new();
         }
         if incoming.host != self.local_host && !is_peer_online(incoming.host) {
@@ -2200,8 +2363,7 @@ impl FocusSession {
             Vec::new()
         };
 
-        self.released_keys_awaiting_up.append(&mut self.pending_local_keys);
-        self.released_buttons_awaiting_up.append(&mut self.pending_local_buttons);
+        self.forget_pending_local();
         self.set_focus(incoming);
         self.entry_guard = None;
         self.reset_forwarding_ephemeral();
@@ -2240,8 +2402,9 @@ impl FocusSession {
         if self.combine_devices {
             return self.on_device_call(from, epoch, requester, is_peer_online);
         }
-        // `FocusTake` is only valid when `combine_devices == false`.
-        if self.emergency_released
+        // `FocusTake` is only valid when `combine_devices == false`. After an emergency release
+        // here the cursor may still be asked away: this computer's own devices stay with it.
+        if self.refuses_cursor()
             || requester == self.local_host
             || requester.is_nil()
             || !self.is_valid_wire_epoch(epoch)
@@ -2318,9 +2481,6 @@ impl FocusSession {
         self.last_granted_epoch = new_epoch;
         self.grabbed = false;
         self.entry_guard = None;
-        self.motion_seq = 0;
-        self.cum_dx = 0.0;
-        self.cum_dy = 0.0;
         self.take_pending = false;
         self.take_pending_since_ms = None;
         self.take_motion_dx = 0.0;
@@ -2529,8 +2689,7 @@ impl FocusSession {
         } else {
             self.release_held_on_focus_change()
         };
-        self.released_keys_awaiting_up.append(&mut self.pending_local_keys);
-        self.released_buttons_awaiting_up.append(&mut self.pending_local_buttons);
+        self.forget_pending_local();
         self.independent = false;
         self.emergency_released = false;
         let epoch = self.next_epoch();
@@ -2712,7 +2871,11 @@ impl FocusSession {
         actions
     }
 
-    fn expire_stale_take_pending(&mut self, now_ms: u64) {
+    /// Forget a request for the cursor that was never answered (see
+    /// [`FOCUS_TAKE_PENDING_TIMEOUT_MS`]). Called with every input of this computer, and before
+    /// another computer's `Focus` is handled: while a request is open, a `Focus` that says it was
+    /// granted waits for the grant itself.
+    pub fn expire_stale_take_pending(&mut self, now_ms: u64) {
         if self.take_pending {
             if let Some(since) = self.take_pending_since_ms {
                 if now_ms.saturating_sub(since) >= FOCUS_TAKE_PENDING_TIMEOUT_MS {
@@ -2757,9 +2920,6 @@ impl FocusSession {
             self.set_focus(FocusState::new(self.local_host, new_epoch));
             self.last_granted_epoch = new_epoch;
             self.grabbed = false;
-            self.motion_seq = 0;
-            self.cum_dx = 0.0;
-            self.cum_dy = 0.0;
             self.take_pending = false;
             self.take_pending_since_ms = None;
             let pending = std::mem::take(&mut self.pending_local_events);
@@ -2821,10 +2981,14 @@ impl FocusSession {
         }
     }
 
+    /// Keys and buttons pressed while the cursor was being asked for were swallowed, and nobody
+    /// will replay them now: their releases must be swallowed too.
+    fn forget_pending_local(&mut self) {
+        self.released_keys_awaiting_up.append(&mut self.pending_local_keys);
+        self.released_buttons_awaiting_up.append(&mut self.pending_local_buttons);
+    }
+
     fn reset_forwarding_ephemeral(&mut self) {
-        self.motion_seq = 0;
-        self.cum_dx = 0.0;
-        self.cum_dy = 0.0;
         self.take_pending = false;
         self.take_pending_since_ms = None;
         self.take_motion_dx = 0.0;
@@ -2854,6 +3018,23 @@ impl FocusSession {
             actions.push(FocusAction::ReplayLocal(event));
         }
         actions
+    }
+
+    /// The release to send behind a press that has just gone to `to`, if that press no longer
+    /// counts as held there. A press is decided under the session's lock and sent after it. In
+    /// between another thread can let everything go because the cursor went elsewhere, and then
+    /// the release is on the wire before the press: the computer that gets them drops the release
+    /// and holds the key for good. Sent once more, behind the press, the release ends it.
+    pub fn release_overtaken(&self, to: HostId, press: &Message) -> Option<Message> {
+        match *press {
+            Message::Key { usage, down: true, .. } => {
+                let held = self.forwarded_keys.values().any(|&(host, mapped)| host == to && mapped == usage);
+                (!held).then(|| ReleaseEvent::KeyUp { usage }.into_message(0))
+            }
+            Message::MouseButton { button, down: true, .. } => (self.forwarded_buttons.get(&button) != Some(&to))
+                .then(|| ReleaseEvent::MouseButtonUp { button }.into_message(0)),
+            _ => None,
+        }
     }
 
     fn release_forwarded(&mut self, send_release_all: bool) -> Vec<FocusAction> {
@@ -2917,6 +3098,65 @@ struct PeerMotionCursor {
     reconnecting: bool,
 }
 
+fn inject_if(yes: bool) -> ReceiverDirective {
+    if yes { ReceiverDirective::InjectLocal } else { ReceiverDirective::Ignore }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Pressed {
+    Key(u16),
+    Button(Button),
+}
+
+/// What is down here for one peer: pressed on its own devices, and pressed on a computer behind
+/// it whose events it passes on. The same key can be down on both, and is one press here.
+#[derive(Debug, Default)]
+struct PeerHeld {
+    own: HeldInputs,
+    behind: HeldInputs,
+}
+
+impl PeerHeld {
+    fn side(&mut self, hops: u8) -> (&mut HeldInputs, &mut HeldInputs) {
+        if hops == 0 {
+            (&mut self.own, &mut self.behind)
+        } else {
+            (&mut self.behind, &mut self.own)
+        }
+    }
+
+    fn holds(&self, what: Pressed) -> bool {
+        self.own.holds(what) || self.behind.holds(what)
+    }
+
+    /// Whether the press has to reach the system: not while the other side holds the same.
+    fn press(&mut self, what: Pressed, hops: u8) -> bool {
+        let (side, other) = self.side(hops);
+        let again = side.holds(what);
+        side.set(what, true);
+        again || !other.holds(what)
+    }
+
+    /// Whether the release has to reach the system: not while the other side still holds it. A
+    /// release that only fits the other side's press ends that one, so nothing can stay down.
+    fn release(&mut self, what: Pressed, hops: u8) -> bool {
+        let (side, other) = self.side(hops);
+        if side.holds(what) {
+            side.set(what, false);
+        } else {
+            other.set(what, false);
+        }
+        !self.holds(what)
+    }
+
+    /// Everything as one, the way the system sees it.
+    fn join(&mut self) -> &mut HeldInputs {
+        self.own.keys.append(&mut self.behind.keys);
+        self.own.buttons.append(&mut self.behind.buttons);
+        &mut self.own
+    }
+}
+
 /// Pure receiver-side tracker owned exclusively by the dedicated inject thread.
 ///
 /// Tracks:
@@ -2927,7 +3167,7 @@ struct PeerMotionCursor {
 ///   button/key/scroll messages catch up outstanding motion without ever rewinding.
 #[derive(Debug, Default)]
 pub struct ReceiverTracker {
-    held_by_peer: HashMap<HostId, HeldInputs>,
+    held_by_peer: HashMap<HostId, PeerHeld>,
     relayed_keys: HashMap<(HostId, u16), HostId>,
     relayed_buttons: HashMap<(HostId, Button), HostId>,
     peer_motion: HashMap<HostId, PeerMotionCursor>,
@@ -3206,9 +3446,8 @@ impl ReceiverTracker {
             // 1. If WE injected the matching key-down from `from`, ALWAYS release locally even
             //    if focus has since moved elsewhere!
             if let Some(held) = self.held_by_peer.get_mut(&from) {
-                if held.held_keys().contains(&usage) {
-                    held.on_key(usage, false);
-                    return ReceiverDirective::InjectLocal;
+                if held.holds(Pressed::Key(usage)) {
+                    return inject_if(held.release(Pressed::Key(usage), hops));
                 }
             }
             // 2. If we relayed the matching key-down to another host, relay key-up there too.
@@ -3234,12 +3473,10 @@ impl ReceiverTracker {
 
         if is_focus {
             let held = self.held_by_peer.entry(from).or_default();
-            if !held.held_keys().contains(&usage) && held.held_keys().len() >= MAX_HELD_KEYS_PER_PEER
-            {
+            if !held.holds(Pressed::Key(usage)) && held.own.keys.len() + held.behind.keys.len() >= MAX_HELD_KEYS_PER_PEER {
                 return ReceiverDirective::Ignore;
             }
-            held.on_key(usage, true);
-            return ReceiverDirective::InjectLocal;
+            return inject_if(held.press(Pressed::Key(usage), hops));
         }
 
         if hops < MAX_RELAY_HOPS && focus_host != from {
@@ -3280,7 +3517,7 @@ impl ReceiverTracker {
         if self
             .held_by_peer
             .get(&from)
-            .is_some_and(|h| h.held_keys().contains(&usage))
+            .is_some_and(|h| h.holds(Pressed::Key(usage)))
         {
             return ReceiverDirective::InjectLocal;
         }
@@ -3307,9 +3544,8 @@ impl ReceiverTracker {
     ) -> ReceiverDirective {
         if !down {
             if let Some(held) = self.held_by_peer.get_mut(&from) {
-                if held.held_buttons().contains(&button) {
-                    held.on_button(button, false);
-                    return ReceiverDirective::InjectLocal;
+                if held.holds(Pressed::Button(button)) {
+                    return inject_if(held.release(Pressed::Button(button), hops));
                 }
             }
             if let Some(relayed_to) = self.relayed_buttons.remove(&(from, button)) {
@@ -3331,11 +3567,8 @@ impl ReceiverTracker {
         }
 
         if is_focus {
-            self.held_by_peer
-                .entry(from)
-                .or_default()
-                .on_button(button, true);
-            return ReceiverDirective::InjectLocal;
+            let held = self.held_by_peer.entry(from).or_default();
+            return inject_if(held.press(Pressed::Button(button), hops));
         }
 
         if hops < MAX_RELAY_HOPS && focus_host != from {
@@ -3405,7 +3638,7 @@ impl ReceiverTracker {
         let local = self
             .held_by_peer
             .get_mut(&from)
-            .map(|held| held.drain_repeating_keys())
+            .map(|held| held.join().drain_repeating_keys())
             .unwrap_or_default();
         let mut relayed: Vec<(HostId, u16)> = self
             .relayed_keys
@@ -3429,7 +3662,7 @@ impl ReceiverTracker {
         let local_releases = self
             .held_by_peer
             .remove(&from)
-            .map(|mut h| h.drain_releases())
+            .map(|mut h| h.join().drain_releases())
             .unwrap_or_default();
 
         let mut relayed_releases = Vec::new();
@@ -3480,7 +3713,7 @@ impl ReceiverTracker {
         peers.sort();
         for p in peers {
             if let Some(mut held) = self.held_by_peer.remove(&p) {
-                all.extend(held.drain_releases());
+                all.extend(held.join().drain_releases());
             }
         }
         all
@@ -3789,6 +4022,46 @@ mod tests {
                 }
             }]
         );
+    }
+
+    /// The press is decided, the cursor goes to a third computer, and the release made for that
+    /// is sent first. The computer in the middle passes the late press on to the third one.
+    #[test]
+    fn a_release_sent_ahead_of_its_press_is_sent_again_behind_it() {
+        let (a, b, c) = (h(1), h(2), h(3));
+        let mut sb = FocusSession::new(b, Os::Windows);
+        let _ = sb.enter_space_as_joiner();
+        let _ = sb.on_focus_message(FocusState::new(a, 1), |peer| peer == a || peer == c);
+
+        let (_, press) = sb.on_local_key(hid::KEY_RIGHT_ALT, true, |_| Some(Os::Windows));
+        let [FocusAction::SendTcp { to, message: press }] = &press[..] else { panic!("{press:?}") };
+        assert_eq!(*to, a);
+        assert_eq!(sb.release_overtaken(a, press), None, "held: nothing to repair");
+
+        let release = sb.on_focus_message(FocusState::new(c, 2), |peer| peer == a || peer == c);
+        let [FocusAction::SendTcp { to, message: release }] = &release[..] else { panic!("{release:?}") };
+        assert_eq!(*to, a);
+
+        // What `a` and `c` make of a key message of `b` that reaches `a`.
+        let mut at_a = ReceiverTracker::new();
+        let mut at_c = ReceiverTracker::new();
+        let mut deliver = |message: &Message| {
+            let Message::Key { usage, down, hops, .. } = *message else { panic!("{message:?}") };
+            match at_a.on_key(b, usage, down, false, c, hops) {
+                ReceiverDirective::Relay { to, hops } => {
+                    assert_eq!(to, c);
+                    at_c.on_key(a, usage, down, true, c, hops)
+                }
+                other => other,
+            }
+        };
+        assert_eq!(deliver(release), ReceiverDirective::Ignore);
+        assert_eq!(deliver(press), ReceiverDirective::InjectLocal, "the late press goes down on the third computer");
+
+        let again = sb.release_overtaken(a, press).expect("the press is not held any more");
+        assert_eq!(&again, release);
+        assert_eq!(deliver(&again), ReceiverDirective::InjectLocal);
+        assert!(at_c.release_all_local().is_empty(), "nothing stays down");
     }
 
     #[test]
@@ -4827,7 +5100,9 @@ mod tests {
         assert!(sa.local_pointer());
         assert!(call_acts.is_empty());
 
-        // 3. Malicious peer sends FocusGrant to A: must NOT warp cursor or clear emergency state.
+        // 3. The cursor is sent to A (B's user crosses the border or presses a jump key). B hides
+        // its own cursor with that, so A takes it: a refusal would leave B's user without any
+        // (0.8.0 to 0.8.6-beta.1 did). It neither ends the emergency state nor grabs A.
         let grant_acts = sa.on_focus_grant_at(
             FocusState {
                 host: a,
@@ -4839,7 +5114,9 @@ mod tests {
             500.0,
             20,
         );
-        assert!(grant_acts.is_empty(), "FocusGrant must be ignored while emergency-released");
+        assert!(grant_acts.contains(&FocusAction::SetGrab(false)) && !grant_acts.contains(&FocusAction::SetGrab(true)));
+        assert!(sa.is_focus(), "the cursor is where it was sent");
+        assert!(sa.is_emergency_released());
         assert!(!sa.is_grabbed());
         assert!(sa.local_pointer());
 
@@ -5376,6 +5653,76 @@ mod tests {
     }
 
 
+    /// Travel of this host's own device that comes home is told apart from the motion of the
+    /// computer it comes through (the pointer speed applies to the second only).
+    #[test]
+    fn own_travel_that_comes_home_is_told_apart_from_the_granters_own_motion() {
+        let (a, b, c) = (h(1), h(2), h(3));
+        let grant = |driver, epoch| FocusState { host: a, driver, epoch };
+        // A's device is moving the cursor on `on` at 100 ms.
+        let moving = |on: &[HostId], echo: bool| {
+            let mut sa = FocusSession::new(a, Os::MacOs);
+            if echo {
+                sa.note_echo_peer(b);
+            }
+            for (i, host) in on.iter().enumerate() {
+                let epoch = 4 + i as u64;
+                let _ = sa.on_focus_message(FocusState { host: *host, driver: a, epoch }, |_| true);
+                let layout = Layout::new(1, a, vec![p(a, 1, 0, 0, 800, 600)]);
+                let (taken, sent) = sa.on_local_move_at(&layout, Some(1), 400.0, 300.0, -9.0, 0.0, 100, |_| true);
+                assert!(taken && !sent.is_empty());
+            }
+            sa
+        };
+        let home = |sa: &mut FocusSession, driver, epoch, now_ms| {
+            assert!(!sa.on_focus_grant_at(grant(driver, epoch), 1, 799.0, 300.0, now_ms).is_empty());
+            sa.note_grant_sender(b, now_ms);
+        };
+        let echo = |epoch| Motion { epoch, seq: 1, cum_dx: -9.0, cum_dy: 0.0 };
+
+        // One border, B has the echo: until the echo, and never for another computer.
+        let mut sa = moving(&[b], true);
+        assert!(!sa.returns_own_travel(b, 100), "the cursor is still on B");
+        home(&mut sa, a, 5, 120);
+        assert!(sa.returns_own_travel(b, 121) && !sa.returns_own_travel(c, 121));
+        assert_eq!(sa.take_echoed_travel(b, echo(4), 122), None);
+        assert!(!sa.returns_own_travel(b, 122), "from here on it is B's own mouse");
+        assert!(sa.returns_own_travel(a, 122), "what an echo gave back");
+
+        // The stream that comes home was a third computer's: A had only passed it on.
+        let mut sa = moving(&[], true);
+        let _ = sa.on_focus_message(FocusState { host: b, driver: c, epoch: 4 }, |_| true);
+        assert!(!sa.carry_handoff_motion(c, -9.0, 0.0).is_empty());
+        home(&mut sa, a, 5, 120);
+        assert!(!sa.returns_own_travel(b, 121) && !sa.returns_own_travel(a, 121));
+
+        // B is of 0.8.5: for the time in which it returns late motion.
+        let mut sa = moving(&[b], false);
+        home(&mut sa, a, 5, 120);
+        assert!(sa.returns_own_travel(b, 120 + HANDOFF_CARRY_WINDOW_MS));
+        assert!(!sa.returns_own_travel(b, 121 + HANDOFF_CARRY_WINDOW_MS));
+
+        // From C over B: what C still had comes through B, after the echo too.
+        let mut sa = moving(&[c, b], true);
+        home(&mut sa, a, 6, 120);
+        let _ = sa.take_echoed_travel(b, echo(5), 122);
+        assert!(sa.returns_own_travel(b, 150));
+        assert!(!sa.returns_own_travel(b, 121 + HANDOFF_CARRY_WINDOW_MS));
+
+        // The same, so fast that A never heard of B and C's carried motion pushed it home.
+        let mut sa = moving(&[c], true);
+        home(&mut sa, c, 6, 120);
+        assert!(sa.returns_own_travel(b, 150));
+
+        // B's own mouse brought the cursor here, and a hand on C while A's rested.
+        let mut sa = moving(&[b], true);
+        home(&mut sa, b, 5, 120);
+        assert!(!sa.returns_own_travel(b, 121));
+        let mut sa = moving(&[b], true);
+        home(&mut sa, c, 5, 101 + OWN_HAND_STILL_MS);
+        assert!(!sa.returns_own_travel(b, 102 + OWN_HAND_STILL_MS));
+    }
+
     /// The connection matrix: a letter that is down when the link falls silent stays down on
     /// the receiving computer, which repeats it, until the link is declared dead four seconds
     /// later or the stalled stream moves again.
@@ -5524,5 +5871,151 @@ mod tests {
         let late = 1000 + CROSSING_REVERSE_COOLDOWN_MS + 1;
         let (_, actions) = sa.on_local_move_at(&layout, None, 400.0, 300.0, lunge, 0.0, late, online);
         assert_eq!(sent(&actions), Some((-98.0, 0.0)));
+    }
+
+    const CHORD: [u16; 3] = [hid::KEY_LEFT_CONTROL, hid::KEY_LEFT_ALT, hid::KEY_LEFT_SHIFT];
+
+    fn windows(_: HostId) -> Option<Os> {
+        Some(Os::Windows)
+    }
+
+    /// A joiner whose keyboard goes to computer 2.
+    fn forwarding(combine: bool) -> FocusSession {
+        let mut s = FocusSession::new(h(1), Os::Windows);
+        s.set_options(combine, ModifierLayout::Positional, 4.0);
+        let _ = s.enter_space_as_joiner();
+        let _ = s.on_focus_message(FocusState::new(h(2), 5), |_| true);
+        assert!(s.is_grabbed());
+        s
+    }
+
+    #[test]
+    fn claims_of_the_same_instant_are_ordered_by_their_driver_too() {
+        let claim = |driver| FocusState { host: h(3), driver: h(driver), epoch: 4 };
+        assert!(focus_precedes(claim(2), claim(1)) && !focus_precedes(claim(1), claim(2)));
+        for (first, second) in [(1, 2), (2, 1)] {
+            let mut s = FocusSession::new(h(4), Os::Windows);
+            let _ = s.enter_space_as_joiner();
+            let _ = s.on_focus_message(claim(first), |_| true);
+            let _ = s.on_focus_message(claim(second), |_| true);
+            assert_eq!(s.focus(), claim(2), "the same end, whichever comes first");
+        }
+    }
+
+    #[test]
+    fn a_claim_heard_but_not_taken_over_is_passed_by_the_user_and_not_by_a_repair() {
+        let mut s = FocusSession::new(h(1), Os::Windows);
+        let _ = s.enter_space_as_creator();
+        let before = s.focus().epoch;
+        s.hear_claim(before + 5);
+        let _ = s.repair_focus(h(1));
+        assert_eq!(s.focus().epoch, before + 1, "a repair must not outbid what others agreed on");
+        let _ = s.jump_to(Target { host: h(2), display_id: 1, x: 5.0, y: 5.0 }, |_| true);
+        assert_eq!(s.focus().epoch, before + 6);
+        s.hear_claim(MAX_WIRE_EPOCH);
+        let _ = s.on_emergency_release();
+        assert!(s.focus().epoch < before + 10, "a claim no computer can make must not count");
+    }
+
+    #[test]
+    fn the_emergency_release_works_again_while_its_modifiers_stay_down() {
+        let mut s = forwarding(true);
+        for usage in CHORD {
+            let _ = s.on_local_key_at(usage, true, 10, windows);
+        }
+        assert!(s.on_local_key_at(hid::KEY_ESCAPE, true, 20, windows).0);
+        assert!(!s.is_grabbed());
+        let _ = s.on_local_key_at(hid::KEY_ESCAPE, false, 30, windows);
+
+        let _ = s.jump_to(Target { host: h(2), display_id: 1, x: 5.0, y: 5.0 }, |_| true);
+        assert!(s.is_grabbed());
+        let (swallowed, _) = s.on_local_key_at(hid::KEY_ESCAPE, true, 900, windows);
+        assert!(swallowed && !s.is_grabbed() && s.is_focus());
+    }
+
+    #[test]
+    fn the_emergency_release_types_no_escape_and_is_said_once_however_long_it_is_held() {
+        for combine in [true, false] {
+            for by_hook in [true, false] {
+                let mut s = forwarding(combine);
+                for usage in CHORD {
+                    assert!(s.on_local_key_at(usage, true, 10, windows).0);
+                }
+                if by_hook {
+                    // Windows and macOS find the chord themselves while the devices are away.
+                    let _ = s.on_emergency_release();
+                } else {
+                    assert!(s.on_local_key_at(hid::KEY_ESCAPE, true, 20, windows).0);
+                }
+                assert!(!s.is_grabbed());
+                let epoch = s.focus().epoch;
+                for repeat in 0..20 {
+                    let (swallowed, actions) = s.on_local_key_at(hid::KEY_ESCAPE, true, 520 + repeat * 30, windows);
+                    assert!(swallowed, "the repeated Esc is typed here");
+                    assert!(actions.is_empty(), "a held chord must not talk to the Space all the time");
+                }
+                assert_eq!(s.focus().epoch, epoch);
+                assert!(s.on_local_key_at(hid::KEY_ESCAPE, false, 1_200, windows).0);
+                for usage in CHORD {
+                    assert!(s.on_local_key_at(usage, false, 1_210, windows).0, "the system never saw it pressed");
+                }
+                assert!(!s.on_local_key_at(hid::KEY_ESCAPE, true, 1_300, windows).0, "the next Esc is an ordinary one");
+            }
+        }
+    }
+
+    #[test]
+    fn modifiers_whose_release_was_never_seen_do_not_make_every_escape_an_emergency() {
+        let mut s = forwarding(true);
+        for usage in CHORD {
+            let _ = s.on_local_key_at(usage, true, 10, windows);
+        }
+        let _ = s.on_local_key_at(hid::KEY_ESCAPE, true, 20, windows);
+        let _ = s.on_local_key_at(hid::KEY_ESCAPE, false, 30, windows);
+        let late = 20 + KEPT_MODIFIER_MS + 1;
+        assert!(!s.on_local_key_at(hid::KEY_ESCAPE, true, late, windows).0);
+        assert!(!s.on_local_key_at(hid::KEY_ESCAPE, false, late + 10, windows).0);
+        // Pressed anew, they count at once.
+        for usage in CHORD {
+            let _ = s.on_local_key_at(usage, true, late + 20, windows);
+        }
+        assert!(s.on_local_key_at(hid::KEY_ESCAPE, true, late + 30, windows).0);
+    }
+
+    #[test]
+    fn a_key_held_by_a_peer_and_by_a_computer_behind_it_is_one_press_here() {
+        use ReceiverDirective::{Ignore, InjectLocal};
+        let (a, b) = (h(1), h(2));
+        for (first, second) in [(0, 1), (1, 0)] {
+            let mut rx = ReceiverTracker::new();
+            let key = hid::KEY_LEFT_CONTROL;
+            assert_eq!(rx.on_key(a, key, true, true, b, first), InjectLocal);
+            assert_eq!(rx.on_key(a, key, true, true, b, second), Ignore, "pressed twice");
+            assert_eq!(rx.on_key(a, key, false, true, b, first), Ignore, "released while held");
+            assert_eq!(rx.on_key(a, key, false, true, b, second), InjectLocal);
+            assert_eq!(rx.on_key(a, key, false, true, b, second), Ignore);
+
+            let button = Button::Left;
+            assert_eq!(rx.on_button(a, button, true, true, b, first), InjectLocal);
+            assert_eq!(rx.on_button(a, button, true, true, b, second), Ignore);
+            assert_eq!(rx.on_button(a, button, false, true, b, first), Ignore);
+            assert_eq!(rx.on_button(a, button, false, true, b, second), InjectLocal);
+
+            // The same press said twice, then released once: nothing may stay down.
+            for hops in [first, second] {
+                assert_eq!(rx.on_key(a, key, true, true, b, hops), InjectLocal);
+                assert_eq!(rx.on_key(a, key, true, true, b, hops), InjectLocal);
+                assert_eq!(rx.on_key(a, key, false, true, b, hops), InjectLocal);
+            }
+            // A release that finds only the other one's press still releases.
+            assert_eq!(rx.on_key(a, key, true, true, b, first), InjectLocal);
+            assert_eq!(rx.on_key(a, key, false, true, b, second), InjectLocal);
+            // The link's end releases once whatever both held.
+            assert_eq!(rx.on_key(a, key, true, true, b, first), InjectLocal);
+            assert_eq!(rx.on_key(a, key, true, true, b, second), Ignore);
+            assert_eq!(rx.on_peer_release_all(a).0, vec![ReleaseEvent::KeyUp { usage: key }]);
+            assert_eq!(rx.on_key(a, key, true, true, b, second), InjectLocal);
+            assert_eq!(rx.on_key(a, key, false, true, b, second), InjectLocal);
+        }
     }
 }

@@ -42,6 +42,8 @@ pub use membership::{
     DEFAULT_IP_BACKOFF_THRESHOLD, DEFAULT_IP_BACKOFF_WINDOW, DEFAULT_JOIN_DISCOVERY_TIMEOUT,
     JOIN_REPLY_FULL, JOIN_REPLY_REMOVED, MAX_NAME_LEN, MAX_SPACE_MEMBERS,
 };
+#[cfg(feature = "test-links")]
+pub use node::UnconnectedPeer;
 pub use node::{
     is_high_priority, is_input_message, NetConfig, NetEvent, NetInputEvent, NetNode, PeerHandle,
     DEFAULT_PEER_TIMEOUT, DEFAULT_PING_INTERVAL, INBOUND_WRONG_CODE_COOLDOWN,

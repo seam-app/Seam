@@ -335,9 +335,12 @@ impl ClipboardManager {
             tracing::warn!(%err, "clipboard promise unavailable; fetching real file paths");
             promise.use_eager_fallback();
             let _ = promise.request();
-        } else if meta.total_bytes <= PREFETCH_BYTES {
-            self.prefetch_pending.store(true, Ordering::Release);
-            self.prefetch_if_focused();
+        } else {
+            self.history.saw_something_else();
+            if meta.total_bytes <= PREFETCH_BYTES {
+                self.prefetch_pending.store(true, Ordering::Release);
+                self.prefetch_if_focused();
+            }
         }
     }
 

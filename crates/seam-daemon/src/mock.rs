@@ -17,6 +17,9 @@ use seam_proto::{Button, DisplayInfo, Os, ScrollEvent};
 
 use crate::engine::PlatformBackend;
 
+mod cue;
+pub use cue::{MockCueMode, MockCueScreen, ShownCue};
+
 /// An input event recorded by [`MockPlatform`]'s [`Inject`] implementation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InjectedEvent {
@@ -204,6 +207,7 @@ struct MockInner {
     grab_true_calls: AtomicU64,
     heal_cursor_calls: AtomicU64,
     pointer_overlay_calls: Mutex<Vec<bool>>,
+    keep_remainders_calls: Mutex<Vec<bool>>,
     permissions: Mutex<PermissionStatus>,
     cursor: Mutex<(u32, f64, f64)>,
     /// Lock order: `os` before `cursor`, never the other way round.
@@ -216,6 +220,7 @@ struct MockInner {
     grab_lock: Mutex<()>,
     clipboard: Arc<MockClipboard>,
     audio: MockAudioHandle,
+    cue_screen: MockCueScreen,
 }
 
 /// Test controller handle paired with a [`PlatformBackend`] created via [`MockPlatform::new`].
@@ -231,6 +236,11 @@ impl MockHandle {
     }
 
     #[cfg(test)]
+    pub(crate) fn clear_reject_entry(&self) {
+        self.inner.reject_entry.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
     pub(crate) fn block_input(&self, reason: seam_platform::InputBlock, blocked: bool) {
         self.inner.environment.lock().unwrap().as_ref().unwrap()(reason, blocked);
     }
@@ -238,6 +248,12 @@ impl MockHandle {
     #[cfg(test)]
     pub(crate) fn activity_refreshes(&self) -> u64 {
         self.inner.activity_refreshes.load(Ordering::Relaxed)
+    }
+
+    /// Every `Inject::keep_remainders` call so far.
+    #[cfg(test)]
+    pub(crate) fn keep_remainders_calls(&self) -> Vec<bool> {
+        self.inner.keep_remainders_calls.lock().expect("mock remainders").clone()
     }
 
     #[cfg(test)]
@@ -597,6 +613,11 @@ impl MockHandle {
     pub fn audio(&self) -> MockAudioHandle {
         self.inner.audio.clone()
     }
+
+    /// The screen that writes down the focus cues of this mock host (never draws).
+    pub fn cue_screen(&self) -> MockCueScreen {
+        self.inner.cue_screen.clone()
+    }
 }
 
 struct MockDisplays {
@@ -604,6 +625,10 @@ struct MockDisplays {
 }
 
 impl Displays for MockDisplays {
+    fn cue_surface(&self) -> Option<Box<dyn seam_platform::CueSurface>> {
+        self.inner.cue_screen.surface()
+    }
+
     fn list(&self) -> Vec<DisplayInfo> {
         self.inner.displays.lock().expect("mock displays").clone()
     }
@@ -938,6 +963,10 @@ fn find_same_host_neighbor_display<'a>(
 }
 
 impl Inject for MockInject {
+    fn keep_remainders(&self, on: bool) {
+        self.inner.keep_remainders_calls.lock().expect("mock remainders").push(on);
+    }
+
     fn set_pointer_overlay_armed(&self, armed: bool) {
         self.inner
             .pointer_overlay_calls
@@ -1106,6 +1135,7 @@ impl MockPlatform {
             grab_true_calls: AtomicU64::new(0),
             heal_cursor_calls: AtomicU64::new(0),
             pointer_overlay_calls: Mutex::new(Vec::new()),
+            keep_remainders_calls: Mutex::new(Vec::new()),
             permissions: Mutex::new(initial_permissions),
             cursor: Mutex::new((primary_id, 100.0, 100.0)),
             os: Mutex::new(None),
@@ -1116,6 +1146,7 @@ impl MockPlatform {
             grab_lock: Mutex::new(()),
             clipboard: Arc::clone(&clipboard),
             audio: audio_handle,
+            cue_screen: MockCueScreen::default(),
         });
 
         let handle = MockHandle {

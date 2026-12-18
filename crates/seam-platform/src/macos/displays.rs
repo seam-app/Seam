@@ -171,7 +171,7 @@ pub(super) fn active_display_ids() -> Vec<CGDirectDisplayID> {
     ids
 }
 
-fn display_scale(id: CGDirectDisplayID) -> f32 {
+pub(super) fn display_scale(id: CGDirectDisplayID) -> f32 {
     CGDisplayCopyDisplayMode(id)
         .map(|mode| {
             let points_w = CGDisplayMode::width(Some(&mode));
@@ -231,6 +231,10 @@ fn resolve_display_name(
 }
 
 impl Displays for MacDisplays {
+    fn cue_surface(&self) -> Option<Box<dyn crate::CueSurface>> {
+        Some(Box::new(super::cue::MacCueSurface::new()))
+    }
+
     fn list(&self) -> Vec<DisplayInfo> {
         let rects = active_display_rects();
         let nsscreen_names = main_thread_screen_names();

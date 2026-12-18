@@ -571,6 +571,8 @@ fn cmd_run(config_dir: PathBuf, connect: Vec<SocketAddr>) -> Result<()> {
                     Ok(EngineEvent::Cue { code, .. }) => {
                         tracing::info!(%code, "hotkey refused");
                     }
+                    // There is no window to show the clipboard history in.
+                    Ok(EngineEvent::ClipboardHistoryChanged | EngineEvent::OpenClipboardHistory) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::debug!(skipped = n, "event subscriber lagged");
                     }

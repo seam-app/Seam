@@ -5,7 +5,7 @@ How the current code works.
 
 ## Map
 ```
-ui/                    index.html, style.css, app.js, arrange.js, audio.js, connection.js (no bundler)
+ui/                    index.html, style.css, app.js, arrange.js, audio.js, clipboard.js, connection.js and others (no bundler)
 app/src-tauri/         Tauri shell: tray, window, autostart. bridge.rs exposes Engine as commands and the `snapshot` event
 crates/seam-daemon/    Engine: glues everything together. Also the headless `seam-cli`
 crates/seam-core/      Pure logic: layout geometry, edge crossing, focus state machine, availability. No OS, no async
@@ -22,10 +22,12 @@ Dependencies point downwards: app → daemon → net / platform / clipboard / au
 |---|---|
 | Who owns the cursor, crossing rules | `seam-core/src/focus.rs`, then `seam-daemon/src/engine.rs` |
 | Shortcuts across a Mac and a PC | `seam-core/src/shortcuts.rs` and `shortcuts/table.rs`, then `seam-daemon/src/engine/shortcuts.rs`; UI in `ui/shortcuts.js` |
+| Speed and direction of another computer's mouse | `seam-core/src/feel.rs`, `seam-daemon/src/engine/feel.rs`; UI in `ui/feel.js` |
 | Sleep, lock, wake | `seam-core/src/availability.rs`, `seam-daemon/src/engine/availability.rs`, `seam-platform/src/{windows.rs,macos/power.rs}` |
 | Monitor geometry, snapping | `seam-core/src/layout.rs`. Remembered layouts: `layout/topology.rs`, `engine/profiles.rs` |
 | Hooks and cursor hiding | `seam-platform/src/{windows,macos}/capture.rs`, `windows/cursor.rs` |
 | Pointer drawn by Seam on a computer without a mouse | `seam-platform/src/windows/overlay.rs`, `sync_pointer_overlay` in `seam-daemon/src/engine.rs` |
+| The glow and the messages on the screen (focus cue) | `seam-core/src/cue.rs` and `cue/paint.rs`, `seam-daemon/src/engine/focus_cue.rs`, `seam-platform/src/{windows,macos}/cue.rs` |
 | Injection | `seam-platform/src/{windows,macos}/inject.rs` |
 | Anything on Linux | [Linux](#linux) below; `seam-platform/src/linux/`, `seam-clipboard/src/x11.rs`, `seam-audio/src/{capture_linux.rs,playback/linux.rs}` |
 | Motion pacing, replay protection | `seam-net/src/udp.rs` |
@@ -33,6 +35,7 @@ Dependencies point downwards: app → daemon → net / platform / clipboard / au
 | Connecting, heartbeat, reconnect | `seam-net/src/node.rs`, `discovery.rs` |
 | Security and joining | `seam-net/src/{membership,secret,transport}.rs`, `seam-daemon/src/space.rs` |
 | Clipboard and files | `seam-daemon/src/clipboard.rs`, `clipboard/file_offer.rs`, `seam-net/src/bulk.rs` |
+| Clipboard history | `seam-clipboard/src/history.rs` (rules) and `marks.rs` (private marks), `seam-daemon/src/clipboard/history.rs` (when), `engine/clipboard_history.rs`; UI in `ui/clipboard.js` |
 | Audio | `seam-daemon/src/audio.rs`, `seam-audio/src/{capture,deadlines,jitter,mixer,playback}.rs` |
 | Why a link is unsteady, the popover hint | `seam-daemon/src/{link_diagnostics,awdl}.rs`, `openPop` in `ui/connection.js` |
 
@@ -45,20 +48,33 @@ Saved layouts are kept per set of connected displays, so plugging or unplugging 
 ## Focus: one cursor in the Space
 - `FocusState` has a **focus host** (where the cursor is), a **driver** (whose pointing device brought it there) and an epoch.
 - The focus host decides crossings, from its real cursor position. Other hosts hide and hold their own cursor ("grab") and forward input.
+  What a host sends is decided under the engine's lock and sent after it, so two threads can send in the other order. A press whose
+  release was decided in between gets that release once more behind it (`FocusSession::release_overtaken`).
 - `FocusGrant` hands focus over with exact entry coordinates. `Focus` replicates it. `FocusTake` asks for it back. `ReleaseAll` lifts held input.
-  Higher epoch wins, with the host ID as tie-break.
+  Higher epoch wins, with the host ID and then the driver ID as tie-break, so any two claims have one winner everywhere.
+- **All computers end up with the same claim.** A computer that cannot take a claim over yet (the one it names is not connected here, or has
+  not reported that it is awake) keeps it and takes it over with the next report or connection (`HotState::defer_focus`, `take_deferred`).
+  Every computer repeats what it believes as an ordinary `Focus` behind its availability report: once a second for five seconds after
+  anything changed, then every ten seconds (`InputStatus::says_focus`). A claim that is new at a report goes to the computer it names
+  one report later: on another link it could overtake the grant that carries the cursor. A repeated claim is as old as it was, so it corrects a computer that
+  knows less and never takes the cursor from one that knows more. The computer with the cursor says its Stay here state with it. A repair that a computer makes by itself never outbids a claim it has heard
+  and could not take over; what the user does there does (`FocusSession::hear_claim`).
 - The driver's keyboard always follows the cursor. With **Combine devices** on, every device in the Space acts on the focus host.
   With it off, deliberate input on another computer (a non-modifier key, a click, or at least 6 px within 200 ms) takes focus home.
 - **Device call (0.8).** With Combine devices on, a click on a computer with its own pointing device sends `FocusTake` for itself at the
   current epoch (after claiming focus if it is not the agreed focus host). An unlocked `independent` peer then rejoins and grabs. A computer
   at its lock screen, asleep or blocked ignores the call. 0.7 peers ignore it too.
 - **Emergency release (0.8).** After `Ctrl+Alt+Shift+Esc` no message from another computer (`Focus`, `FocusGrant`, device call) can grab this
-  computer again. Only a local edge crossing or a local click with Combine devices on ends that state. The hotkey works in every state.
+  computer again. Only a local edge crossing, a jump key pressed here or a local click with Combine devices on ends that state. It keeps this
+  computer's own devices at home and nothing more: the cursor can still be sent here and can leave again. (0.8.0 to 0.8.6-beta.1 ignored the
+  `FocusGrant`, and the computer that had sent it was left without a cursor.) The hotkey works in every state, and again while its modifiers
+  stay down; a modifier from before the last emergency release counts for 15 seconds (`KEPT_MODIFIER_MS`).
 - A 4-unit corner dead zone, a reverse-crossing cooldown and inward clearance prevent accidental bounces.
 - `FocusSession::independent`: after sleep, lock, unlock or a restart, a computer's own devices stay on that computer until a
   deliberate edge crossing. A grant or focus message from another computer does not clear it. A device call does.
 
 **Availability.** Each host reports whether it can accept input, with a serial number and a "fence", the last invalidated focus epoch.
+A fence a computer makes up itself when a lease ends lasts only until the next report (`lease_fence`), because nobody else has it.
 If the focus host sleeps, the awake side takes focus back without needing a reply. Input workers also renew a lease: seven seconds without
 a report makes a peer unavailable even when its socket is alive. A locked Mac with its screen on can still be driven by peers.
 A locked Windows host cannot, because its secure desktop refuses injected input.
@@ -126,6 +142,15 @@ Diagnostics: every arm and disarm (engine) and every show, hide, raise, cover an
 `pointer-overlay.tsv` in the config directory (`seam-daemon/src/overlay_diagnostics.rs`, `Inject::take_pointer_overlay_events`; the safety loop
 moves the events, the `seam-overlay-log` thread writes; one rotation at 1 MiB; written on Windows only).
 
+**Focus cue.** With the local option `focusCue` (default off) a computer shows a short light where the cursor arrives, and a short message when
+one of its Seam hotkeys is refused or turns "Stay here" on or off. `seam-core/src/cue.rs` decides all of it without a system: `CueStage`
+holds at most one cue, gives its light for a moment passed in by the caller, and drops it when its display changes; `CuePicture` paints the pixels. The engine calls
+`focus_cue::sync` after every focus transition; when "the cursor is here" changed, it queues a note for the `seam-focus-cue` thread,
+which does everything else through `CueSurface` (`Displays::cue_surface()`; `None` on Linux). No input thread waits for that thread,
+and with the option off the whole cost is one atomic load per focus change. Windows: a click-through layered window made for each cue and
+destroyed after it. macOS: a non-activating panel driven through a mailbox on the main queue; Core Animation plays the cue. If any of it
+fails there is no cue and nothing else changes.
+
 ## Input path
 ```
 OS hook thread → focus state → UDP motion (or TCP for keys, buttons, scroll) → peer → seam-inject thread → OS injection
@@ -172,6 +197,16 @@ OS hook thread → focus state → UDP motion (or TCP for keys, buttons, scroll)
   The list in the app (`get_shortcuts`) is `shortcuts::describe()`, made from the same table.
 
 - `ScrollEvent` keeps the device class and gesture phases, so a mouse looks like a mouse and a trackpad like a trackpad.
+- **Input from other computers** (`options.feel`, local, never sent, default changes nothing): pointer speed, scroll speed and
+  scroll direction, applied on the computer that is controlled as the last step before injection. Motion between computers is
+  always in *hand units*, the travel as the device's own computer measured it. `apply_injected_motion_and_check_crossing` turns it
+  into screen units, moves the real cursor, and turns what a border cut off back into hand units before it is handed on. The
+  computer with the cursor decides crossings from the real cursor and nobody else keeps a position, so a speed cannot make two
+  computers disagree: one screen is `width / speed` hand units wide. Anything added to the motion path must keep to this rule.
+  A computer's own travel that comes back with the cursor is told apart by `FocusSession::returns_own_travel` and keeps its
+  own speed. `Inject::keep_remainders` is on while a speed is not 100 %, so that fractions of a wheel step survive a pause.
+  `tests/feel_bench.rs` drives it with random hands against a reference that knows only the sum of the travel.
+
 
 ## Network
 | Lane | Transport | Contents |
@@ -261,6 +296,17 @@ The data moves when the other side pastes. Selections up to 32 MiB may be prefet
 - A local file copy that cannot be offered (over the limit, too many files, unreadable) raises one `EngineEvent::Error` per copy; the message never names files.
 - Content fingerprints and delivered IDs prevent echo loops. Do not weaken them.
 
+**Clipboard history (off by default, per computer, memory only).** `ClipboardHistory` is a pure store with all the rules: 20 items,
+64 MiB together, 16 MiB each, 8 hours, no duplicates, refused secrets as hashes. `HistoryKeeper` feeds it under its own lock, which
+is never held together with the clipboard state, the system clipboard or the network, and which input threads never take. A ticket
+taken before the clipboard is read is void after a wipe. `ClipboardBackend::read_marked` returns the content and whether the
+program that copied it marked it as private. A receiver cannot see that mark, so the sender puts it into the free-text
+`summary_name` of the bulk header ("Copied text" or "Private text"); a name from an older version means "unknown" and is not kept.
+The sync itself ignores the mark. Putting an item back goes through `publish_local` like a copy; `write_order` keeps it and
+received content from overtaking each other. The list is not part of `Snapshot`: the UI asks for it (`clipboard_history`) while its tab is
+shown, after the content-free event `clipboard-history`. The hotkey opens the list on the computer with the cursor, through a
+`Motion` note like those of "Stay here" (`cum_dx` 20 and 21).
+
 ## Audio
 ```
 WASAPI loopback / Core Audio process tap / sink monitor (Linux) → 10 ms frames → Opus + FEC → UDP → jitter buffer → mixer → device FIFO → cpal output (Linux: sound server stream)
@@ -279,7 +325,7 @@ WASAPI loopback / Core Audio process tap / sink monitor (Linux) → 10 ms frames
 ## Threads that matter
 `seam-mac-capture` or the Windows hook thread (capture), `seam-net-io` (TCP), `seam-udp-tx` and `seam-udp-rx`, `seam-inject` (all injection and
 focus effects), `seam-bulk-io` (files, low priority), `seam-audio-tx`, `seam-audio-rx` and `seam-audio-play`, plus clipboard watchers, the two log
-writers (`seam-link-log`, `seam-overlay-log`) and, on Windows once needed, `seam-pointer-overlay`. Keep disk, logging and locks off the first five.
+writers (`seam-link-log`, `seam-overlay-log`), `seam-clip-history` (thumbnails, low priority, only while the clipboard history is on), `seam-focus-cue` once its option is on and, on Windows once needed, `seam-pointer-overlay`. Keep disk, logging and locks off the first five.
 
 ## Jump keys and "Stay here"
 `seam-core/src/hotkeys.rs` holds what is pure (Seam's own hotkeys; not the shortcut translation above): a combination (`Chord`: modifiers and one HID usage), the table of actions
@@ -294,7 +340,7 @@ display; a target that knows the feature lands where its cursor last was (`HotSt
 while it is set. Every focus assignment goes through `FocusSession::set_focus`, which clears it when the host changes. Its
 state, and a driver's request to pin the computer it drives, travel as `StayNote` inside a `Motion` with epoch 0 and
 sequence 0 (`cum_dx` 2 or 3), sent on connect and on change; a peer that never sent one is treated as too old to pin.
-Refusals reach the UI as `EngineEvent::Cue` (app event `hotkey-cue`); the snapshot carries `stay` and `jumpOrder`;
+Refusals reach the UI as `EngineEvent::Cue` (app event `hotkey-cue`) and, with the focus cue on, the screen; the snapshot carries `stay` and `jumpOrder`;
 hotkeys live in `options.hotkeys` of `config.json` and are local. UI: `ui/hotkeys.js`; tray item in `app/src-tauri/src/main.rs`.
 
 ## App and UI

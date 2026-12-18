@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
+use seam_core::feel::{Feel, Speed};
 use seam_daemon::mock::{InjectedEvent, MockHandle, MockPlatform};
 use seam_daemon::{
     current_os, ClipboardContent, DisplayInfo, Engine, EngineStartOptions, LatencySummary, Layout,
@@ -91,7 +92,8 @@ impl Input {
             Self::Motion | Self::MotionBursts => CapturedEvent::Move {
                 x: 100.0,
                 y: 100.0,
-                dx: 1.0,
+                // At 200 % every report still arrives as one unit, which is how they are counted.
+                dx: if with_feel() { 0.5 } else { 1.0 },
                 dy: 0.0,
             },
             Self::Keys => CapturedEvent::Key {
@@ -143,7 +145,9 @@ impl Input {
                     down,
                 },
             ) => *down == i.is_multiple_of(2),
-            (Self::Scroll, InjectedEvent::Scroll(ev)) => ev.dy == 1.0 && ev.precise,
+            (Self::Scroll, InjectedEvent::Scroll(ev)) => {
+                ev.dy == (if with_feel() { -2.0 } else { 1.0 }) && ev.precise
+            }
             _ => false,
         }
     }
@@ -414,6 +418,13 @@ fn translate_shortcuts() -> bool {
     std::env::var("SEAM_INPUT_SHORTCUTS").is_ok_and(|v| v == "1")
 }
 
+/// `SEAM_INPUT_FEEL=1`: the injecting host has a pointer speed, a scroll speed and reversed
+/// scrolling, so every motion and scroll event is changed on its way.
+fn with_feel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SEAM_INPUT_FEEL").is_ok_and(|v| v == "1"))
+}
+
 fn wait_for(label: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
     let start = Instant::now();
     while !ready() {
@@ -480,6 +491,24 @@ fn loopback(
     if translate_shortcuts() {
         let mut options = a.snapshot().options;
         options.shortcut_translation = true;
+        a.set_options(options);
+    }
+    // `SEAM_INPUT_CUE=1` measures with the focus cue on (drawn on the mock screen).
+    if std::env::var("SEAM_INPUT_CUE").is_ok_and(|v| v == "1") {
+        for engine in [&a, &b] {
+            let mut options = engine.snapshot().options;
+            options.focus_cue = true;
+            engine.set_options(options);
+        }
+    }
+    if with_feel() {
+        let mut options = a.snapshot().options;
+        options.feel = Feel {
+            pointer_speed: Speed::new(200.0),
+            scroll_speed: Speed::new(200.0),
+            reverse_wheel: true,
+            reverse_touchpad: true,
+        };
         a.set_options(options);
     }
     let aid = a.snapshot().local.id;

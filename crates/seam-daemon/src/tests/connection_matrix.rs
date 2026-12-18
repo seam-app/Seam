@@ -12,6 +12,10 @@
 //! (j) a jump key takes the cursor where it says or is refused with a message, and is not kept
 //!     for later.
 //!
+//! The time in (c) is the hand's own ([`HandClock`]): what the scripted user spent waiting
+//! for a processor is not time in which the hand moved. Scenarios run side by side, as many
+//! as the machine has processors for ([`at_once`]).
+//!
 //! Everything runs on loopback in real time with mock devices. It is a simulation: the relay's
 //! faults are a model (see `fault_link.rs`), no clock jumps, and no operating system changes an
 //! address. Numbers are printed per scenario.
@@ -232,6 +236,9 @@ impl Rig {
         };
         for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(250));
+            // While the cursor is handed over no computer shows it, or two do. On a busy
+            // machine that moment can be long; a picture that stays wrong is the failure.
+            wait_until(Duration::from_secs(2), || self.free().len() == 1);
             let [at] = self.free()[..] else {
                 return Err(format!("computers showing a cursor: {:?}", self.free()));
             };
@@ -295,6 +302,53 @@ struct HandLog {
     sent: Vec<Sent>,
 }
 
+/// Between two reports the scripted hand waits 8 ms. More than this, and it was not waiting:
+/// its thread had no processor. Two intervals, because a timer may tick only every 15.6 ms.
+const HAND_WAIT_MAX: Duration = Duration::from_millis(16);
+
+struct HandTime {
+    counted: Duration,
+    since: Instant,
+    reporting: bool,
+}
+
+impl HandTime {
+    fn at(&self, now: Instant) -> Duration {
+        let open = now.saturating_duration_since(self.since);
+        self.counted + if self.reporting { open } else { open.min(HAND_WAIT_MAX) }
+    }
+
+    fn turn(&mut self, now: Instant, reporting: bool) {
+        *self = Self { counted: self.at(now), since: now, reporting }
+    }
+}
+
+/// The time in which the scripted hand was moving, for check (c).
+///
+/// The hand is a thread like any other in this test. When the machine gives it no processor
+/// for half a second, it reports nothing for half a second, and no cursor moves: by the wall
+/// clock that looks like a freeze of the product, and it is the user's hand that stood still.
+/// So this clock runs as the hand does. Everything the hand spends inside a report, a key or
+/// a click counts in full, however long: there it is in the engine, and an engine that holds
+/// the hand up is exactly what (c) is about. The wait between two reports counts as far as
+/// [`HAND_WAIT_MAX`]. On a machine that is not short of processors this is the wall clock.
+struct HandClock(Mutex<HandTime>);
+
+impl HandClock {
+    fn start() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(HandTime { counted: Duration::ZERO, since: Instant::now(), reporting: false })))
+    }
+
+    fn now(&self) -> Duration {
+        self.0.lock().unwrap().at(Instant::now())
+    }
+
+    /// The hand starts (`true`) or ends a report with the keys and clicks that go with it.
+    fn reporting(&self, on: bool) {
+        self.0.lock().unwrap().turn(Instant::now(), on);
+    }
+}
+
 /// The scripted user at one computer: the pointer in circles of 30 units at 125 Hz, a letter
 /// every 160 ms, Shift held for 0.8 s of every 2.4 s, a click every 1.1 s.
 struct Hand {
@@ -303,7 +357,7 @@ struct Hand {
 }
 
 impl Hand {
-    fn start(mock: MockHandle) -> Self {
+    fn start(mock: MockHandle, clock: Arc<HandClock>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = stop.clone();
         let thread = std::thread::spawn(move || {
@@ -331,6 +385,7 @@ impl Hand {
                     break;
                 }
                 pace(start + Duration::from_millis(8 * tick));
+                clock.reporting(true);
                 let (from, to) = (point(tick), point(tick + 1));
                 mock.hid(to.0 - from.0, to.1 - from.1);
                 match tick % 20 {
@@ -351,6 +406,7 @@ impl Hand {
                     75 => edge(&mut log, LEFT, false),
                     _ => {}
                 }
+                clock.reporting(false);
                 tick += 1;
             }
             log
@@ -366,8 +422,10 @@ impl Hand {
 
 #[derive(Default)]
 struct WatchLog {
-    /// Longest time in which the hand moved and no cursor anywhere did.
+    /// Longest time in which the hand moved and no cursor anywhere did, by the hand's clock.
     worst_freeze: Duration,
+    /// The same by the wall clock, which also counts the time the hand had no processor.
+    worst_freeze_wall: Duration,
     /// `(when, observer, peer, online, transport)` at every change.
     links: Vec<(Instant, usize, usize, bool, String)>,
     /// Longest time the user's computer was grabbed while it saw the focus host offline.
@@ -382,7 +440,7 @@ struct Watch {
 }
 
 impl Watch {
-    fn start(rig: &Arc<Rig>, driver: usize) -> Self {
+    fn start(rig: &Arc<Rig>, driver: usize, clock: Arc<HandClock>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let hand_done = Arc::new(AtomicBool::new(false));
         let (stop_c, hand_done_c, rig) = (stop.clone(), hand_done.clone(), rig.clone());
@@ -391,7 +449,7 @@ impl Watch {
             let ids: Vec<Uuid> = rig.hosts.iter().map(|h| h.id).collect();
             let cursors = || rig.hosts.iter().map(|h| h.mock.cursor_pos()).collect::<Vec<_>>();
             let mut last = cursors();
-            let mut moved_at = Instant::now();
+            let mut moved_at = (Instant::now(), clock.now());
             let mut seen: HashMap<(usize, usize), (bool, String)> = HashMap::new();
             let mut trapped_since: Option<Instant> = None;
             let mut round = 0u64;
@@ -399,12 +457,14 @@ impl Watch {
                 std::thread::sleep(Duration::from_millis(2));
                 let now = Instant::now();
                 let at = cursors();
+                let hand_now = clock.now();
                 if at != last {
                     last = at;
-                    moved_at = now;
+                    moved_at = (now, hand_now);
                 }
                 if !hand_done_c.load(Ordering::Acquire) {
-                    log.worst_freeze = log.worst_freeze.max(now - moved_at);
+                    log.worst_freeze = log.worst_freeze.max(hand_now.saturating_sub(moved_at.1));
+                    log.worst_freeze_wall = log.worst_freeze_wall.max(now - moved_at.0);
                 }
                 round += 1;
                 if !round.is_multiple_of(8) {
@@ -554,8 +614,9 @@ fn run(scn: &Scenario) -> Outcome {
     let cursor_before = rig.hosts[scn.target].mock.cursor_pos();
     let connections_before: u64 = rig.links.iter().map(|l| l.2.stats().connections).sum();
 
-    let watch = Watch::start(&rig, scn.driver);
-    let hand = Hand::start(driver.mock.clone());
+    let clock = HandClock::start();
+    let watch = Watch::start(&rig, scn.driver, clock.clone());
+    let hand = Hand::start(driver.mock.clone(), clock);
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);
     let mut emergency_failed = None;
@@ -716,7 +777,12 @@ fn run(scn: &Scenario) -> Outcome {
         out.failures.push(format!("(a) connected {} ms after the fault's end, limit {}", out.settled_ms.unwrap(), scn.recover_ms));
     }
     if out.freeze_ms > scn.freeze_ms {
-        out.failures.push(format!("(c) the hand moved nothing for {} ms, limit {}", out.freeze_ms, scn.freeze_ms));
+        out.failures.push(format!(
+            "(c) the hand moved nothing for {} ms, limit {} ({} ms by the wall clock)",
+            out.freeze_ms,
+            scn.freeze_ms,
+            watch_log.worst_freeze_wall.as_millis()
+        ));
     }
     if out.trapped_ms > 400 {
         out.failures.push(format!("(c) grabbed for {} ms while the focus host was offline", out.trapped_ms));
@@ -1493,11 +1559,66 @@ fn the_fault_link_carries_two_engines_and_models_retransmission() {
     rig.stop();
 }
 
-/// The whole matrix. About four minutes; `SEAM_MATRIX=<name>` runs a part.
+/// How many scenarios run side by side on a machine with `processors` of them.
+///
+/// A scenario is two or three engines with all their threads, the relays between them, a
+/// scripted user and a watcher, in real time and with the product's own time limits. Six at
+/// once is what a machine with four processors carries. With two processors six of them keep
+/// both busy (measured on such a runner: threads that only sleep 2 ms woke up to 0.9 s late,
+/// with the whole process using both processors meanwhile), and then every time limit in
+/// here measures the crowd and not the product.
+fn at_once(processors: usize) -> usize {
+    (processors * 3 / 2).clamp(1, 6)
+}
+
+/// The whole matrix. About four minutes on four processors or more; `SEAM_MATRIX=<name>` runs
+/// a part.
 #[test]
 #[cfg_attr(not(windows), ignore = "the relay needs every 127.x.y.z address, which only Windows gives")]
 fn connection_matrix() {
-    run_all(selected(), 6);
+    let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
+    run_all(selected(), at_once(processors));
+}
+
+#[test]
+fn the_hand_clock_counts_the_hand_and_not_the_wait_for_a_processor() {
+    assert_eq!([at_once(1), at_once(2), at_once(4), at_once(16)], [1, 3, 6, 6]);
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let mut time = HandTime { counted: Duration::ZERO, since: t0, reporting: false };
+    // A hand that reports every 8 ms, each report 1 ms long: the wall clock.
+    let mut now = t0;
+    for _ in 0..50 {
+        now += ms(7);
+        time.turn(now, true);
+        now += ms(1);
+        time.turn(now, false);
+    }
+    assert_eq!(time.at(now), ms(400));
+    // Between two looks at the clock it runs on.
+    assert_eq!(time.at(now + ms(5)), ms(405));
+    // The thread gets no processor for 900 ms: the hand did not move in that time.
+    now += ms(900);
+    assert_eq!(time.at(now), ms(400) + HAND_WAIT_MAX);
+    time.turn(now, true);
+    // The engine holds the hand up for 500 ms inside a report: that is a freeze, in full.
+    now += ms(500);
+    assert_eq!(time.at(now), ms(900) + HAND_WAIT_MAX);
+    time.turn(now, false);
+    // Late reports are made up for at once: no time passes between them.
+    for _ in 0..100 {
+        time.turn(now, true);
+        time.turn(now, false);
+    }
+    assert_eq!(time.at(now), ms(900) + HAND_WAIT_MAX);
+    // A timer that only ticks every 15.6 ms is still the wall clock.
+    let before = time.at(now);
+    for _ in 0..10 {
+        now += Duration::from_micros(15_600);
+        time.turn(now, true);
+        time.turn(now, false);
+    }
+    assert_eq!(time.at(now) - before, Duration::from_micros(156_000));
 }
 
 /// Handles this process holds: sockets, threads, events. Windows only; elsewhere the test

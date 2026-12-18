@@ -330,3 +330,108 @@ fn combine_devices_off_click_on_windows_keeps_restarted_mac_independent() {
     let _ = std::fs::remove_dir_all(mac_dir);
 }
 
+/// Regression test for the `FocusTake` + `ReplayLocal` race (found by random stress test seed 1022):
+/// When `combine_devices == false`, a grabbed computer that clicks or presses a key reclaims focus
+/// and replays that press locally on `seam-inject`. If the user releases the button right after
+/// focus flips to local (before `seam-inject` runs `replay_local`), the physical release reaches
+/// the OS before the replayed press, leaving the button stuck down forever.
+#[test]
+fn focus_take_replay_does_not_leave_button_stuck_when_released_immediately() {
+    let dir_a = temp_config_dir("replay-race-a");
+    let dir_b = temp_config_dir("replay-race-b");
+    let id_a = Uuid::from_u128(841);
+    let id_b = Uuid::from_u128(842);
+
+    let (mock_a, backend_a) = MockPlatform::with_os(Os::Windows, vec![display(1, 1920, 1080)]);
+    let (mock_b, backend_b) = MockPlatform::with_os(Os::MacOs, vec![display(2, 1440, 900)]);
+
+    let engine_a = Engine::start_with_backend(
+        dir_a.clone(),
+        backend_a,
+        loopback_start_opts(id_a, "WinHost"),
+    )
+    .unwrap();
+    let engine_b = Engine::start_with_backend(
+        dir_b.clone(),
+        backend_b,
+        loopback_start_opts(id_b, "MacHost"),
+    )
+    .unwrap();
+
+    let mut opts = engine_a.snapshot().options;
+    opts.combine_devices = false;
+    engine_a.set_options(opts);
+
+    let code = engine_a.create_space("ReplayRace", None).unwrap();
+    engine_b
+        .join_space_at(&code, None, &[engine_a.listen_addr().unwrap()])
+        .unwrap();
+
+    assert!(wait_until(WAIT, || {
+        !engine_b.snapshot().options.combine_devices
+            && engine_b.snapshot().active_host == id_a
+            && mock_b.is_grabbed()
+            && !mock_a.is_grabbed()
+    }));
+
+    // Repeatedly click quickly on the grabbed host and release right as focus returns locally,
+    // checking after EVERY round that `Button::Right` never ends stuck down (testing both the
+    // online `FocusGrant` path and the offline `trigger_focus_take` LocalReplay path).
+    for round in 0..40 {
+        if !mock_b.is_grabbed() {
+            mock_a.emit(CapturedEvent::Button { button: Button::Left, down: true });
+            mock_a.emit(CapturedEvent::Button { button: Button::Left, down: false });
+            assert!(
+                mock_b.wait_for_grab(true, WAIT),
+                "round {round}: B did not re-grab\n{}\n{}",
+                engine_a.focus_report(),
+                engine_b.focus_report()
+            );
+            // B hides its cursor a moment before it sends the grant. A press in that moment asks
+            // a computer that does not have the cursor yet, and is lost; no hand is that fast.
+            assert!(mock_a.wait_for_grab(false, WAIT));
+        }
+        mock_b.clear_injected();
+        let sup_down = mock_b.emit(CapturedEvent::Button {
+            button: Button::Right,
+            down: true,
+        });
+        assert!(sup_down, "round {round}: press on grabbed B must be swallowed");
+        assert!(
+            mock_b.wait_for_grab(false, WAIT),
+            "round {round}: B did not ungrab\n{}\n{}",
+            engine_a.focus_report(),
+            engine_b.focus_report()
+        );
+        let sup_up = mock_b.emit(CapturedEvent::Button {
+            button: Button::Right,
+            down: false,
+        });
+        // The system takes the release once the hook has let it through.
+        let now = Instant::now();
+        std::thread::sleep(Duration::from_millis(15));
+        let mut stream: Vec<(Instant, bool, bool)> = Vec::new();
+        if !sup_up {
+            stream.push((now, true, false));
+        }
+        for (t, ev) in mock_b.injected_since(0) {
+            if let InjectedEvent::Button { button: Button::Right, down } = ev {
+                stream.push((t, false, down));
+            }
+        }
+        stream.sort_by_key(|&(t, _, _)| t);
+        let mut held = false;
+        for &(_, _, down) in &stream {
+            held = down;
+        }
+        assert!(
+            !held,
+            "round {round}: Button::Right was left STUCK DOWN on B after FocusTake + immediate release! stream={stream:?}"
+        );
+    }
+
+    engine_a.shutdown();
+    engine_b.shutdown();
+    let _ = std::fs::remove_dir_all(dir_a);
+    let _ = std::fs::remove_dir_all(dir_b);
+}

@@ -311,6 +311,8 @@ pub fn validate_png_bytes(png_bytes: &[u8]) -> Result<(u32, u32)> {
         bytes: MAX_DECODED_IMAGE_BYTES,
     };
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(png_bytes), limits);
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let reader = decoder.read_info()?;
     let info = reader.info();
@@ -343,6 +345,8 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Result<Vec<u8>> {
         bytes: MAX_DECODED_IMAGE_BYTES,
     };
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(png_bytes), limits);
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info()?;
     let out_bytes = reader

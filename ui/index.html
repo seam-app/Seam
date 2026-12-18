@@ -12,6 +12,8 @@
 <script src="audio.js" defer></script>
 <script src="update.js" defer></script>
 <script src="shortcuts.js" defer></script>
+<script src="clipboard.js" defer></script>
+<script src="feel.js" defer></script>
 </head>
 <body>
 <div class="window" id="win" data-view="loading" data-tab="arrange" data-chrome="win">
@@ -27,6 +29,7 @@
     </div>
     <div class="seg" role="tablist">
       <button role="tab" id="tab-arrange" aria-controls="arrange" aria-selected="true">Arrange</button>
+      <button role="tab" id="tab-clipboard" aria-controls="clipboard" aria-selected="false" hidden>Clipboard</button>
       <button role="tab" id="tab-settings" aria-controls="settings" aria-selected="false">Settings</button>
     </div>
     <div class="tb-right" data-tauri-drag-region>
@@ -143,6 +146,19 @@
         </div>
       </div>
 
+      <div class="settings clipboard" role="tabpanel" id="clipboard" aria-labelledby="tab-clipboard">
+        <div class="group">
+          <h2><span>Clipboard history</span><button class="link" type="button" id="clip-clear">Clear all</button></h2>
+          <div id="clip-some">
+            <ul class="list" id="clip-list" aria-label="Clipboard history"></ul>
+            <p class="note">Select an item to put it back on the clipboard, then paste it as usual. Nothing here is saved to disk.</p>
+          </div>
+          <div class="clip-empty" id="clip-empty">
+            <p>Nothing copied yet</p>
+            <p>Text and images you copy here, or bring from another computer, show up in this list.</p>
+          </div>
+        </div>
+      </div>
       <div class="settings" role="tabpanel" id="settings" aria-labelledby="tab-settings">
         <div class="group owner-only">
           <h2>Space</h2>
@@ -160,6 +176,7 @@
           <h2>Input</h2>
           <div class="list">
             <div class="row"><span class="lbl">Combine devices</span><button class="switch" role="switch" aria-checked="true" aria-label="Combine devices" data-option="combineDevices"></button></div>
+            <div class="row" id="cue-row"><span class="lbl">Show where the pointer arrives<small id="cue-sub">A brief glow on this screen, and a short note when a Seam shortcut can’t work</small></span><button class="switch" role="switch" aria-checked="false" aria-label="Show where the pointer arrives" aria-describedby="cue-sub" data-option="focusCue"></button></div>
             <div class="row"><span class="lbl">Modifier layout</span>
               <div class="seg sm txt" role="radiogroup" aria-label="Modifier layout" id="modlayout" data-choice="modifierLayout">
                 <button role="radio" aria-checked="true" data-v="positional">Positional</button><button role="radio" aria-checked="false" data-v="ctrlCmdSwap">Ctrl ⇄ Cmd</button><button role="radio" aria-checked="false" data-v="meaning">By meaning</button><button role="radio" aria-checked="false" data-v="none">Off</button>
@@ -179,6 +196,16 @@
             </div>
           </div>
         </div>
+        <div class="group" id="feel-group">
+          <h2><span>Input from other computers</span><button class="link" type="button" id="feel-reset" hidden>Reset</button></h2>
+          <div class="list">
+            <div class="row"><label class="lbl" for="feel-pointer">Pointer speed</label><input type="range" class="speed" id="feel-pointer" min="25" max="300" step="5" value="100" data-feel="pointerSpeed"><span class="speed-val" aria-hidden="true">100%</span></div>
+            <div class="row"><label class="lbl" for="feel-scroll">Scroll speed</label><input type="range" class="speed" id="feel-scroll" min="25" max="300" step="5" value="100" data-feel="scrollSpeed"><span class="speed-val" aria-hidden="true">100%</span></div>
+            <div class="row"><span class="lbl">Reverse mouse wheel</span><button class="switch" role="switch" aria-checked="false" aria-label="Reverse mouse wheel" data-feel="reverseWheel"></button></div>
+            <div class="row"><span class="lbl">Reverse touchpad scrolling</span><button class="switch" role="switch" aria-checked="false" aria-label="Reverse touchpad scrolling" data-feel="reverseTouchpad"></button></div>
+          </div>
+          <p class="note">How another computer’s mouse or touchpad feels while it controls this computer. This computer’s own mouse stays as it is. Each computer has its own settings.</p>
+        </div>
         <div class="group" id="hotkeys-group">
           <h2><span>Seam shortcuts</span><button class="link" type="button" id="hk-reset" hidden>Reset all</button></h2>
           <div class="list">
@@ -187,7 +214,7 @@
           <div class="list" id="hotkeys"></div>
           <p class="note">Seam’s own keys, pressed on this computer’s keyboard: they send the pointer and the keyboard to a computer at once, wherever the pointer is, and are never typed or sent anywhere. Computers are numbered from left to right, as in Arrange. To change one, select it and press the new keys.</p>
         </div>
-        <div class="group">
+        <div class="group" id="clip-group">
           <h2>Clipboard</h2>
           <div class="list">
             <div class="row"><span class="lbl">Clipboard sync</span><button class="switch" role="switch" aria-checked="true" aria-label="Clipboard sync" data-option="clipboardSync" id="opt-clip"></button></div>
@@ -196,7 +223,9 @@
                 <button role="radio" aria-checked="false" data-v="100">100 MB</button><button role="radio" aria-checked="false" data-v="500">500 MB</button><button role="radio" aria-checked="true" data-v="2048">2 GB</button><button role="radio" aria-checked="false" data-v="10240">10 GB</button>
               </div>
             </div>
+            <div class="row"><span class="lbl">Clipboard history<small>Get back any of the last 20 things you copied</small></span><button class="switch" role="switch" aria-checked="false" aria-label="Clipboard history" aria-describedby="history-note" data-option="clipboardHistory" id="opt-history"></button></div>
           </div>
+          <p class="note" id="history-note">The history is kept in this computer’s memory only, never on disk, and each item for up to 8 hours. Turning it off, quitting Seam or leaving the space erases it. It skips what a password manager marks as private, files, and copies from a computer with an older Seam.</p>
         </div>
         <div class="group" id="audio-group">
           <h2>Audio</h2>

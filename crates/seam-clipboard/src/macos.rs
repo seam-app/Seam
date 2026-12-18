@@ -25,7 +25,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 
-use crate::{quick_content_fingerprint, ClipboardBackend, ClipboardContent};
+use crate::{marks, quick_content_fingerprint, ClipboardBackend, ClipboardContent, MarkedContent};
 
 /// Polling cadence for `NSPasteboard.changeCount` (SPEC §F: 250 ms).
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -71,6 +71,41 @@ impl Drop for MacOsClipboard {
     fn drop(&mut self) {
         self.stop_watch();
     }
+}
+
+/// The content and its mark. The pasteboard cannot be locked, so a change while reading means
+/// reading again; content that will not hold still counts as private.
+fn read_pasteboard_marked() -> Result<Option<MarkedContent>> {
+    let mut last = None;
+    for _ in 0..3 {
+        let before = autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount());
+        let private = pasteboard_is_private();
+        let content = read_pasteboard_inner()?;
+        // Some programs add the mark after the content.
+        let private = private || pasteboard_is_private();
+        let after = autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount());
+        let settled = before == after;
+        last = content.map(|content| MarkedContent { content, private: private || !settled });
+        if settled {
+            break;
+        }
+    }
+    Ok(last)
+}
+
+fn pasteboard_is_private() -> bool {
+    autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        let marked = |types: &NSArray<NSString>| {
+            marks::MACOS_PRIVATE_TYPES.into_iter().any(|name| types.containsObject(&NSString::from_str(name)))
+        };
+        if pb.types().is_some_and(|types| marked(&types)) {
+            return true;
+        }
+        // The types of the pasteboard are those of its first item.
+        pb.pasteboardItems()
+            .is_some_and(|items| (0..items.count()).any(|index| marked(&items.objectAtIndex(index).types())))
+    })
 }
 
 fn read_pasteboard_inner() -> Result<Option<ClipboardContent>> {
@@ -206,8 +241,8 @@ fn write_pasteboard_inner(content: &ClipboardContent) -> Result<isize> {
 }
 
 impl ClipboardBackend for MacOsClipboard {
-    fn read(&self) -> Result<Option<ClipboardContent>> {
-        read_pasteboard_inner()
+    fn read_marked(&self) -> Result<Option<MarkedContent>> {
+        read_pasteboard_marked()
     }
 
     fn write(&self, content: &ClipboardContent) -> Result<()> {
@@ -296,9 +331,11 @@ impl ClipboardBackend for MacOsClipboard {
                         }
                         if !is_self {
                             let fp_matched = if let Some(expected) = expected_fp {
-                                match read_pasteboard_inner() {
+                                match read_pasteboard_marked() {
                                     Ok(Some(ref current))
-                                        if quick_content_fingerprint(current) == expected =>
+                                        if !current.private
+                                            && quick_content_fingerprint(&current.content)
+                                                == expected =>
                                     {
                                         let _wlock = shared
                                             .write_lock

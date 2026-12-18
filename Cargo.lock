@@ -4177,7 +4177,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seam-app"
-version = "0.8.6-beta.1"
+version = "0.8.6-beta.2"
 dependencies = [
  "seam-core",
  "seam-daemon",
@@ -4195,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "seam-audio"
-version = "0.8.6-beta.1"
+version = "0.8.6-beta.2"
 dependencies = [
  "blake3",
  "cpal",
@@ -4218,7 +4218,7 @@ dependencies = [
 
 [[package]]
 name = "seam-clipboard"
-version = "0.8.6-beta.1"
+version = "0.8.6-beta.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4239,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "seam-core"
-version = "0.8.6-beta.1"
+version = "0.8.6-beta.2"
 dependencies = [
  "seam-proto",
  "serde",
@@ -4250,9 +4250,10 @@ dependencies = [
 
 [[package]]
 name = "seam-daemon"
-version = "0.8.6-beta.1"
+version = "0.8.6-beta.2"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "blake3",
  "clap",
  "dirs 6.0.0",
@@ -4281,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "seam-net"
-version = "0.8.6-beta.1"
+version = "0.8.6-beta.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4312,10 +4313,11 @@ dependencies = [
 
 [[package]]
 name = "seam-platform"
-version = "0.8.6-beta.1"
+version = "0.8.6-beta.2"
 dependencies = [
  "anyhow",
  "block2",
+ "dispatch2",
  "evdev",
  "futures",
  "libc",
@@ -4324,7 +4326,10 @@ dependencies = [
  "objc2-application-services",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-core-text",
  "objc2-foundation",
+ "objc2-quartz-core",
+ "seam-core",
  "seam-proto",
  "serde",
  "thiserror 2.0.21",
@@ -4338,7 +4343,7 @@ dependencies = [
 
 [[package]]
 name = "seam-proto"
-version = "0.8.6-beta.1"
+version = "0.8.6-beta.2"
 dependencies = [
  "bytes",
  "postcard",

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use seam_clipboard::DEFAULT_CLIPBOARD_MAX_FILE_MB;
+use seam_core::feel::Feel;
 use seam_core::hotkeys::Hotkeys;
 use seam_net::{set_dir_restricted, write_file_restricted, DEFAULT_PORT};
 use seam_proto::{DisplayInfo, HostId, Layout, ModifierLayout, Os, Platform, SpaceOptions, SpaceState};
@@ -160,6 +161,12 @@ struct OptionsSerde {
     hotkeys: Hotkeys,
     #[serde(default, alias = "shortcut_translation")]
     shortcut_translation: bool,
+    #[serde(default, alias = "clipboard_history")]
+    clipboard_history: bool,
+    #[serde(default, alias = "focus_cue")]
+    focus_cue: bool,
+    #[serde(default)]
+    feel: Feel,
 }
 
 /// User-configurable daemon options persisted in `config.json` and exposed in `Snapshot`.
@@ -205,6 +212,18 @@ pub struct Options {
     /// sent to others. While it is on, the Space's `modifier_layout` does not apply to keys
     /// that arrive here.
     pub shortcut_translation: bool,
+    /// Whether this computer keeps a list of what its clipboard held lately, in memory only.
+    /// Default `false`; turning it off forgets the list. Local to this computer, never sent to
+    /// others.
+    pub clipboard_history: bool,
+    /// Whether this computer shows on its screen where the cursor arrived, and why one of its
+    /// hotkeys did nothing. Default `false`. Local to this computer, never sent to others.
+    pub focus_cue: bool,
+    /// Pointer speed, scroll speed and scroll direction for input that arrives from another
+    /// computer. The default changes nothing. Local to this computer and applied here, where
+    /// the input is injected; never sent to others and never applied to this computer's own
+    /// devices.
+    pub feel: Feel,
 }
 
 impl From<OptionsSerde> for Options {
@@ -223,6 +242,9 @@ impl From<OptionsSerde> for Options {
             connection_tips: raw.connection_tips,
             hotkeys: raw.hotkeys.tidy(),
             shortcut_translation: raw.shortcut_translation,
+            clipboard_history: raw.clipboard_history,
+            focus_cue: raw.focus_cue,
+            feel: raw.feel,
         }
     }
 }
@@ -243,6 +265,9 @@ impl Default for Options {
             connection_tips: true,
             hotkeys: Hotkeys::default(),
             shortcut_translation: false,
+            clipboard_history: false,
+            focus_cue: false,
+            feel: Feel::default(),
         }
     }
 }

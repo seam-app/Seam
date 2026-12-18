@@ -31,7 +31,7 @@ use crate::x11_formats::{
     decode_html, decode_text, encode_latin1, format_gnome_copied_files, format_paths_as_text, format_uri_list,
     parse_gnome_copied_files, parse_uri_list, plan_read, plan_read_without_files, target, ReadPlan,
 };
-use crate::{validate_png_bytes, ClipboardBackend, ClipboardContent, MAX_INLINE_CLIPBOARD_BYTES};
+use crate::{marks, validate_png_bytes, ClipboardBackend, ClipboardContent, MarkedContent, MAX_INLINE_CLIPBOARD_BYTES};
 
 /// Larger answers go in pieces. Well under the smallest request limit an X server may have.
 const INCR_THRESHOLD: usize = 128 * 1024;
@@ -47,7 +47,7 @@ const OUTGOING_MOST: usize = 16;
 const OUTGOING_MOST_BYTES: usize = 2 * MAX_INLINE_CLIPBOARD_BYTES;
 
 enum Command {
-    Read(Sender<Result<Option<ClipboardContent>>>),
+    Read(Sender<Result<Option<MarkedContent>>>),
     Write(Box<ClipboardContent>, Sender<Result<()>>),
 }
 
@@ -100,13 +100,15 @@ struct Worker {
     transfer: Atom,
     names: HashMap<&'static str, Atom>,
     owned: Option<Owned>,
+    /// Counts the notices that the clipboard changed hands.
+    owner_changes: u64,
     /// The server's time at which Seam became the owner, for the `TIMESTAMP` target. Zero until
     /// the server has said so.
     owned_since: u32,
     outgoing: Vec<Outgoing>,
 }
 
-const KNOWN_TARGETS: [&str; 12] = [
+const KNOWN_TARGETS: [&str; 13] = [
     target::TARGETS,
     target::TIMESTAMP,
     target::UTF8_STRING,
@@ -119,6 +121,7 @@ const KNOWN_TARGETS: [&str; 12] = [
     target::URI_LIST,
     target::GNOME_COPIED_FILES,
     target::KDE_CUT_SELECTION,
+    target::KDE_PASSWORD_HINT,
 ];
 
 impl Worker {
@@ -163,6 +166,7 @@ impl Worker {
             transfer,
             names,
             owned: None,
+            owner_changes: 0,
             owned_since: x11rb::CURRENT_TIME,
             outgoing: Vec::new(),
         };
@@ -208,7 +212,7 @@ impl X11Clipboard {
 }
 
 impl ClipboardBackend for X11Clipboard {
-    fn read(&self) -> Result<Option<ClipboardContent>> {
+    fn read_marked(&self) -> Result<Option<MarkedContent>> {
         self.ask(Command::Read)
     }
 
@@ -254,7 +258,7 @@ impl Worker {
             while let Ok(command) = self.commands.try_recv() {
                 match command {
                     Command::Read(reply) => {
-                        let _ = reply.send(self.read());
+                        let _ = reply.send(self.read_marked());
                     }
                     Command::Write(content, reply) => {
                         let _ = reply.send(self.write(*content));
@@ -271,6 +275,7 @@ impl Worker {
     fn handle(&mut self, event: Event) {
         match event {
             Event::XfixesSelectionNotify(e) if e.selection == self.clipboard => {
+                self.owner_changes += 1;
                 if e.owner == self.shared.window {
                     self.owned_since = e.selection_timestamp;
                 } else if self.lost_ownership() {
@@ -516,15 +521,53 @@ impl Worker {
         Ok(KNOWN_TARGETS.into_iter().filter(|name| atoms.contains(&self.names[name])).collect())
     }
 
-    fn read(&mut self) -> Result<Option<ClipboardContent>> {
+    /// The content and its mark. Mark and content are separate questions to the owner, so a
+    /// change of owner in between means asking again; a clipboard that will not hold still counts
+    /// as private.
+    fn read_marked(&mut self) -> Result<Option<MarkedContent>> {
+        let mut last = None;
+        for _ in 0..3 {
+            self.take_waiting_events()?;
+            let before = self.owner_changes;
+            let (content, private) = self.read_once()?;
+            self.take_waiting_events()?;
+            let settled = self.owner_changes == before;
+            last = content.map(|content| MarkedContent { content, private: private || !settled });
+            if settled {
+                break;
+            }
+        }
+        Ok(last)
+    }
+
+    /// Everything the server has said up to now.
+    fn take_waiting_events(&mut self) -> Result<()> {
+        // The answer comes after every event the server sent before it.
+        self.conn().get_input_focus()?.reply()?;
+        while let Some(event) = self.shared.conn.poll_for_event()? {
+            self.handle(event);
+        }
+        Ok(())
+    }
+
+    fn read_once(&mut self) -> Result<(Option<ClipboardContent>, bool)> {
         if let Some(owned) = &self.owned {
-            return Ok(Some(owned.content.clone()));
+            return Ok((Some(owned.content.clone()), false));
         }
         if self.conn().get_selection_owner(self.clipboard)?.reply()?.owner == x11rb::NONE {
-            return Ok(None);
+            return Ok((None, false));
         }
         let offered = self.offered_targets()?;
-        let mut plan = plan_read(&offered);
+        let content = self.read_offered(&offered)?;
+        let private = content.is_some() && offered.contains(&target::KDE_PASSWORD_HINT) && {
+            let hint = self.fetch(self.atom(target::KDE_PASSWORD_HINT)).unwrap_or(None);
+            marks::kde_hint_is_secret(hint.as_deref())
+        };
+        Ok((content, private))
+    }
+
+    fn read_offered(&mut self, offered: &[&'static str]) -> Result<Option<ClipboardContent>> {
+        let mut plan = plan_read(offered);
         loop {
             match plan.take() {
                 None => return Ok(None),
@@ -538,7 +581,7 @@ impl Worker {
                         return Ok(Some(ClipboardContent::Files { paths }));
                     }
                     // A link, or a list of things that are not local files.
-                    plan = plan_read_without_files(&offered);
+                    plan = plan_read_without_files(offered);
                 }
                 Some(ReadPlan::Image) => {
                     return Ok(match self.fetch(self.atom(target::IMAGE_PNG))? {

@@ -242,7 +242,7 @@ svg{display:block;flex:none}
 
 /* ============================================================ settings */
 .settings{display:none;position:absolute;inset:0;overflow:auto;padding:var(--s-8) var(--s-10)}
-.window[data-tab="settings"] .settings{display:block}
+.window[data-tab="settings"] #settings{display:block}
 .window[data-tab="settings"] .canvas-wrap{display:none}
 .group{max-width:560px;margin:0 auto var(--s-6)}
 .group h2{margin:0 0 var(--s-2);padding:0 var(--s-1);font-size:var(--fs-11);font-weight:500;color:var(--text-3);letter-spacing:.02em}
@@ -562,3 +562,37 @@ kbd{min-width:24px;height:22px;padding:0 6px;display:inline-grid;place-items:cen
 .sc-or,.sc-none{color:var(--text-4);font-size:var(--fs-11)}
 .sc-not{grid-template-columns:minmax(0,2fr) minmax(0,3fr);align-items:start;padding:6px var(--s-3)}
 .sc-why{color:var(--text-3)}
+
+/* ---- clipboard history ---- */
+.window[data-tab="clipboard"] #clipboard{display:block}
+.window[data-tab="clipboard"] :is(.canvas-wrap,.banners){display:none}
+#clip-list{margin:0;padding:0;list-style:none;overflow:hidden}
+.clip{display:flex;align-items:center;padding-right:var(--s-2)}
+.clip + .clip{border-top:1px solid var(--border)}
+.clip:hover{background:var(--surface-2)}
+.clip-main{flex:1;min-width:0;display:flex;align-items:center;gap:var(--s-3);min-height:60px;padding:var(--s-2) var(--s-2) var(--s-2) var(--s-3);border:0;background:transparent;text-align:left}
+.clip-main:active{color:var(--text-2)}
+.clip-main:focus-visible{outline-offset:-2px;border-radius:var(--r-lg)}
+.clip-pic{width:44px;height:44px;flex:none;display:grid;place-items:center;overflow:hidden;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--bg);color:var(--text-3)}
+.clip-pic img{width:100%;height:100%;object-fit:contain}
+.clip-body{flex:1;min-width:0}
+.clip-text{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;text-align:left;color:var(--text-2)}
+.clip-text.plain{color:var(--text-1)}
+.clip-body small{display:block;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-3);font-size:var(--fs-12)}
+.clip.gone .clip-text{color:var(--text-3)}
+.clip .icon-btn{opacity:0}
+.clip:is(:hover,:focus-within) .icon-btn{opacity:1}
+.clip .icon-btn:hover{background:var(--surface-3)}
+.clip-empty{padding:var(--s-12) var(--s-6);border:1px dashed var(--border);border-radius:var(--r-lg);text-align:center;color:var(--text-3)}
+.clip-empty p{max-width:340px;margin:0 auto}
+.clip-empty p:first-child{margin-bottom:var(--s-1);color:var(--text-1);font-size:var(--fs-14)}
+
+/* Settings → Input from other computers (feel.js). The notch in the track is the normal speed. */
+.speed{--p:.2727;width:200px;height:24px;margin:0;flex:none;background:transparent;-webkit-appearance:none;appearance:none;border-radius:var(--r-sm)}
+.speed::-webkit-slider-runnable-track{height:4px;border-radius:var(--r-full);background:
+  linear-gradient(var(--text-3),var(--text-3)) calc(7px + (100% - 14px) * .2727) 50% / 2px 100% no-repeat,
+  linear-gradient(var(--text-2),var(--text-2)) 0 0 / calc(7px + (100% - 14px) * var(--p)) 100% no-repeat,
+  var(--surface-3)}
+.speed::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;margin-top:-5px;border:0;border-radius:50%;background:var(--text-1);transition:box-shadow var(--t-fast)}
+.speed:hover::-webkit-slider-thumb,.speed:active::-webkit-slider-thumb{box-shadow:0 0 0 4px var(--accent-glow)}
+.speed-val{width:5ch;flex:none;text-align:right;font-family:var(--mono);font-size:var(--fs-12);color:var(--text-2)}

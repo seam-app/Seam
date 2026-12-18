@@ -6,6 +6,8 @@ license.workspace = true
 
 [features]
 input-bench = []
+# Peer handles without a network behind them, for the daemon's tests.
+test-links = []
 
 [dependencies]
 anyhow.workspace = true

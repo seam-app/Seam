@@ -463,8 +463,8 @@ fn read_cursor_sample() -> Option<CursorSample> {
 }
 
 /// A 32-bit top-down DIB section selected into its own memory DC.
-struct Canvas {
-    dc: HDC,
+pub(super) struct Canvas {
+    pub(super) dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
     bits: *mut u32,
@@ -473,7 +473,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(width: i32, height: i32) -> Option<Self> {
+    pub(super) fn new(width: i32, height: i32) -> Option<Self> {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -515,7 +515,7 @@ impl Canvas {
         })
     }
 
-    fn pixels(&mut self) -> &mut [u32] {
+    pub(super) fn pixels(&mut self) -> &mut [u32] {
         // SAFETY: The DIB section holds exactly `width * height` 32-bit pixels and lives as long
         // as `self.bitmap`.
         unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize) }

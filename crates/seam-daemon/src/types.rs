@@ -334,4 +334,38 @@ pub enum EngineEvent {
         #[serde(default)]
         host: Option<HostId>,
     },
+    /// The clipboard history changed. Says nothing about its content: the window asks for the
+    /// list while it shows it.
+    ClipboardHistoryChanged,
+    /// The hotkey asks for the window, on the clipboard history.
+    OpenClipboardHistory,
+}
+
+/// One line of the clipboard history, for the window. Never part of the snapshot or of a log,
+/// so it has no `Debug`.
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardHistoryItem {
+    pub id: u64,
+    /// `"text"` or `"image"`.
+    pub kind: &'static str,
+    /// The start of a text on one line. Content: to be shown as text, never as markup.
+    pub preview: String,
+    pub source: ClipboardHistorySource,
+    pub age_ms: u64,
+    pub bytes: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// A `data:image/png` URL.
+    pub thumbnail: Option<String>,
+    /// `false`: it was too large to keep and cannot be put back.
+    pub restorable: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardHistorySource {
+    pub local: bool,
+    /// The other computer's name. `None` when it is no longer in the Space.
+    pub name: Option<String>,
 }

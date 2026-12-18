@@ -5,7 +5,7 @@
 // (`Hotkeys::default` in seam-core, pinned there by a test with these same strings).
 const hotkeyDefault = action => 'Ctrl+Alt+Shift+' + (
   action.startsWith('jump') ? 'Digit' + action.slice(4)
-  : {next:'BracketRight', previous:'BracketLeft', back:'Backquote', stay:'Digit0'}[action]);
+  : {next:'BracketRight', previous:'BracketLeft', back:'Backquote', stay:'Digit0', clipboard:'Backslash'}[action]);
 const modifierLabels = {
   win:{Ctrl:'Ctrl', Alt:'Alt', Shift:'Shift', Meta:'Win'},
   mac:{Ctrl:'⌃', Alt:'⌥', Shift:'⇧', Meta:'⌘'},
@@ -32,7 +32,7 @@ function chordKeys(chord) {
 const hostName = id => hostOf(id)?.name || 'that computer';
 function hotkeyTitle(action) {
   if (action.startsWith('jump')) return 'Go to ' + hostName(snapshot.jumpOrder?.[action.slice(4) - 1]);
-  return {next:'Next computer', previous:'Previous computer', back:'Back to the last computer', stay:'Stay here'}[action];
+  return {next:'Next computer', previous:'Previous computer', back:'Back to the last computer', stay:'Stay here', clipboard:'Clipboard history'}[action];
 }
 function hotkeyValue(action) {
   const all = snapshot.options.hotkeys || {};
@@ -71,7 +71,7 @@ function renderHotkeys() {
   const group = $('#hotkeys-group'), list = $('#hotkeys');
   if (!snapshot?.space) return;
   const order = (snapshot.jumpOrder || []).slice(0,9);
-  const actions = [...order.map((_,i) => 'jump' + (i + 1)), ...(order.length > 1 ? ['next','previous','back'] : []), 'stay'];
+  const actions = [...order.map((_,i) => 'jump' + (i + 1)), ...(order.length > 1 ? ['next','previous','back'] : []), 'stay', 'clipboard'];
   if (recording && !actions.includes(recording)) setRecording(null);
   let changed = false;
   const rows = actions.map(action => {
@@ -81,6 +81,9 @@ function renderHotkeys() {
       label.append(node('small','','Computer ' + action.slice(4) + (local ? ', this one' : '')));
     } else if (action === 'stay') {
       label.append(node('small','','Turns the switch above on or off'));
+    } else if (action === 'clipboard') {
+      label.append(node('small','',snapshot.options.clipboardHistory ? 'Opens the list on the computer the pointer is on'
+        : 'Works once Clipboard history is turned on below'));
     }
     if (value !== hotkeyDefault(action)) changed = true;
     const set = node('button','hk-set');
@@ -189,6 +192,9 @@ function showCue({code, hostId}) {
     'stay:old':[name + ' needs a newer Seam for this','Update Seam there to keep the pointer on it'],
     'stay:notDriving':['Another computer is driving the pointer','Use its keyboard, or the menu on ' + name],
     'stay:unavailable':['Can’t reach ' + name,why],
+    'clipboard:old':[name + ' needs a newer Seam for this','Update Seam there to open its clipboard history'],
+    'clipboard:notDriving':['Another computer is driving the pointer','Use its keyboard to open the clipboard history on ' + name],
+    'clipboard:unavailable':['Can’t reach ' + name,why],
   };
   const [title, detail] = messages[code] || [String(code),''];
   toast(title,detail,host ? host.os : null);

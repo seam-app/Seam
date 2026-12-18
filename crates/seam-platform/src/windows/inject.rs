@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::displays::{DisplayCache, DisplaySnapshot};
+use crate::remainder::whole_steps;
 use crate::{Inject, MoveOutcome, SEAM_MAGIC};
 
 /// Scale factor converting precise trackpad pixel/point deltas into Windows `WHEEL_DELTA` units
@@ -46,6 +47,8 @@ pub(crate) struct WheelAccumulator {
     accum_x: f64,
     accum_y: f64,
     last_at: Option<Instant>,
+    /// See [`Inject::keep_remainders`].
+    keep: bool,
 }
 
 impl WheelAccumulator {
@@ -106,7 +109,7 @@ impl WheelAccumulator {
 
         if self
             .last_at
-            .is_some_and(|t| now.duration_since(t) > WHEEL_ACCUM_RESET_TIMEOUT)
+            .is_some_and(|t| !self.keep && now.duration_since(t) > WHEEL_ACCUM_RESET_TIMEOUT)
         {
             self.reset();
         }
@@ -124,8 +127,8 @@ impl WheelAccumulator {
         self.accum_x += add_x;
         self.accum_y += add_y;
 
-        let ix = self.accum_x.trunc() as i32;
-        let iy = self.accum_y.trunc() as i32;
+        let ix = whole_steps(self.accum_x, self.keep) as i32;
+        let iy = whole_steps(self.accum_y, self.keep) as i32;
         self.accum_x -= f64::from(ix);
         self.accum_y -= f64::from(iy);
         (ix, iy)
@@ -614,6 +617,12 @@ impl Inject for WindowsInject {
         send_wheel_deltas(send_x, send_y);
     }
 
+    fn keep_remainders(&self, on: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.wheel.reset();
+        st.wheel.keep = on;
+    }
+
     fn lock_screen(&self) {
         // Win+L is handled by the system before any application and cannot be injected.
         // SAFETY: no arguments; the call only asks the system to lock the session.
@@ -831,6 +840,26 @@ mod tests {
             acc.step_scroll(tp_began, t0 + Duration::from_millis(70)),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn kept_remainders_of_slowed_scrolling_add_up_across_pauses() {
+        for percent in (5..=60).map(|k| k * 5) {
+            let mut acc = WheelAccumulator::new();
+            acc.keep = true;
+            let t0 = Instant::now();
+            // A high-resolution wheel: 15 units at a time, half a second apart.
+            let ev = ScrollEvent {
+                dx: -15.0 * percent as f32 / 100.0,
+                dy: 15.0 * percent as f32 / 100.0,
+                device: PointerDevice::Mouse,
+                ..ScrollEvent::default()
+            };
+            let sum = (0..200)
+                .map(|i| acc.step_scroll(ev, t0 + Duration::from_millis(500 * i)))
+                .fold((0, 0), |a, d| (a.0 + d.0, a.1 + d.1));
+            assert_eq!(sum, (-30 * percent, 30 * percent), "{percent} %");
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ use anyhow::{anyhow, Context, Result};
 use seam_audio::AudioBackend;
 use seam_clipboard::ClipboardBackend;
 use seam_core::{
-    auto_layout, blocked_remainder, find_display_at_host_point, focus_precedes, host_display_set_matches,
+    auto_layout, blocked_remainder, find_display_at_host_point, host_display_set_matches,
     host_relative_arrangement_matches, host_relative_positions, layout_precedes, migrate_v2_layout,
     next_wire_counter, snap_disconnected_hosts, space_options_precedes, sync_host_displays,
     validate_layout, wire_counter_valid, Edge, FocusAction, FocusSession, PendingLocalEvent,
@@ -60,6 +60,9 @@ use crate::types::{
 
 mod profiles;
 mod availability;
+mod clipboard_history;
+mod focus_cue;
+mod feel;
 mod jump_stay;
 mod motion_replay;
 mod shortcuts;
@@ -67,6 +70,8 @@ mod shortcuts;
 mod weak_link_bench;
 #[cfg(test)]
 pub(crate) mod test_link;
+#[cfg(test)]
+mod focus_sim;
 use availability::InputStatus;
 use seam_platform::InputBlock;
 use seam_proto::InputAvailability;
@@ -304,6 +309,41 @@ pub struct EngineStartOptions {
     /// 0.8.5 did.
     #[cfg(test)]
     pub(crate) jump_stay: bool,
+    /// Test only: `true` makes this computer treat the cursor as 0.8.0 to 0.8.6-beta.1 did: it
+    /// refuses it after an emergency release, forgets a claim it cannot take over, and says
+    /// where the cursor is only once.
+    #[cfg(test)]
+    pub(crate) old_focus_rules: bool,
+    /// Test only: no thread of its own runs this engine. The test takes the jobs of the inject
+    /// queue itself and sets the time, in milliseconds (see `focus_sim`).
+    #[cfg(test)]
+    pub(crate) stepped: Option<Arc<AtomicU64>>,
+}
+
+impl EngineStartOptions {
+    /// `true` only in a test that plays an older computer.
+    fn has_old_focus_rules(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.old_focus_rules
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// `true` only in a test that runs the engine's queues by hand.
+    fn is_stepped(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.stepped.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
 }
 
 impl Default for EngineStartOptions {
@@ -329,6 +369,10 @@ impl Default for EngineStartOptions {
             handoff_echo: true,
             #[cfg(test)]
             jump_stay: true,
+            #[cfg(test)]
+            old_focus_rules: false,
+            #[cfg(test)]
+            stepped: None,
         }
     }
 }
@@ -423,6 +467,8 @@ struct HotState {
     /// The pin state the peers were last told, and the one the UI was last shown.
     stay_told: seam_core::Stay,
     stay_shown: Option<crate::types::StaySnapshot>,
+    /// Peers that can open their clipboard history when asked (see `clipboard_history`).
+    history_peers: HashSet<HostId>,
 }
 
 struct PeerRecord {
@@ -588,7 +634,7 @@ enum InjectJob {
         x: f64,
         y: f64,
     },
-    LocalReplay(PendingLocalEvent),
+    LocalReplays(Vec<PendingLocalEvent>),
     ReleaseAllLocal {
         ack: flume::Sender<()>,
     },
@@ -601,6 +647,46 @@ enum InjectJob {
 
 /// How long a jump home waits for the cursor to be put back before the next input is read.
 const JUMP_PLACE_WAIT: Duration = Duration::from_millis(50);
+
+/// The presses among `actions` that stay down after them, each with the computer it goes to.
+fn presses_sent(actions: &[FocusAction]) -> Vec<(HostId, Message)> {
+    let mut presses: Vec<(HostId, Message)> = Vec::new();
+    for action in actions {
+        let FocusAction::SendTcp { to, message } = action else { continue };
+        match *message {
+            Message::Key { down: true, .. } | Message::MouseButton { down: true, .. } => {
+                presses.push((*to, message.clone()));
+            }
+            Message::Key { usage, down: false, .. } => presses.retain(|(host, press)| {
+                !(host == to && matches!(*press, Message::Key { usage: pressed, .. } if pressed == usage))
+            }),
+            Message::MouseButton { button, down: false, .. } => presses.retain(|(host, press)| {
+                !(host == to && matches!(*press, Message::MouseButton { button: pressed, .. } if pressed == button))
+            }),
+            _ => {}
+        }
+    }
+    presses
+}
+
+/// A press is sent after the lock it was decided under. If the cursor went elsewhere in between,
+/// the release made for that was sent first and the computer that got both holds the key: send
+/// the release again, behind the press.
+fn release_overtaken_presses(shared: &SharedEngine, presses: &[(HostId, Message)]) {
+    let releases: Vec<(PeerHandle, Message)> = {
+        let hot = shared.hot.lock().expect("hot lock");
+        presses
+            .iter()
+            .filter_map(|(to, press)| {
+                let release = hot.session.release_overtaken(*to, press)?;
+                Some((hot.peer_routes.get(to)?.1.clone(), release))
+            })
+            .collect()
+    };
+    for (sender, release) in releases {
+        let _ = sender.send(release);
+    }
+}
 
 /// Resolved actions collected while holding `HotState`, executed immediately AFTER dropping the lock.
 struct ResolvedEffects {
@@ -619,6 +705,7 @@ impl ResolvedEffects {
     /// thread via `shared.inject_tx`.
     fn execute(self, shared: &SharedEngine) {
         let focus_moved = self.changes_cursor_ownership();
+        let put_at = self.warp_local.map(|(_, display_id, x, y)| (display_id, x, y));
         if let Some(grab) = self.grab_before_send {
             set_capture_grab(shared, grab);
         }
@@ -639,8 +726,8 @@ impl ResolvedEffects {
                 .inject_tx
                 .send(InjectJob::LocalWarp { focus, display_id, x, y });
         }
-        for ev in self.replays {
-            let _ = shared.inject_tx.send(InjectJob::LocalReplay(ev));
+        if !self.replays.is_empty() {
+            let _ = shared.inject_tx.send(InjectJob::LocalReplays(self.replays));
         }
         if let Some(new_active) = self.active_host_changed {
             shared.clipboard.on_active_host_changed(new_active);
@@ -650,6 +737,7 @@ impl ResolvedEffects {
         if focus_moved {
             sync_pointer_overlay(shared);
             jump_stay::sync(shared);
+            focus_cue::sync(shared, put_at);
         }
     }
 
@@ -667,6 +755,7 @@ impl ResolvedEffects {
     /// queue hops for `warp_local` / `replays`).
     fn execute_on_inject_thread(self, shared: &SharedEngine) -> bool {
         let focus_moved = self.changes_cursor_ownership();
+        let put_at = self.warp_local.map(|(_, display_id, x, y)| (display_id, x, y));
         if let Some(grab) = self.grab_before_send {
             set_capture_grab(shared, grab);
         }
@@ -687,11 +776,7 @@ impl ResolvedEffects {
                 shared.inject.place_entry(display_id, x, y)
             })
         });
-        for ev in self.replays {
-            if placed || matches!(ev, PendingLocalEvent::Button { down: false, .. } | PendingLocalEvent::Key { down: false, .. }) {
-                replay_local(shared, ev);
-            }
-        }
+        replay_local(shared, self.replays, placed);
         if let Some(new_active) = self.active_host_changed {
             shared.clipboard.on_active_host_changed(new_active);
             let _ = shared.events_tx.send(EngineEvent::ActiveHostChanged);
@@ -700,6 +785,9 @@ impl ResolvedEffects {
         if focus_moved {
             sync_pointer_overlay(shared);
             jump_stay::sync(shared);
+            if placed {
+                focus_cue::sync(shared, put_at);
+            }
         }
         placed
     }
@@ -934,6 +1022,9 @@ struct SharedEngine {
     deferred_releases: Mutex<HashSet<ReleaseEvent>>,
     /// Shortcut translation for keys that arrive from other computers. Lock order: before `hot`.
     shortcuts: shortcuts::ShortcutLayer,
+    focus_cue: focus_cue::FocusCue,
+    /// Pointer speed, scroll speed and direction for input from other computers.
+    feel: feel::FeelLayer,
     input_activity: AtomicBool,
     capture_active: AtomicBool,
     needs_restart: AtomicBool,
@@ -975,6 +1066,10 @@ impl SharedEngine {
 
     #[inline]
     fn monotonic_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.start_opts.stepped {
+            return clock.load(Ordering::Relaxed);
+        }
         self.started_at
             .elapsed()
             .as_millis()
@@ -994,6 +1089,8 @@ pub struct Engine {
     cmd_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     config_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     perm_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(test)]
+    stepped_jobs: Option<flume::Receiver<InjectJob>>,
 }
 
 impl Engine {
@@ -1133,6 +1230,7 @@ impl Engine {
         let (init_disp, init_x, init_y) = inject.cursor_pos();
         session.set_last_local_cursor(init_disp, init_x, init_y);
         jump_stay::configure(&mut session, &start_opts, &config.options);
+        session.set_old_focus_rules(start_opts.has_old_focus_rules());
         let peer_displays: HashMap<HostId, Vec<DisplayInfo>> =
             peers.iter().map(|(id, peer)| (*id, peer.host.displays.clone())).collect();
 
@@ -1198,6 +1296,7 @@ impl Engine {
             config.options.clipboard_max_file_mb,
             events_tx.clone(),
         );
+        clipboard.set_history(config.options.clipboard_history);
         let audio = AudioManager::with_diagnostics(
             local_id,
             backend.audio,
@@ -1206,6 +1305,8 @@ impl Engine {
             persister.config_dir.clone(),
         );
         let shortcut_translation = config.options.shortcut_translation;
+        let focus_cue = config.options.focus_cue;
+        let feel = feel::FeelLayer::new(config.options.feel, inject.as_ref());
         let link_log = crate::link_diagnostics::LinkLog::new(persister.config_dir.clone());
         let overlay_log =
             crate::overlay_diagnostics::OverlayLog::new(persister.config_dir.clone());
@@ -1262,6 +1363,7 @@ impl Engine {
                 peer_displays,
                 stay_told: seam_core::Stay::Off,
                 stay_shown: None,
+                history_peers: HashSet::new(),
             }),
             inject_tx,
             inject_latency,
@@ -1269,6 +1371,8 @@ impl Engine {
             events_tx,
             deferred_releases: Mutex::default(),
             shortcuts: shortcuts::ShortcutLayer::new(shortcut_translation),
+            focus_cue: focus_cue::FocusCue::new(),
+            feel,
             input_activity: AtomicBool::new(false),
             capture_active: AtomicBool::new(capture_active),
             needs_restart: AtomicBool::new(needs_restart),
@@ -1285,16 +1389,22 @@ impl Engine {
         });
         let _ = shared_slot.set(Arc::clone(&shared));
         profiles::initialize(&shared);
+        focus_cue::set_enabled(&shared, focus_cue);
         shared.clipboard.start_watching();
 
         // Spawn dedicated high-priority OS thread for all OS input injection and receiver state.
+        let stepped = shared.start_opts.is_stepped();
+        #[cfg(test)]
+        let stepped_jobs = stepped.then(|| inject_rx.clone());
         let inject_shared = Arc::clone(&shared);
-        let inject_thread = std::thread::Builder::new()
-            .name("seam-inject".into())
-            .spawn(move || {
-                set_current_thread_high_priority();
-                inject_thread_loop(inject_shared, inject_rx);
+        let inject_thread = (!stepped)
+            .then(|| {
+                std::thread::Builder::new().name("seam-inject".into()).spawn(move || {
+                    set_current_thread_high_priority();
+                    inject_thread_loop(inject_shared, inject_rx);
+                })
             })
+            .transpose()
             .context("failed to spawn seam-inject thread")?;
 
         // Register display-change watcher (non-blocking signal into control runtime).
@@ -1305,7 +1415,7 @@ impl Engine {
 
         // Spawn coordinator task for display-change commands.
         let cmd_shared = Arc::clone(&shared);
-        let cmd_task = runtime.spawn(async move {
+        let cmd_task = (!shared.start_opts.is_stepped()).then(|| runtime.spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     EngineCmd::InputBlock(reason, blocked, ack) => {
@@ -1317,26 +1427,30 @@ impl Engine {
                     }
                 }
             }
-        });
+        }));
 
         // Spawn background debounced config writer task (~200 ms trailing debounce via spawn_blocking).
         let config_task = runtime.spawn(config_writer_loop(persister));
 
         // Spawn background permission auto-recovery & cursor safety-net task.
-        let perm_task = runtime.spawn(permission_and_safety_loop(
-            Arc::clone(&shared),
-            Arc::clone(&shared_slot),
-            (initial_perms.accessibility, initial_perms.input_monitoring),
-        ));
+        let perm_task = (!stepped).then(|| {
+            runtime.spawn(permission_and_safety_loop(
+                Arc::clone(&shared),
+                Arc::clone(&shared_slot),
+                (initial_perms.accessibility, initial_perms.input_monitoring),
+            ))
+        });
 
         let engine = Self {
             runtime: Some(runtime),
             net_io,
             shared,
-            inject_thread: Mutex::new(Some(inject_thread)),
-            cmd_task: Mutex::new(Some(cmd_task)),
+            inject_thread: Mutex::new(inject_thread),
+            cmd_task: Mutex::new(cmd_task),
             config_task: Mutex::new(Some(config_task)),
-            perm_task: Mutex::new(Some(perm_task)),
+            perm_task: Mutex::new(perm_task),
+            #[cfg(test)]
+            stepped_jobs,
         };
 
         // If a v0.2 Space was previously configured in `config.json`, bring up networking.
@@ -2466,9 +2580,12 @@ impl Engine {
     /// (`combine_devices`, `modifier_layout`), and schedule debounced persistence to `config.json`.
     pub fn set_options(&self, opts: Options) {
         let shortcut_translation = opts.shortcut_translation;
+        focus_cue::set_enabled(&self.shared, opts.focus_cue);
+        self.shared.feel.set(opts.feel, self.shared.inject.as_ref());
         self.shared
             .clipboard
             .set_options(opts.clipboard_sync, opts.clipboard_max_file_mb);
+        self.shared.clipboard.set_history(opts.clipboard_history);
 
         let (restart_membership, save_snap) = {
             let mut state = self.shared.state.lock().expect("state lock");
@@ -2513,6 +2630,7 @@ impl Engine {
                     opts.modifier_layout,
                     f64::from(opts.corner_deadzone),
                 );
+                hot.session.set_hotkeys(clipboard_history::live_hotkeys(&opts));
             }
 
             if let Some(space_opts) = broadcast_space_options {
@@ -2752,9 +2870,42 @@ impl Engine {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_independent(&self) -> bool {
+        self.shared.hot.lock().unwrap().session.is_independent()
+    }
+
+    /// What a computer that believed for a moment that the cursor was elsewhere has lost.
+    #[cfg(test)]
+    pub(crate) fn test_forget_stay(&self, peer: HostId) {
+        self.shared.hot.lock().unwrap().session.forget_stay_peer(peer);
+    }
+
+    /// What this computer believes about the cursor, for the message of a failed test.
+    #[cfg(test)]
+    pub(crate) fn focus_report(&self) -> String {
+        let hot = self.shared.hot.lock().expect("hot lock");
+        let s = &hot.session;
+        let f = s.focus();
+        let short = |h: HostId| h.as_u128() & 0xffff;
+        format!(
+            "{}: focus host {} driver {} epoch {} anchor {}, grabbed {}, independent {}, emergency {}, blocks {}, deferred {:?}, routes {:?}, {:?}",
+            short(s.local_host()), short(f.host), short(f.driver), f.epoch, s.epoch_anchor(),
+            s.is_grabbed(), s.is_independent(), s.is_emergency_released(), hot.input.block_bits(),
+            hot.deferred_focus.map(|f| (short(f.host), short(f.driver), f.epoch)),
+            hot.peer_routes.keys().map(|h| short(*h)).collect::<Vec<_>>(), hot.input.hosts,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn drop_test_link(&self, id: HostId) {
         let node = self.shared.state.lock().expect("state lock").net.clone().unwrap();
         node.evict_peer(id, None);
+    }
+
+    /// The step of `shutdown` that takes the focus cue down, on its own.
+    #[cfg(test)]
+    pub(crate) fn stop_focus_cue(&self) {
+        focus_cue::stop(&self.shared);
     }
 
     /// Cleanly shut down the engine: ungrab cursor, release all held remote & local keys/buttons,
@@ -2799,6 +2950,7 @@ impl Engine {
             cap.stop();
         }
         (self.shared.heal_cursor_fn)();
+        focus_cue::stop(&self.shared);
         // `shutting_down` is set, so this always disarms the pointer overlay.
         sync_pointer_overlay(&self.shared);
         flush_overlay_log(&self.shared);
@@ -2927,14 +3079,18 @@ impl Engine {
                 net_cfg,
                 move |from, ev| match ev {
                     NetInputEvent::Connected { os, sender } => {
-                        enqueue_inject(
-                            &inject_tx,
-                            InjectJob::PeerConnected {
-                                peer_id: from,
-                                os,
-                                sender,
-                            },
-                        );
+                        let job = InjectJob::PeerConnected {
+                            peer_id: from,
+                            os,
+                            sender,
+                        };
+                        #[cfg(test)]
+                        if let Some(link) = &inbound_link {
+                            // In line with the messages, as without the test link.
+                            link.deliver(false, job);
+                            return;
+                        }
+                        enqueue_inject(&inject_tx, job);
                     }
                     NetInputEvent::Motion(motion) => {
                         clipboard.notify_input_activity();
@@ -2963,7 +3119,14 @@ impl Engine {
                         }
                     }
                     NetInputEvent::ConnectionLost => {
-                        enqueue_inject(&inject_tx, InjectJob::PeerConnectionLost { peer_id: from });
+                        let job = InjectJob::PeerConnectionLost { peer_id: from };
+                        #[cfg(test)]
+                        if let Some(link) = &inbound_link {
+                            // Not ahead of a press that is still on its way.
+                            link.deliver(false, job);
+                            return;
+                        }
+                        enqueue_inject(&inject_tx, job);
                     }
                     NetInputEvent::ControlSilent => {
                         enqueue_inject(&inject_tx, InjectJob::PeerControlSilent { peer_id: from });
@@ -3172,7 +3335,7 @@ fn make_capture_sink(
         }
         let now_ms = shared.monotonic_ms();
 
-        let (suppress, effects, cue, hotkey_fired) = {
+        let (suppress, effects, cue, hotkey_fired, presses) = {
             #[cfg(feature = "input-bench")]
             input_trace::mark(Stage::LockRequest, 0);
             let mut hot_guard = shared.hot.lock().expect("hot state lock");
@@ -3201,6 +3364,12 @@ fn make_capture_sink(
             let prev_focus = hot.session.focus();
             let prev_grabbed = hot.session.is_grabbed();
             let is_emergency = matches!(event, CapturedEvent::EmergencyRelease);
+            let is_press = matches!(
+                event,
+                CapturedEvent::Key { down: true, .. }
+                    | CapturedEvent::Button { down: true, .. }
+                    | CapturedEvent::Synthetic(SyntheticInput::Key { down: true, .. } | SyntheticInput::Button { down: true, .. })
+            );
             let mut cue = None;
             let mut hotkey_fired = false;
             let (reason, suppress, actions) = match event {
@@ -3272,7 +3441,11 @@ fn make_capture_sink(
                         |p| hot.peer_routes.get(&p).map(|(os, _)| *os),
                     );
                     if let Some(hotkey) = hot.session.take_fired_hotkey() {
+                        let stayed = hot.session.staying_host().is_some_and(|(_, auto)| !auto);
                         let (more, refused) = hot.run_hotkey(hotkey);
+                        if hotkey == seam_core::hotkeys::HotkeyAction::Stay && refused.is_none() {
+                            shared.focus_cue.stay_key(!stayed, now_ms);
+                        }
                         acts.extend(more);
                         cue = refused;
                         hotkey_fired = true;
@@ -3315,6 +3488,7 @@ fn make_capture_sink(
                 shared.input_activity.store(true, Ordering::Relaxed);
             }
             let suppress = if is_emergency { false } else { suppress };
+            let presses = if is_press { presses_sent(&actions) } else { Vec::new() };
             let effects = if actions.is_empty() {
                 None
             } else {
@@ -3327,7 +3501,7 @@ fn make_capture_sink(
                     actions,
                 ))
             };
-            (suppress, effects, cue, hotkey_fired)
+            (suppress, effects, cue, hotkey_fired, presses)
         };
 
         #[cfg(feature = "input-bench")]
@@ -3335,7 +3509,10 @@ fn make_capture_sink(
         if let Some(effects) = effects {
             let placed = hotkey_fired && effects.warp_local.is_some();
             effects.execute(shared);
-            if placed {
+            if !presses.is_empty() {
+                release_overtaken_presses(shared, &presses);
+            }
+            if placed && !shared.start_opts.is_stepped() {
                 // A jump home lets the grab go here and puts the cursor back on the inject
                 // thread. Wait for that, so the next report of the hand moves the cursor from
                 // its place and not from where it was hidden. Bounded: a jump never hangs.
@@ -3624,79 +3801,93 @@ fn inject_thread_loop(shared: Arc<SharedEngine>, rx: flume::Receiver<InjectJob>)
                 handle_remote_motion(&shared, &mut receiver, from, motion);
             }
         }
-        match job {
-            InjectJob::RestoreInputs => restore_inputs(&shared),
-            InjectJob::Heartbeat => availability::heartbeat(&shared),
-            InjectJob::ReleaseInputs => release_receiver_inputs(&shared, &mut receiver),
-            InjectJob::Shutdown => {
-                let releases = receiver.release_all_local();
-                inject_remote_releases(&shared, None, &releases, true);
-                break;
-            }
-            InjectJob::Barrier { ack } => {
-                let _ = ack.send(());
-            }
-            InjectJob::ReleaseAllLocal { ack } => {
-                let releases = receiver.release_all_local();
-                inject_remote_releases(&shared, None, &releases, true);
-                let _ = ack.send(());
-            }
-            InjectJob::PeerConnected {
-                peer_id,
-                os,
-                sender,
-            } => {
-                if handoff_echo {
-                    // Older computers ignore it; see `seam_core::handoff_echo_beacon`.
-                    let _ = sender.send(Message::Motion(seam_core::handoff_echo_beacon()));
-                }
-                // A Linux computer is `Os::Windows` on the wire; this tells newer peers the rest.
-                if let Some(beacon) = seam_core::platform_beacon(shared.local_platform) {
-                    let _ = sender.send(Message::Motion(beacon));
-                }
-                // A new connection stamps its keepalives with a new clock.
-                replay.forget_link(peer_id);
-                let mut hot = shared.hot.lock().expect("hot lock");
-                hot.session.forget_echo_peer(peer_id);
-                hot.session.forget_stay_peer(peer_id);
-                jump_stay::greet(&hot, &sender);
-                hot.connect_route(peer_id, os, sender);
-            }
-            InjectJob::PeerConnectionLost { peer_id } => {
-                replay.forget_link(peer_id);
-                let mut hot = shared.hot.lock().expect("hot lock");
-                hot.session.forget_echo_peer(peer_id);
-                hot.session.forget_stay_peer(peer_id);
-                drop(hot);
-                let releases = receiver.on_peer_release_or_disconnect(peer_id);
-                release_for_peer(&shared, peer_id, releases, true);
-            }
-            InjectJob::PeerControlSilent { peer_id } => {
-                let releases = receiver.on_peer_control_silent(peer_id);
-                release_for_peer(&shared, peer_id, releases, false);
-            }
-            InjectJob::Motion { from, motion, at } => {
-                #[cfg(feature = "input-bench")]
-                input_trace::motion_dequeued();
-                replay.push(from, motion, at);
-                let (held, longest_us) = replay.take_stats();
-                if held > 0 {
-                    shared.motion_held.fetch_add(held, Ordering::Relaxed);
-                    shared.motion_hold_max_us.fetch_max(longest_us, Ordering::Relaxed);
-                }
-            }
-            InjectJob::LinkDelay { from, at, offset_us } => replay.link_sample(from, at, offset_us),
-            InjectJob::Message { from, message } => {
-                handle_inject_message(&shared, &mut receiver, from, message);
-            }
-            InjectJob::LocalWarp { focus, display_id, x, y } => {
-                apply_local_warp(&shared, focus, display_id, x, y);
-            }
-            InjectJob::LocalReplay(ev) => {
-                replay_local(&shared, ev);
-            }
+        if !run_inject_job(&shared, &mut receiver, &mut replay, handoff_echo, job) {
+            break;
         }
     }
+}
+
+/// One job of the inject thread. `false` ends the thread.
+fn run_inject_job(
+    shared: &Arc<SharedEngine>,
+    receiver: &mut ReceiverTracker,
+    replay: &mut motion_replay::MotionReplay,
+    handoff_echo: bool,
+    job: InjectJob,
+) -> bool {
+    match job {
+        InjectJob::RestoreInputs => restore_inputs(shared),
+        InjectJob::Heartbeat => availability::heartbeat(shared),
+        InjectJob::ReleaseInputs => release_receiver_inputs(shared, receiver),
+        InjectJob::Shutdown => {
+            let releases = receiver.release_all_local();
+            inject_remote_releases(shared, None, &releases, true);
+            return false;
+        }
+        InjectJob::Barrier { ack } => {
+            let _ = ack.send(());
+        }
+        InjectJob::ReleaseAllLocal { ack } => {
+            let releases = receiver.release_all_local();
+            inject_remote_releases(shared, None, &releases, true);
+            let _ = ack.send(());
+        }
+        InjectJob::PeerConnected {
+            peer_id,
+            os,
+            sender,
+        } => {
+            if handoff_echo {
+                // Older computers ignore it; see `seam_core::handoff_echo_beacon`.
+                let _ = sender.send(Message::Motion(seam_core::handoff_echo_beacon()));
+            }
+            // A Linux computer is `Os::Windows` on the wire; this tells newer peers the rest.
+            if let Some(beacon) = seam_core::platform_beacon(shared.local_platform) {
+                let _ = sender.send(Message::Motion(beacon));
+            }
+            // A new connection stamps its keepalives with a new clock.
+            replay.forget_link(peer_id);
+            let mut hot = shared.hot.lock().expect("hot lock");
+            hot.session.forget_echo_peer(peer_id);
+            hot.session.forget_stay_peer(peer_id);
+            jump_stay::greet(&hot, &sender);
+            clipboard_history::greet(&mut hot, peer_id, &sender);
+            hot.connect_route_in_order(peer_id, os, sender);
+        }
+        InjectJob::PeerConnectionLost { peer_id } => {
+            replay.forget_link(peer_id);
+            let mut hot = shared.hot.lock().expect("hot lock");
+            hot.session.forget_echo_peer(peer_id);
+            hot.session.forget_stay_peer(peer_id);
+            hot.history_peers.remove(&peer_id);
+            drop(hot);
+            let releases = receiver.on_peer_release_or_disconnect(peer_id);
+            release_for_peer(shared, peer_id, releases, true);
+        }
+        InjectJob::PeerControlSilent { peer_id } => {
+            let releases = receiver.on_peer_control_silent(peer_id);
+            release_for_peer(shared, peer_id, releases, false);
+        }
+        InjectJob::Motion { from, motion, at } => {
+            #[cfg(feature = "input-bench")]
+            input_trace::motion_dequeued();
+            replay.push(from, motion, at);
+            let (held, longest_us) = replay.take_stats();
+            if held > 0 {
+                shared.motion_held.fetch_add(held, Ordering::Relaxed);
+                shared.motion_hold_max_us.fetch_max(longest_us, Ordering::Relaxed);
+            }
+        }
+        InjectJob::LinkDelay { from, at, offset_us } => replay.link_sample(from, at, offset_us),
+        InjectJob::Message { from, message } => {
+            handle_inject_message(shared, receiver, from, message);
+        }
+        InjectJob::LocalWarp { focus, display_id, x, y } => {
+            apply_local_warp(shared, focus, display_id, x, y);
+        }
+        InjectJob::LocalReplays(events) => replay_local(shared, events, true),
+    }
+    true
 }
 
 /// Wait for the next job, but not past `due`, when held motion has to be released.
@@ -3772,7 +3963,9 @@ fn handle_remote_motion(
             hot.session.note_echo_peer(from);
             return;
         }
-        if jump_stay::receive_note(shared, &mut hot, from, &motion) {
+        if jump_stay::receive_note(shared, &mut hot, from, &motion)
+            || clipboard_history::receive_note(shared, &mut hot, from, &motion)
+        {
             return;
         }
         if hot.session.hold_early_echo(from, motion) {
@@ -3841,6 +4034,7 @@ fn handle_remote_motion(
     effects.execute_on_inject_thread(shared);
 }
 
+/// Move this computer's cursor by `(dx, dy)`, travel as `from`'s device made it (hand units).
 fn apply_injected_motion_and_check_crossing(
     shared: &Arc<SharedEngine>,
     receiver: &mut ReceiverTracker,
@@ -3852,6 +4046,9 @@ fn apply_injected_motion_and_check_crossing(
         return;
     }
     shared.input_activity.store(true, Ordering::Relaxed);
+    // From here on the move is in this computer's own units; what is handed on goes back.
+    let speed = feel::pointer_speed(shared, from);
+    let (dx, dy) = (speed.to_screen(dx), speed.to_screen(dy));
     let outcome = timed_inject(&shared.inject_latency, "move_rel_checked", || {
         shared.inject.move_rel_checked(dx, dy)
     });
@@ -3885,6 +4082,7 @@ fn apply_injected_motion_and_check_crossing(
                     receiver.begin_handoff(prev_focus.epoch, now_focus.epoch, now_ms);
                     let after = (outcome.display_id, outcome.x, outcome.y);
                     let (rest_dx, rest_dy) = blocked_remainder(before, after, dx, dy, edge);
+                    let (rest_dx, rest_dy) = (speed.to_hand(rest_dx), speed.to_hand(rest_dy));
                     actions.extend(hot.session.carry_handoff_motion(from, rest_dx, rest_dy));
                     if now_focus.host == from && hot.session.echoes_handoff_to(from) {
                         // The cursor goes home to the computer whose motion pushed it. Tell it
@@ -3957,7 +4155,7 @@ fn handle_inject_message(
                             epoch: bounce_epoch,
                             driver: if hot.peer_routes.contains_key(&driver) { driver } else { from },
                         };
-                        if !hot.input.hosts.accepts(bounce_focus) || !focus_precedes(bounce_focus, hot.session.focus()) {
+                        if !hot.input.hosts.accepts(bounce_focus) || !hot.session.supersedes(bounce_focus, hot.session.focus()) {
                             None
                         } else {
                             let prev_focus = hot.session.focus();
@@ -3994,10 +4192,15 @@ fn handle_inject_message(
             let effects = {
                 let mut hot = shared.hot.lock().expect("hot lock");
                 hot.input.focus_heard(from);
-                if !hot.input.hosts.accepts(FocusState { host: to, driver, epoch }) { return; }
+                let granted = FocusState { host: to, driver, epoch };
+                if !hot.input.hosts.accepts(granted) {
+                    if !shared.start_opts.has_old_focus_rules() { hot.defer_focus(granted); }
+                    return;
+                }
                 let prev_focus = hot.session.focus();
                 let prev_grabbed = hot.session.is_grabbed();
                 // A jump names the middle of the main display: land where the cursor last was.
+                let asked_display = display_id;
                 let (display_id, entry_x, entry_y) = hot.landing(display_id, f64::from(x), f64::from(y));
                 let actions = hot.session.on_focus_grant_at(
                     FocusState {
@@ -4014,6 +4217,12 @@ fn handle_inject_message(
                     None
                 } else {
                     hot.session.note_grant_sender(from, now_ms);
+                    shared.focus_cue.entering(
+                        &hot,
+                        from,
+                        (asked_display, f64::from(x), f64::from(y)),
+                        (display_id, entry_x, entry_y),
+                    );
                     hot.deferred_focus = None;
                     Some(resolve_focus_actions_traced(
                         &mut hot,
@@ -4084,31 +4293,31 @@ fn handle_inject_message(
                 epoch,
                 driver,
             };
+            let now_ms = shared.monotonic_ms();
             let effects = {
                 let mut hot_guard = shared.hot.lock().expect("hot lock");
                 let hot = &mut *hot_guard;
-                let local_host = hot.session.local_host();
                 // Heard in the same critical section that applies or defers it, so the pointer
                 // overlay never sees "peer settled" together with the focus from before the link.
                 hot.input.focus_heard(from);
-                if !hot.input.hosts.accepts(incoming) { return; }
-                if hot.input.waiting_for(incoming) || (host != local_host && !hot.peer_routes.contains_key(&host)) {
-                    // Peer not yet directly connected: defer without grabbing so we never trap.
-                    if focus_precedes(incoming, hot.session.focus())
-                        && hot
-                            .deferred_focus
-                            .is_none_or(|prev| focus_precedes(incoming, prev))
-                    {
-                        hot.deferred_focus = Some(incoming);
-                    }
+                if shared.start_opts.has_old_focus_rules() && !hot.input.hosts.accepts(incoming) { return; }
+                if !hot.can_take_over(incoming) {
+                    // Not connected here, or not known to be awake: defer without grabbing, so
+                    // that nobody is trapped.
+                    hot.defer_focus(incoming);
                     None
                 } else {
+                    hot.session.expire_stale_take_pending(now_ms);
                     let prev_focus = hot.session.focus();
                     let prev_grabbed = hot.session.is_grabbed();
                     let actions = hot
                         .session
                         .on_focus_message(incoming, |p| hot.peer_routes.contains_key(&p));
                     let focus_changed = hot.session.active_host() != hot.last_active_host;
+                    if hot.session.focus() != incoming {
+                        // The peer believes something older: tell it soon.
+                        hot.input.focus_in_doubt();
+                    }
                     if actions.is_empty() && !focus_changed {
                         None
                     } else {
@@ -4275,6 +4484,7 @@ fn handle_inject_message(
                     if can_inject_local(shared) {
                         shared.input_activity.store(true, Ordering::Relaxed);
                         shared.shortcuts.pointer_used(from);
+                        let ev = shared.feel.get().scroll(ev);
                         timed_inject(&shared.inject_latency, "scroll", || {
                             shared.inject.scroll(ev);
                         });
@@ -4505,43 +4715,62 @@ fn timed_inject<R>(recorder: &Mutex<RingRecorder>, op: &'static str, f: impl FnO
     res
 }
 
-fn replay_local(shared: &SharedEngine, event: PendingLocalEvent) {
-    if can_inject_local(shared) {
-        inject_pending_local(shared.inject.as_ref(), &shared.inject_latency, event);
-    } else {
-        match event {
-            PendingLocalEvent::Key { usage, down: false } => inject_releases(shared, &[ReleaseEvent::KeyUp { usage }]),
-            PendingLocalEvent::Button { button, down: false } => inject_releases(shared, &[ReleaseEvent::MouseButtonUp { button }]),
-            _ => {}
+/// Type and click here what was pressed while the cursor was being asked for.
+///
+/// The hand may let go before its press is replayed: the cursor is already here then, so the
+/// system has taken that release, and the replayed press would stay down for good. A press that
+/// nothing in `events` ends and no hand holds any more is therefore ended here. If the hand lets
+/// go a moment later, its own release comes after the press, as it should.
+fn replay_local(shared: &SharedEngine, events: Vec<PendingLocalEvent>, placed: bool) {
+    for (i, event) in events.iter().copied().enumerate() {
+        let end = match event {
+            PendingLocalEvent::Key { usage, .. } => PendingLocalEvent::Key { usage, down: false },
+            PendingLocalEvent::Button { button, .. } => PendingLocalEvent::Button { button, down: false },
+            PendingLocalEvent::MoveRel { .. } | PendingLocalEvent::Scroll(_) => event,
+        };
+        if event == end && matches!(event, PendingLocalEvent::Key { .. } | PendingLocalEvent::Button { .. }) {
+            replay_release(shared, event);
+            continue;
+        }
+        if !placed || !can_inject_local(shared) {
+            continue;
+        }
+        inject_pending_local(shared, event);
+        if event != end
+            && !events[i + 1..].contains(&end)
+            && !shared.hot.lock().expect("hot lock").session.holds_local(event)
+        {
+            replay_release(shared, end);
         }
     }
 }
 
-fn inject_pending_local(
-    inject: &dyn Inject,
-    inject_latency: &Mutex<RingRecorder>,
-    ev: PendingLocalEvent,
-) {
-    match ev {
+fn replay_release(shared: &SharedEngine, event: PendingLocalEvent) {
+    if can_inject_local(shared) {
+        inject_pending_local(shared, event);
+        return;
+    }
+    match event {
+        PendingLocalEvent::Key { usage, down: false } => inject_releases(shared, &[ReleaseEvent::KeyUp { usage }]),
+        PendingLocalEvent::Button { button, down: false } => inject_releases(shared, &[ReleaseEvent::MouseButtonUp { button }]),
+        _ => {}
+    }
+}
+
+fn inject_pending_local(shared: &SharedEngine, event: PendingLocalEvent) {
+    let (inject, latency) = (shared.inject.as_ref(), &shared.inject_latency);
+    match event {
         PendingLocalEvent::MoveRel { dx, dy } => {
-            timed_inject(inject_latency, "replay_move_rel", || {
-                let _ = inject.move_rel_checked(dx, dy);
-            });
+            let at = timed_inject(latency, "replay_move_rel", || inject.move_rel_checked(dx, dy));
+            // No captured event follows it, and "back" returns to where the cursor last was.
+            shared.hot.lock().expect("hot lock").session.set_last_local_cursor(at.display_id, at.x, at.y);
         }
         PendingLocalEvent::Button { button, down } => {
-            timed_inject(inject_latency, "replay_button", || {
-                inject.button(button, down);
-            });
+            timed_inject(latency, "replay_button", || inject.button(button, down));
         }
-        PendingLocalEvent::Scroll(ev) => {
-            timed_inject(inject_latency, "replay_scroll", || {
-                inject.scroll(ev);
-            });
-        }
+        PendingLocalEvent::Scroll(ev) => timed_inject(latency, "replay_scroll", || inject.scroll(ev)),
         PendingLocalEvent::Key { usage, down } => {
-            timed_inject(inject_latency, "replay_key", || {
-                inject.key(usage, down);
-            });
+            timed_inject(latency, "replay_key", || inject.key(usage, down));
         }
     }
 }
@@ -5152,6 +5381,11 @@ fn handle_peer_connected(
             let _ = sender.send(report);
             hot.session.focus()
         };
+        // The handshake named the monitors of the moment it began. One that came or went since
+        // then was told to the computers connected at that time, and not to this one, which would
+        // refuse every layout with the new monitors. Under the lock: the next change is told
+        // under it too, and must come after this.
+        let _ = sender.send(Message::Displays { displays: state.local_host.displays.clone() });
 
         let space_opts = state.space_options;
         let layout_opt = if layout_bumped {
@@ -5365,6 +5599,7 @@ fn handle_displays_changed(shared: &Arc<SharedEngine>) {
             hot.local_displays = state.local_host.displays.clone();
             hot.set_space(&state);
         }
+        shared.focus_cue.screens(&state.local_host.displays);
         profiles::clamp_cursor(shared, &state.local_host.displays);
         save_snap
     };
@@ -5555,6 +5790,7 @@ fn apply_local_arrangement(
     if state.local_host.displays != actual {
         state.local_host.displays = actual.clone();
         shared.hot.lock().expect("hot lock").local_displays = actual.clone();
+        shared.focus_cue.screens(&actual);
         profiles::clamp_cursor(shared, &actual);
         if let Some(net) = state.net.as_ref() {
             net.update_local_host(state.local_host.clone());

@@ -222,6 +222,8 @@ pub enum HotkeyAction {
     Back,
     /// Keep the cursor on the computer it is on, or stop doing so.
     Stay,
+    /// Open the clipboard history of the computer the cursor is on.
+    Clipboard,
 }
 
 impl HotkeyAction {
@@ -229,7 +231,7 @@ impl HotkeyAction {
     pub fn all() -> impl Iterator<Item = Self> {
         (0..JUMP_SLOTS as u8)
             .map(Self::Jump)
-            .chain([Self::Next, Self::Previous, Self::Back, Self::Stay])
+            .chain([Self::Next, Self::Previous, Self::Back, Self::Stay, Self::Clipboard])
     }
 }
 
@@ -241,6 +243,7 @@ impl fmt::Display for HotkeyAction {
             Self::Previous => f.write_str("previous"),
             Self::Back => f.write_str("back"),
             Self::Stay => f.write_str("stay"),
+            Self::Clipboard => f.write_str("clipboard"),
         }
     }
 }
@@ -287,14 +290,16 @@ pub struct Hotkeys {
     pub previous: Slot,
     pub back: Slot,
     pub stay: Slot,
+    /// Live only while the clipboard history is on.
+    pub clipboard: Slot,
 }
 
 impl Default for Hotkeys {
     /// Ctrl+Alt+Shift with the number row: the digits go to a computer, the key left of `1`
     /// goes back, `0` keeps the cursor here, and the two bracket keys step to the next and the
-    /// previous computer. Ctrl+Alt+Shift is the family of the emergency release, and no
-    /// hotkey of Windows or macOS and none of the common apps we checked uses it with these
-    /// keys.
+    /// previous computer. Backslash, beside the brackets, opens the clipboard history.
+    /// Ctrl+Alt+Shift is the family of the emergency release, and no hotkey of Windows or macOS
+    /// and none of the common apps we checked uses it with these keys.
     fn default() -> Self {
         let family = MOD_CTRL | MOD_ALT | MOD_SHIFT;
         let slot = |key| Slot(Some(Chord::new(family, key)));
@@ -304,6 +309,7 @@ impl Default for Hotkeys {
             previous: slot(hid::KEY_LEFT_BRACKET),
             back: slot(hid::KEY_GRAVE),
             stay: slot(hid::KEY_0),
+            clipboard: slot(hid::KEY_BACKSLASH),
         }
     }
 }
@@ -317,6 +323,7 @@ impl Hotkeys {
             previous: Slot(None),
             back: Slot(None),
             stay: Slot(None),
+            clipboard: Slot(None),
         }
     }
 
@@ -327,6 +334,7 @@ impl Hotkeys {
             HotkeyAction::Previous => self.previous.0,
             HotkeyAction::Back => self.back.0,
             HotkeyAction::Stay => self.stay.0,
+            HotkeyAction::Clipboard => self.clipboard.0,
         }
     }
 
@@ -341,6 +349,7 @@ impl Hotkeys {
             HotkeyAction::Previous => self.previous.0 = chord,
             HotkeyAction::Back => self.back.0 = chord,
             HotkeyAction::Stay => self.stay.0 = chord,
+            HotkeyAction::Clipboard => self.clipboard.0 = chord,
         }
     }
 
@@ -496,7 +505,7 @@ pub fn jump_choice(
             Some(host) if host != current => checked(host),
             _ => JumpChoice::Nowhere,
         },
-        HotkeyAction::Stay => JumpChoice::Nowhere,
+        HotkeyAction::Stay | HotkeyAction::Clipboard => JumpChoice::Nowhere,
     }
 }
 
@@ -523,6 +532,7 @@ mod tests {
         assert_eq!(text["previous"], "Ctrl+Alt+Shift+BracketLeft");
         assert_eq!(text["back"], "Ctrl+Alt+Shift+Backquote");
         assert_eq!(text["stay"], "Ctrl+Alt+Shift+Digit0");
+        assert_eq!(text["clipboard"], "Ctrl+Alt+Shift+Backslash");
     }
 
     #[test]
@@ -587,7 +597,7 @@ mod tests {
         let defaults = Hotkeys::default();
         assert_eq!(defaults.clone().tidy(), defaults);
         let chords: BTreeSet<Chord> = HotkeyAction::all().filter_map(|a| defaults.get(a)).collect();
-        assert_eq!(chords.len(), JUMP_SLOTS + 4);
+        assert_eq!(chords.len(), JUMP_SLOTS + 5);
         assert!(chords.iter().all(|c| c.mods == FAMILY && c.check().is_ok()));
         assert_eq!(defaults.get(HotkeyAction::Jump(0)), Some(Chord::new(FAMILY, hid::KEY_1)));
         assert_eq!(defaults.get(HotkeyAction::Jump(8)), Some(Chord::new(FAMILY, hid::KEY_9)));

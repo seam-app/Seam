@@ -2,16 +2,26 @@ use seam_proto::{FocusState, HostId, InputAvailability};
 use std::collections::BTreeMap;
 
 /// Serials belong to one authenticated connection. The sleep fence survives wake.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct Availability {
     hosts: BTreeMap<HostId, Status>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Status {
     serial: u64,
     status: InputAvailability,
     fence: Option<u64>,
+    /// Set when the host's lease ended here. Only this computer knows it, so it counts only until
+    /// the host is heard again: a fence that others do not have would make this computer refuse
+    /// for good what all of them accept.
+    lease_fence: Option<u64>,
+}
+
+impl Status {
+    fn passes(&self, epoch: u64) -> bool {
+        self.fence.max(self.lease_fence).is_none_or(|cut| epoch > cut)
+    }
 }
 
 impl Availability {
@@ -32,6 +42,7 @@ impl Availability {
                 serial,
                 status,
                 fence,
+                lease_fence: None,
             },
         );
         true
@@ -42,9 +53,10 @@ impl Availability {
             serial: 0,
             status: InputAvailability::Unavailable,
             fence: None,
+            lease_fence: None,
         });
         s.status = InputAvailability::Unavailable;
-        s.fence = s.fence.max(Some(epoch));
+        s.lease_fence = s.lease_fence.max(Some(epoch));
     }
 
     pub fn forget(&mut self, host: HostId) {
@@ -61,10 +73,14 @@ impl Availability {
 
     pub fn accepts(&self, f: FocusState) -> bool {
         [f.host, f.driver].into_iter().all(|h| {
-            self.hosts.get(&h).is_none_or(|s| {
-                s.status == InputAvailability::Available && s.fence.is_none_or(|cut| f.epoch > cut)
-            })
+            self.hosts.get(&h).is_none_or(|s| s.status == InputAvailability::Available && s.passes(f.epoch))
         })
+    }
+
+    /// Whether `f` is refused only because one of its computers is not known to be awake. Then it
+    /// can become acceptable; a claim from before a sleep never does.
+    pub fn may_accept_later(&self, f: FocusState) -> bool {
+        [f.host, f.driver].into_iter().all(|h| self.hosts.get(&h).is_none_or(|s| s.passes(f.epoch)))
     }
 
     pub fn owner(&self, focus: FocusState, online: impl Iterator<Item = HostId>) -> Option<HostId> {
@@ -77,6 +93,23 @@ impl Availability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_lease_took_away_comes_back_with_the_next_report() {
+        let (a, b) = (HostId::from_u128(1), HostId::from_u128(2));
+        let claim = FocusState { host: b, driver: a, epoch: 7 };
+        let mut state = Availability::default();
+        state.report(b, 1, InputAvailability::Available, None);
+        // Nobody else knows that the lease ended here, so nobody else refuses the claim.
+        state.expire(b, 7);
+        assert!(!state.accepts(claim) && !state.may_accept_later(claim));
+        assert!(state.may_accept_later(FocusState { epoch: 8, ..claim }));
+        state.report(b, 2, InputAvailability::Available, None);
+        assert!(state.accepts(claim));
+        // A sleep that the computer itself reports counts everywhere and for good.
+        state.report(b, 3, InputAvailability::Available, Some(7));
+        assert!(!state.accepts(claim) && !state.may_accept_later(claim));
+    }
 
     #[test]
     fn sleep_fences_survive_duplicate_reordered_reports_and_wake() {

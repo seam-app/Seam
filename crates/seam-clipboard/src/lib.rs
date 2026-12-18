@@ -6,6 +6,8 @@ pub use promise::FilePromise;
 pub use seam_proto::PromisedEntry;
 
 pub mod formats;
+pub mod history;
+pub mod marks;
 pub mod mock;
 pub mod sanitize;
 pub mod x11_formats;
@@ -61,6 +63,14 @@ impl ClipboardContent {
             Self::Files { .. } => 0,
         }
     }
+}
+
+/// What a read found: the content, and whether the program that copied it marked it as private
+/// (see [`marks`]).
+#[derive(Clone)]
+pub struct MarkedContent {
+    pub content: ClipboardContent,
+    pub private: bool,
 }
 
 /// Compute a fast, OS-level BLAKE3 fingerprint of `content` for self-write echo suppression in
@@ -152,7 +162,13 @@ fn normalize_path_for_fingerprint(path: &std::path::Path) -> String {
 /// Seam ignores its own clipboard writes and never triggers sync loops.
 pub trait ClipboardBackend: Send + Sync {
     /// Read the current clipboard content, or `Ok(None)` if empty or only unsupported formats exist.
-    fn read(&self) -> Result<Option<ClipboardContent>>;
+    fn read(&self) -> Result<Option<ClipboardContent>> {
+        Ok(self.read_marked()?.map(|read| read.content))
+    }
+
+    /// Read the content together with the mark of the program that copied it. Where the two
+    /// cannot be read in one step, a change in between must count as private.
+    fn read_marked(&self) -> Result<Option<MarkedContent>>;
 
     /// Write `content` to the clipboard without triggering the `start_watch` callback.
     fn write(&self, content: &ClipboardContent) -> Result<()>;

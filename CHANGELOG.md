@@ -12,10 +12,13 @@ notice in the app show, so it must be readable in fifteen seconds:
 
 ## 0.8.6 (unreleased, protocol 8)
 - New: Seam for Linux (AppImage, .deb, .rpm). Experimental: tested by machine only, not yet on a real Linux desktop.
-- New: jump keys (Ctrl+Alt+Shift+1, 2, 3 go straight to that computer) and Stay here, which keeps the pointer on one computer.
-- New: "By meaning" in Settings, Input. Shortcuts from a Mac keyboard do on a PC what they do on a Mac, and the other way round.
+- New: clipboard history. Get back any of the last 20 things you copied. Off until you turn it on in Settings.
+- New: jump keys (Ctrl+Alt+Shift+1, 2, 3), Stay here for one computer, and an optional glow where the pointer arrives.
+- New: Mac and PC shortcuts translated "By meaning", so copy, paste and undo work from either keyboard.
+- New: pointer speed, scroll speed and scroll direction for input from your other computers, set on each computer.
 - Better: the pointer freezes and stutters far less while a Mac's Wi-Fi keeps dropping out, and Seam says when that is the cause.
 - Fixed: lost travel on fast crossings, three-computer faults, and a letter that kept repeating when the network stopped.
+- Fixed: the pointer could vanish everywhere after the emergency release (Ctrl+Alt+Shift+Esc); computers now always agree who has it.
 
 Works with 0.8.0 to 0.8.5; computers can update one at a time. Each fix and Stay here need the new version on the computers they involve.
 
@@ -28,12 +31,24 @@ The summary above groups these, as they were written when each was added:
 - Fixed: with three computers and "Combine devices" off, the cursor could arrive short on the third computer.
 - Fixed: with three computers, a lost connection between two of them could stop the pointer and keys between the other two.
 - Fixed: when the network stopped while a letter was down, it could keep repeating on the other computer for up to four seconds; and keys typed into a dead connection are no longer replayed later.
+- Fixed: after the emergency release (Ctrl+Alt+Shift+Esc) or several sleeps and wakes, the pointer could vanish when sent to another computer; the computers now always agree again within seconds.
+- Fixed: a computer that was locked or went to sleep right after Seam started could not be reached after it was unlocked, until it was locked once more.
 - New: when a Mac's Wi-Fi is the cause of a stuttering pointer, that computer's connection details say so and list what helps.
 - Better: after a pause of the hand, the first movement no longer stutters while the Mac's Wi-Fi keeps dropping out, and the pointer catches up sooner and without a leap once the Wi-Fi is fine again.
 - New: jump keys. Ctrl+Alt+Shift+1, 2, 3 take the pointer and keyboard straight to that computer; ] and [ go to the next and previous one, ` goes back. Change them in Settings.
 - New: Stay here. A switch in Settings and the tray (or Ctrl+Alt+Shift+0) keeps the pointer on the computer it is on, so screen edges stop switching computers.
+- New: clipboard history. Turn it on in Settings, Clipboard, on each computer where you want it: a Clipboard tab then lists the last 20 texts and images that computer's clipboard held, its own and those from your other computers. Choose one to put it back, then paste. Ctrl+Alt+Shift+\ opens it. Kept in memory only, for up to 8 hours; what a password manager marks as private, and files, are never in it.
+- New: Show where the pointer arrives. A brief glow on the screen the pointer comes to, and a short note on the screen when a Seam shortcut can't work. Windows and Mac, off by default: Settings → Input, on each computer that should show it.
+- New: pointer speed, scroll speed and scroll direction for input from other computers, in Settings on each computer. Its own mouse is never changed, and with the defaults nothing changes.
 
-Compatibility in full: works with 0.8.0 to 0.8.5. The crossing fix needs the new version on both computers of a crossing, and the three-computer fix on all three; with an older one they behave as before. Jump keys work from an updated computer; Stay here needs the update on the computer it holds the pointer on.
+Compatibility in full: works with 0.8.0 to 0.8.5. The crossing fix needs the new version on both computers of a crossing, and the three-computer fix on all three; with an older one they behave as before. Jump keys work from an updated computer; Stay here needs the update on the computer it holds the pointer on. The clipboard history does not list what comes from a computer with an older version.
+
+- **Speed and direction of other computers' mice (2026-12-17, simulated and type-checked only; no real mouse, wheel or touchpad
+  has moved through it).** Settings → Input from other computers: pointer speed and scroll speed from 25 % to 300 %, "Reverse
+  mouse wheel" and "Reverse touchpad scrolling". `options.feel`, kept on the computer it applies to and never sent, so it works
+  with every peer from 0.8.0 on and only the controlled computer needs the new version. The speed is applied as the last step
+  before the system, and what a screen edge cuts off a movement goes back to the sender's units before it is handed on, so
+  crossings stay exact with different speeds on each side. Fractions of a wheel step are kept while a speed is set.
 
 - **Shortcuts that mean the same thing (2026-12-14, simulated and type-checked only; no real keyboard, Windows input or Mac has run it).**
   A fourth choice next to the Space's modifier layouts, but a local one: `options.shortcutTranslation` of the computer that is
@@ -54,6 +69,21 @@ Compatibility in full: works with 0.8.0 to 0.8.5. The crossing fix needs the new
   of its main display; it has no jump keys itself and cannot be set to Stay here. These shortcuts are taken on the keyboard
   they are pressed on and never reach "By meaning" on another computer. The emergency release Ctrl+Alt+Shift+Esc always comes
   first.
+- **Clipboard history (2026-12-17, simulated and type-checked only; no real clipboard or password manager was used).** A local
+  option, `options.clipboardHistory`, default off. Each computer keeps what its own clipboard held: 20 items, 64 MiB together,
+  16 MiB each (a larger one is listed but cannot be put back), 8 hours, in memory only. Turning it off, quitting or leaving the
+  Space erases it. Not kept: files; content marked as private (on Windows `ExcludeClipboardContentFromMonitorProcessing`,
+  `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory` = 0; on macOS the nspasteboard.org types; on Linux KDE's password
+  hint); and everything from a computer with an older Seam, which cannot say whether it was marked. Marked content is still
+  shared between computers as before: only the history leaves it out. An item that is put back is shared like any new copy.
+  Seam does not paste for you. No protocol change.
+- **Show where the pointer arrives (2026-12-17, simulated; on Windows one glow was shown on a real screen for under a second; the
+  Mac part is type-checked only).** After a crossing the edge the pointer came through glows softly; after a jump a thin ring stands around
+  the pointer. It fades by itself in 0.7 seconds. A jump key that cannot work says why on the screen of the computer with the
+  keyboard ("Studio Mac is asleep"), and Stay here says that it is on or off. A local option of each computer, off by default,
+  nothing on the wire: the other computers may run 0.8.0 to 0.8.5. The window takes no focus, clicks or keys and does not exist
+  while nothing is shown; it is drawn on a thread of its own that no input waits for. Not on Linux yet. Programs in exclusive
+  full screen on Windows cover it.
 
 **Linux.** Experimental. None of it has run on a real Linux desktop: it was built and tested on GitHub's Ubuntu runner, which
 has no desktop and no person, against an X server, a Wayland compositor, the kernel's input devices, a sound server and a keyring

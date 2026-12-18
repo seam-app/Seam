@@ -924,6 +924,12 @@ pub struct UdpPeerTx {
 }
 
 impl UdpPeerTx {
+    /// Tests: the motion that would go out with the next datagram.
+    #[cfg(feature = "test-links")]
+    pub(crate) fn take_pending_motion(&self) -> Option<Motion> {
+        self.pending_motion.lock().unwrap_or_else(|e| e.into_inner()).take().map(|(_, motion)| motion)
+    }
+
     /// Further paths to this peer that answer probes right now. Zero while multipath is off,
     /// when the peer does not take part, or when it has no other address that works.
     #[inline]
@@ -1371,6 +1377,122 @@ pub struct UdpPeerRx {
     path_replay: Mutex<ReplayWindow>,
 }
 
+/// The two halves of a peer's UDP session. The last argument is what it shares with the socket:
+/// whether audio and multipath are on, and what wakes the sender thread.
+#[allow(clippy::too_many_arguments)]
+fn peer_pair(
+    peer_id: HostId,
+    conn_id: u64,
+    keys: UdpSessionKeys,
+    expected_peer_ip: IpAddr,
+    target_addr: Option<SocketAddr>,
+    conn_start: Instant,
+    last_rx_ms: Arc<AtomicU64>,
+    alive: Arc<Mutex<bool>>,
+    metrics: Arc<PeerLinkMetrics>,
+    (audio_available, multipath, wake): (bool, bool, Arc<(Mutex<bool>, Condvar)>),
+) -> (Arc<UdpPeerTx>, Arc<UdpPeerRx>) {
+    let expected_peer_ip = IpBackoffTracker::normalize_ip(expected_peer_ip);
+    let local_udp_rx_notify = Arc::new(Notify::new());
+    let peer_udp_rx_seen = Arc::new(AtomicBool::new(false));
+    let udp_fallback = Arc::new(AtomicBool::new(false));
+    let tx_cipher = ChaCha20Poly1305::new_from_slice(&keys.tx_key).expect("32-byte key");
+    let rx_cipher = ChaCha20Poly1305::new_from_slice(&keys.rx_key).expect("32-byte key");
+
+    // Force an immediate initial keepalive by back-dating `last_udp_tx`.
+    let initial_ka = Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or_else(Instant::now);
+
+    let peer_tx = Arc::new(UdpPeerTx {
+        peer_id,
+        conn_id,
+        target_addr: RwLock::new(target_addr),
+        tx_session_id: keys.tx_session_id,
+        tx_cipher,
+        tx_seq: AtomicU64::new(1),
+        audio_tx_seq: AtomicU64::new(1),
+        conn_start,
+        pending_motion: Mutex::new(None),
+        pending_control: Mutex::new(Vec::new()),
+        pending_audio: Mutex::new(VecDeque::new()),
+        audio_available,
+        last_motion_enqueue: Mutex::new(None),
+        enqueue_interval_ewma_us: AtomicU64::new(8_000),
+        last_motion_tx: Mutex::new(None),
+        last_udp_tx: Mutex::new(initial_ka),
+        tx_packets: AtomicU64::new(0),
+        tx_bytes: AtomicU64::new(0),
+        input_tx_bytes: AtomicU64::new(0),
+        audio_tx_bytes: AtomicU64::new(0),
+        metrics: Arc::clone(&metrics),
+        last_input_rx_ms: AtomicU64::new(u64::MAX),
+        local_udp_rx_notify,
+        report_udp_recovery: AtomicBool::new(true),
+        peer_udp_rx_seen,
+        udp_fallback,
+        removed: AtomicBool::new(false),
+        wake,
+        multipath,
+        paths: Mutex::new(PathSet::default()),
+        live_paths: AtomicUsize::new(0),
+        reliable_tx: Mutex::new(ReliableTx::default()),
+        pending_reliable: Mutex::new(Vec::new()),
+        path_tx_seq: AtomicU64::new(1),
+        path_tx_packets: AtomicU64::new(0),
+        path_tx_bytes: AtomicU64::new(0),
+    });
+
+    let peer_rx = Arc::new(UdpPeerRx {
+        peer_id,
+        conn_id,
+        expected_peer_ip,
+        rx_cipher,
+        replay: Mutex::new(ReplayWindow::new()),
+        audio_replay: Mutex::new(ReplayWindow::new()),
+        jitter: Mutex::new(MotionJitterTracker::new()),
+        loss_tracker: Mutex::new(PacketLossTracker::new()),
+        udp_rtt: Mutex::new(RingRecorder::default()),
+        rx_packets: AtomicU64::new(0),
+        rx_bytes: AtomicU64::new(0),
+        input_lost_total: AtomicU64::new(0),
+        audio_lost_total: AtomicU64::new(0),
+        audio_rx_bytes: AtomicU64::new(0),
+        metrics,
+        bench_tx: Mutex::new(None),
+        bench_ping_rl: Mutex::new(BenchPingLimiter::new(Instant::now())),
+        tx_peer: Arc::clone(&peer_tx),
+        last_rx_ms,
+        conn_start,
+        alive,
+        reliable_rx: Mutex::new(ReliableRx::default()),
+        path_replay: Mutex::new(ReplayWindow::new()),
+    });
+    (peer_tx, peer_rx)
+}
+
+/// Tests: the two halves of a session that belongs to no socket.
+#[cfg(feature = "test-links")]
+pub(crate) fn unconnected_pair(
+    peer_id: HostId,
+    conn_id: u64,
+    metrics: Arc<PeerLinkMetrics>,
+) -> (Arc<UdpPeerTx>, Arc<UdpPeerRx>) {
+    let keys = UdpSessionKeys { tx_session_id: 1, tx_key: [1; 32], rx_session_id: 2, rx_key: [2; 32] };
+    peer_pair(
+        peer_id,
+        conn_id,
+        keys,
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        None,
+        Instant::now(),
+        Arc::default(),
+        Arc::new(Mutex::new(true)),
+        metrics,
+        (false, false, Arc::default()),
+    )
+}
+
 impl UdpPeerRx {
     /// Whether this node runs the multipath prototype.
     #[inline]
@@ -1656,90 +1778,27 @@ impl UdpChannel {
         alive: Arc<Mutex<bool>>,
         metrics: Arc<PeerLinkMetrics>,
     ) -> Result<(Arc<UdpPeerTx>, Arc<UdpPeerRx>), NetError> {
-        let expected_peer_ip = IpBackoffTracker::normalize_ip(expected_peer_ip);
-        let local_udp_rx_notify = Arc::new(Notify::new());
-        let peer_udp_rx_seen = Arc::new(AtomicBool::new(false));
-        let udp_fallback = Arc::new(AtomicBool::new(false));
-        let tx_cipher = ChaCha20Poly1305::new_from_slice(&keys.tx_key).expect("32-byte key");
-        let rx_cipher = ChaCha20Poly1305::new_from_slice(&keys.rx_key).expect("32-byte key");
-
-        // Force an immediate initial keepalive by back-dating `last_udp_tx`.
-        let initial_ka = Instant::now()
-            .checked_sub(Duration::from_secs(10))
-            .unwrap_or_else(Instant::now);
-
-        let peer_tx = Arc::new(UdpPeerTx {
+        let rx_session_id = keys.rx_session_id;
+        let (peer_tx, peer_rx) = peer_pair(
             peer_id,
             conn_id,
-            target_addr: RwLock::new(target_addr),
-            tx_session_id: keys.tx_session_id,
-            tx_cipher,
-            tx_seq: AtomicU64::new(1),
-            audio_tx_seq: AtomicU64::new(1),
-            conn_start,
-            pending_motion: Mutex::new(None),
-            pending_control: Mutex::new(Vec::new()),
-            pending_audio: Mutex::new(VecDeque::new()),
-            audio_available: self.audio_available,
-            last_motion_enqueue: Mutex::new(None),
-            enqueue_interval_ewma_us: AtomicU64::new(8_000),
-            last_motion_tx: Mutex::new(None),
-            last_udp_tx: Mutex::new(initial_ka),
-            tx_packets: AtomicU64::new(0),
-            tx_bytes: AtomicU64::new(0),
-            input_tx_bytes: AtomicU64::new(0),
-            audio_tx_bytes: AtomicU64::new(0),
-            metrics: Arc::clone(&metrics),
-            last_input_rx_ms: AtomicU64::new(u64::MAX),
-            local_udp_rx_notify,
-            report_udp_recovery: AtomicBool::new(true),
-            peer_udp_rx_seen,
-            udp_fallback,
-            removed: AtomicBool::new(false),
-            wake: Arc::clone(&self.wake),
-            multipath: self.multipath,
-            paths: Mutex::new(PathSet::default()),
-            live_paths: AtomicUsize::new(0),
-            reliable_tx: Mutex::new(ReliableTx::default()),
-            pending_reliable: Mutex::new(Vec::new()),
-            path_tx_seq: AtomicU64::new(1),
-            path_tx_packets: AtomicU64::new(0),
-            path_tx_bytes: AtomicU64::new(0),
-        });
-
-        let peer_rx = Arc::new(UdpPeerRx {
-            peer_id,
-            conn_id,
+            keys,
             expected_peer_ip,
-            rx_cipher,
-            replay: Mutex::new(ReplayWindow::new()),
-            audio_replay: Mutex::new(ReplayWindow::new()),
-            jitter: Mutex::new(MotionJitterTracker::new()),
-            loss_tracker: Mutex::new(PacketLossTracker::new()),
-            udp_rtt: Mutex::new(RingRecorder::default()),
-            rx_packets: AtomicU64::new(0),
-            rx_bytes: AtomicU64::new(0),
-            input_lost_total: AtomicU64::new(0),
-            audio_lost_total: AtomicU64::new(0),
-            audio_rx_bytes: AtomicU64::new(0),
-            metrics,
-            bench_tx: Mutex::new(None),
-            bench_ping_rl: Mutex::new(BenchPingLimiter::new(Instant::now())),
-            tx_peer: Arc::clone(&peer_tx),
-            last_rx_ms,
+            target_addr,
             conn_start,
+            last_rx_ms,
             alive,
-            reliable_rx: Mutex::new(ReliableRx::default()),
-            path_replay: Mutex::new(ReplayWindow::new()),
-        });
+            metrics,
+            (self.audio_available, self.multipath, Arc::clone(&self.wake)),
+        );
 
         {
             let mut tbl = self.rx_table.write().unwrap_or_else(|e| e.into_inner());
             // Retry the handshake on an ID collision to preserve the existing peer's session.
-            if tbl.contains_key(&keys.rx_session_id) {
+            if tbl.contains_key(&rx_session_id) {
                 return Err(NetError::PeerRejected("UDP session ID already in use".into()));
             }
-            tbl.insert(keys.rx_session_id, Arc::clone(&peer_rx));
+            tbl.insert(rx_session_id, Arc::clone(&peer_rx));
         }
         {
             let mut list = self.tx_peers.lock().unwrap_or_else(|e| e.into_inner());

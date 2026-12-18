@@ -13,6 +13,7 @@ input-bench = ["seam-net/input-bench", "dep:libloading"]
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.23"
 blake3 = { version = "1", features = ["no_neon"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
@@ -48,3 +49,4 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 [dev-dependencies]
 # The fault link of the connection matrix binds its outgoing connections to a chosen loopback address.
 socket2 = "0.5"
+seam-net = { workspace = true, features = ["test-links"] }

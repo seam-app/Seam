@@ -16,6 +16,8 @@ const ICON = {
   mac: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M6 4v8M10 4v8M4 6h8M4 10h8M6 4A2 2 0 1 0 4 6M10 4A2 2 0 1 1 12 6M4 10A2 2 0 1 0 6 12M12 10A2 2 0 1 1 10 12"/></svg>',
   linux: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.8c-1.6 0-2.5 1.2-2.5 2.9 0 1.5-.3 2.2-1.2 3.6-.9 1.4-1.3 2.6-1.3 3.7 0 .9.5 1.5 1.3 1.5h7.4c.8 0 1.3-.6 1.3-1.5 0-1.1-.4-2.3-1.3-3.7-.9-1.4-1.2-2.1-1.2-3.6 0-1.7-.9-2.9-2.5-2.9z"/><path d="M6.7 5h.01M9.3 5h.01M7 7l1 .7 1-.7"/></svg>',
   copy: '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="4.5" y="4.5" width="7.5" height="7.5" rx="1.5"/><path d="M9.5 2.5V2a.5.5 0 00-.5-.5H2.5a1 1 0 00-1 1V9a.5.5 0 00.5.5h.5"/></svg>',
+  text: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M3 4.5h10M3 8h10M3 11.5h6"/></svg>',
+  picture: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2.5 11.5L6 8l2.5 2.5L10.5 8.5l3 3"/><circle cx="10.8" cy="5.9" r=".9"/></svg>',
   check: '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 7.4l3 3 6-6.4"/></svg>',
   cursor: '<svg width="14" height="18" viewBox="0 0 14 18"><path d="M1 1v14l3.6-3.4 2.4 5.4 2.2-1-2.4-5.3H12z" fill="currentColor" stroke="#000" stroke-width="1" stroke-linejoin="round"/></svg>',
   eye:  '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M1 7s2.2-4 6-4 6 4 6 4-2.2 4-6 4-6-4-6-4z"/><circle cx="7" cy="7" r="1.8"/></svg>',
@@ -137,6 +139,7 @@ function receive(next) {
   trackLinks(); renderPeers(); renderBanners(); renderStay();
   renderTransfers();
   renderSettings();
+  renderClipboardTab();
   renderUpdate(next.update);
   reportChanges(sameSpace ? previousSnapshot : null, next);
   for (const h of hosts.values()) if (compatMismatch(h.compat)) announceMismatch(h.id,h.compat);
@@ -192,6 +195,7 @@ function setTab(tab) {
     el.setAttribute('aria-selected',selected);
     el.tabIndex = selected ? 0 : -1;
   }
+  loadClips();
   if (tab === 'arrange') requestAnimationFrame(() => { if (!drag) { refit(); renderCanvas(); } });
 }
 const keymaps = {
@@ -274,6 +278,8 @@ function renderSettings() {
   passwordSpace = space?.ownerId;
   if (!space?.members.some(m => m.hostId === confirmMember)) confirmMember = null;
   renderMembers(space);
+  // Seam cannot draw over other windows on Linux yet.
+  $('#cue-row').hidden = osIcon(snapshot.local.os) === 'linux';
   for (const el of $$('[data-option]')) {
     el.setAttribute('aria-checked', options[el.dataset.option]);
     el.disabled = optionsPending;
@@ -293,6 +299,7 @@ function renderSettings() {
   }
   renderKeymap(shownLayout(options));
   renderShortcuts(options);
+  renderFeel(options);
   renderHotkeys();
   renderAudio();
 }
@@ -809,7 +816,7 @@ for (const seg of $$('.seg')) {
   seg.onkeydown = e => {
     const step = {ArrowLeft:-1,ArrowRight:1}[e.key];
     if (!step) return;
-    const buttons = [...seg.querySelectorAll('button')];
+    const buttons = [...seg.querySelectorAll('button:not([hidden])')];
     const next = buttons[(buttons.indexOf(e.target)+step+buttons.length)%buttons.length];
     e.preventDefault(); next.focus(); next.click();
   };
@@ -853,13 +860,19 @@ async function start() {
   const actions = [() => shell.minimize(), () => shell.toggleMaximize(), () => shell.close()];
   $$('.wincontrols button').forEach((button,i) => button.onclick = () => actions[i]().catch(e => toast(String(e))));
   await event.listen('snapshot', ({payload}) => { eventCount++; receive(payload); });
-  await event.listen('seam-window-shown', () => refresh().catch(e => toast(String(e))));
+  await event.listen('seam-window-shown', () => {
+    setClipWindowHidden(false);
+    refresh().catch(e => toast(String(e)));
+  });
+  await event.listen('seam-window-hidden', () => setClipWindowHidden(true));
   await event.listen('seam-update-open', () => {
     refresh().then(() => openUpdatePopover(null)).catch(e => toast(String(e)));
   });
   await event.listen('layout-apply-error', ({payload}) => layoutError(payload));
   await event.listen('protocol-version-mismatch', ({payload}) => protocolMismatch(payload));
   await event.listen('hotkey-cue', ({payload}) => showCue(payload));
+  await event.listen('clipboard-history', loadClips);
+  await event.listen('clipboard-history-open', () => openClipboard().catch(e => toast(String(e))));
   await event.listen('engine-error', ({payload}) => {
     if (!isReportedError(String(payload))) toast(String(payload));
   });

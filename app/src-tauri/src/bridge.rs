@@ -29,6 +29,12 @@ mod backend {
         demo_password: Mutex<Option<String>>,
         /// Password of the Space this mock currently owns, as the real vault would keep it.
         owner_password: Mutex<Option<String>>,
+        /// The clipboard history: samples, never this computer's clipboard.
+        clips: Mutex<Vec<Value>>,
+    }
+
+    fn sample_clips() -> Vec<Value> {
+        serde_json::from_str(include_str!("mock-clipboard.json")).expect("valid sample clips")
     }
 
     impl Bridge {
@@ -80,6 +86,7 @@ mod backend {
                 changes,
                 demo_password: Mutex::new(None),
                 owner_password: Mutex::new(None),
+                clips: Mutex::new(sample_clips()),
                 receiver: Mutex::new(Some(rx)),
             })
         }
@@ -147,6 +154,28 @@ mod backend {
         }
 
         pub fn record_hotkeys(&self, _recording: bool) {}
+
+        pub fn clipboard_history(&self) -> Reply<Value> {
+            let on = self.state.lock().unwrap()["options"]["clipboardHistory"] == json!(true);
+            Ok(if on { json!(*self.clips.lock().unwrap()) } else { json!([]) })
+        }
+
+        pub fn restore_clipboard_item(&self, id: u64) -> Reply<()> {
+            let mut clips = self.clips.lock().unwrap();
+            let at = clips.iter().position(|clip| clip["id"] == json!(id));
+            let mut clip = clips.remove(at.ok_or("This item is no longer in the history.")?);
+            clip["ageMs"] = json!(0);
+            clips.insert(0, clip);
+            Ok(())
+        }
+
+        pub fn remove_clipboard_item(&self, id: u64) {
+            self.clips.lock().unwrap().retain(|clip| clip["id"] != json!(id));
+        }
+
+        pub fn clear_clipboard_history(&self) {
+            self.clips.lock().unwrap().clear();
+        }
 
         pub fn set_stay(&self, on: bool) -> Reply<()> {
             self.edit(|s| {
@@ -495,6 +524,10 @@ mod backend {
 
         pub fn options(&self, mut options: Value) -> Reply<()> {
             self.edit(|s| {
+                // The real history starts empty; here there is something to look at.
+                if options["clipboardHistory"] != s["options"]["clipboardHistory"] {
+                    *self.clips.lock().unwrap() = sample_clips();
+                }
                 // As in the engine: hotkeys change only through `set_hotkey`.
                 options["hotkeys"] = s["options"]["hotkeys"].clone();
                 s["options"] = options;
@@ -631,6 +664,17 @@ mod backend {
                         Ok(EngineEvent::Cue { code, host }) => {
                             let _ = app.emit("hotkey-cue", serde_json::json!({ "code": code, "hostId": host }));
                         }
+                        // Without any content: the page asks for the list while it shows it.
+                        Ok(EngineEvent::ClipboardHistoryChanged) => {
+                            let _ = app.emit("clipboard-history", ());
+                        }
+                        Ok(EngineEvent::OpenClipboardHistory) => {
+                            let shell = app.clone();
+                            let _ = app.run_on_main_thread(move || {
+                                crate::show_window(&shell);
+                                let _ = shell.emit("clipboard-history-open", ());
+                            });
+                        }
                         Ok(
                             EngineEvent::SnapshotChanged
                             | EngineEvent::ActiveHostChanged
@@ -753,6 +797,22 @@ mod backend {
 
         pub fn record_hotkeys(&self, recording: bool) {
             self.0.record_hotkeys(recording);
+        }
+
+        pub fn clipboard_history(&self) -> Reply<Value> {
+            serde_json::to_value(self.0.clipboard_history()).map_err(|e| e.to_string())
+        }
+
+        pub fn restore_clipboard_item(&self, id: u64) -> Reply<()> {
+            self.0.restore_clipboard_item(id).map_err(|e| e.to_string())
+        }
+
+        pub fn remove_clipboard_item(&self, id: u64) {
+            self.0.remove_clipboard_item(id);
+        }
+
+        pub fn clear_clipboard_history(&self) {
+            self.0.clear_clipboard_history();
         }
 
         pub fn set_stay(&self, on: bool) -> Reply<()> {
@@ -1051,6 +1111,37 @@ pub async fn reset_hotkey(action: Option<String>, app: AppHandle) -> Reply<()> {
 #[tauri::command]
 pub fn record_hotkeys(recording: bool, bridge: State<'_, Bridge>) {
     bridge.record_hotkeys(recording);
+}
+
+/// What this computer's clipboard held lately. Asked for while the list is on screen, and never
+/// part of the snapshot.
+#[tauri::command]
+pub async fn clipboard_history(app: AppHandle) -> Reply<Value> {
+    with_engine(app, Bridge::clipboard_history).await
+}
+
+/// Put an item of the history back on this computer's clipboard.
+#[tauri::command]
+pub async fn restore_clipboard_item(id: u64, app: AppHandle) -> Reply<()> {
+    with_engine(app, move |bridge| bridge.restore_clipboard_item(id)).await
+}
+
+#[tauri::command]
+pub async fn remove_clipboard_item(id: u64, app: AppHandle) -> Reply<()> {
+    with_engine(app, move |bridge| {
+        bridge.remove_clipboard_item(id);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clear_clipboard_history(app: AppHandle) -> Reply<()> {
+    with_engine(app, |bridge| {
+        bridge.clear_clipboard_history();
+        Ok(())
+    })
+    .await
 }
 
 /// "Stay here" on or off for the computer the cursor is on.

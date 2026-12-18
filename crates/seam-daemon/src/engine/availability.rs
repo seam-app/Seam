@@ -7,6 +7,11 @@ const LEASE: Duration = Duration::from_secs(7);
 /// the focus host repairs the focus even when it is neither of them.
 pub(crate) const BYSTANDER_REPAIR_ENV: &str = "SEAM_BYSTANDER_REPAIRS_FOCUS";
 
+/// `Focus` is said again with the first reports after anything changed, and with every tenth one
+/// when nothing does. See [`InputStatus::says_focus`].
+const FOCUS_BEATS: u32 = 5;
+const FOCUS_IDLE_BEATS: u32 = 10;
+
 pub(super) struct InputStatus {
     pub(super) hosts: Arc<Availability>,
     local: HostId,
@@ -19,6 +24,9 @@ pub(super) struct InputStatus {
     /// `Focus` when a link comes up; until it is processed this computer may wrongly believe
     /// that it still holds the cursor.
     focus_unheard: HashSet<HostId>,
+    /// The focus last repeated to the peers, and the reports sent since something changed.
+    focus_said: Option<FocusState>,
+    focus_beats: u32,
     last_tick: Option<Instant>,
     last_service_ms: u64,
     resumed: u8,
@@ -40,6 +48,8 @@ impl InputStatus {
             last_seen: HashMap::new(),
             pending: HashSet::new(),
             focus_unheard: HashSet::new(),
+            focus_said: None,
+            focus_beats: 0,
             last_tick: None,
             last_service_ms: seam_platform::uptime_ms(),
             resumed: 0,
@@ -96,7 +106,43 @@ impl InputStatus {
         .then_some(remote)
     }
 
+    /// Something happened that another computer may not have seen the same way.
+    pub(super) fn focus_in_doubt(&mut self) {
+        self.focus_beats = 0;
+    }
+
+    /// Whether this report also says where this computer believes the cursor is.
+    ///
+    /// A change of the focus is sent once, when it happens. A computer that cannot take it over
+    /// in that moment (it does not know yet that the one named is awake or connected, the link
+    /// breaks, a queue is full) would keep its old idea for good: nothing else ever corrects it.
+    /// Saying it again does. It cannot take the cursor from anybody: the newest claim wins
+    /// everywhere, and a repeated one is as old as it was. Every version understands it, because
+    /// it is what every computer says when a link comes up.
+    ///
+    /// Not with every report for ever: with several network paths a `Focus` holds the keys
+    /// behind it back until it has arrived.
+    ///
+    /// `Some(false)`: to everybody but the computer the claim names. A claim that is new at this
+    /// report may have reached this computer a moment ago, and the grant that carries the cursor
+    /// may still be on its way on another link. Overtaken, the computer it names would show its
+    /// cursor before it knows where, and count the travel on its way as lost. One report later the
+    /// grant has arrived, or it never will and this is what repairs it.
+    fn says_focus(&mut self, focus: FocusState) -> Option<bool> {
+        let fresh = self.focus_said != Some(focus);
+        if fresh {
+            self.focus_said = Some(focus);
+            self.focus_in_doubt();
+        }
+        self.focus_beats = self.focus_beats.saturating_add(1);
+        (focus.epoch > 0
+            && self.hosts.accepts(focus)
+            && (self.focus_beats <= FOCUS_BEATS || self.focus_beats.is_multiple_of(FOCUS_IDLE_BEATS)))
+        .then_some(!fresh)
+    }
+
     pub(super) fn connected(&mut self, id: HostId) {
+        self.focus_in_doubt();
         Arc::make_mut(&mut self.hosts).forget(id);
         self.pending.insert(id);
         self.focus_unheard.insert(id);
@@ -114,7 +160,7 @@ impl InputStatus {
         !self.pending.contains(&id) && !self.focus_unheard.contains(&id)
     }
 
-    pub(super) fn waiting_for(&self, f: FocusState) -> bool {
+    fn waiting_for(&self, f: FocusState) -> bool {
         self.pending.contains(&f.host) || self.pending.contains(&f.driver)
     }
 
@@ -166,6 +212,19 @@ impl HotState {
         self.peer_routes.insert(id, (os, sender));
         self.input.connected(id);
         self.filter_layout();
+    }
+
+    /// [`Self::connect_route`] from the queue the peer's messages come through. What this queue
+    /// still held of the connection before is dealt with now, and may have been taken for news of
+    /// this one, if the control task was here first: a report with the old connection's high
+    /// serial would make every new one look old.
+    pub(super) fn connect_route_in_order(&mut self, id: HostId, os: Os, sender: PeerHandle) {
+        if self.peer_routes.get(&id).is_some_and(|(_, cur)| cur.conn_id() == sender.conn_id()) {
+            self.input.connected(id);
+            self.filter_layout();
+        } else {
+            self.connect_route(id, os, sender);
+        }
     }
 
     pub(super) fn set_layout(&mut self, layout: Layout) {
@@ -236,14 +295,46 @@ impl HotState {
         actions
     }
 
+    /// Whether the cursor may be where `focus` says, as far as this computer can tell now.
+    pub(super) fn can_take_over(&self, focus: FocusState) -> bool {
+        self.input.hosts.accepts(focus)
+            && !self.input.waiting_for(focus)
+            && (focus.host == self.session.local_host() || self.peer_routes.contains_key(&focus.host))
+    }
+
+    /// A peer says where the cursor is and this computer cannot take that over now. It may be
+    /// able to in a moment, when a computer's report or connection arrives: keep the newest.
+    pub(super) fn defer_focus(&mut self, focus: FocusState) {
+        self.session.hear_claim(focus.epoch);
+        self.input.focus_in_doubt();
+        if self.input.hosts.may_accept_later(focus)
+            && self.session.supersedes(focus, self.session.focus())
+            && self.deferred_focus.is_none_or(|prev| self.session.supersedes(focus, prev))
+        {
+            self.deferred_focus = Some(focus);
+        }
+    }
+
+    /// The deferred focus, if what it waited for has happened.
+    fn take_deferred(&mut self) -> Vec<FocusAction> {
+        let Some(focus) = self.deferred_focus.filter(|f| self.can_take_over(*f)) else {
+            return Vec::new();
+        };
+        self.deferred_focus = None;
+        self.session.on_focus_message(focus, |id| self.peer_routes.contains_key(&id))
+    }
+
+    /// A computer's report, a lease or this computer's own state changed what may hold the cursor.
     fn status_changed(&mut self) -> Vec<FocusAction> {
         self.filter_layout();
-        self.deferred_focus = self.deferred_focus.filter(|f| self.input.hosts.accepts(*f));
-        if self.input.hosts.accepts(self.session.focus()) {
-            Vec::new()
-        } else {
-            self.repair()
+        self.input.focus_in_doubt();
+        self.deferred_focus = self.deferred_focus.filter(|f| self.input.hosts.may_accept_later(*f));
+        // What others agreed on meanwhile comes before a repair of what this computer had.
+        let mut actions = self.take_deferred();
+        if !self.input.hosts.accepts(self.session.focus()) {
+            actions.extend(self.repair());
         }
+        actions
     }
 }
 
@@ -279,6 +370,9 @@ fn update_block(shared: &Arc<SharedEngine>, reason: InputBlock, blocked: bool, r
     let bit = reason as u8;
     let resume_signal = matches!(reason, InputBlock::System | InputBlock::Lock);
     let first_wake = resume_signal && !blocked && hot.input.resumed & bit == 0;
+    if blocked {
+        shared.focus_cue.clear();
+    }
     // A locked Mac with its display on still accepts Quartz input, so a peer may keep
     // driving it. Its own devices come home now: the password belongs on this screen.
     let lock_only = reason == InputBlock::Lock && hot.session.local_os() == Os::MacOs;
@@ -315,7 +409,11 @@ fn update_block(shared: &Arc<SharedEngine>, reason: InputBlock, blocked: bool, r
     let mut actions = Vec::new();
     if old_status == InputAvailability::Available {
         shared.input_activity.store(false, Ordering::Relaxed);
-        hot.input.fence = Some(hot.session.focus().epoch);
+        // Number 0 is "nothing heard yet": there is nothing to cut off, and a report with such a
+        // fence is thrown away as a whole by every version since 0.8.0, also after the wake.
+        if hot.session.focus().epoch > 0 || shared.start_opts.has_old_focus_rules() {
+            hot.input.fence = Some(hot.session.focus().epoch);
+        }
         let grabbed = hot.session.is_grabbed();
         actions.extend(hot.session.detach_input());
         if grabbed {
@@ -365,8 +463,19 @@ pub(super) fn heartbeat(shared: &SharedEngine) {
         hot = shared.hot.lock().expect("hot lock");
     }
     let msg = hot.input.message();
-    for (_, peer) in hot.peer_routes.values() {
+    let FocusState { host, epoch, driver } = hot.session.focus();
+    let say_focus = hot.input.says_focus(FocusState { host, epoch, driver });
+    let say_focus = say_focus.filter(|_| !shared.start_opts.has_old_focus_rules());
+    for (id, (_, peer)) in &hot.peer_routes {
         let _ = peer.send(msg.clone());
+        if say_focus.is_some_and(|to_named| to_named || *id != host) {
+            let _ = peer.send(Message::Focus { host, epoch, driver });
+            // Whoever believed for a moment that the cursor is somewhere else has also forgotten
+            // that it is pinned here.
+            if host == hot.input.local {
+                jump_stay::greet(&hot, peer);
+            }
+        }
     }
 }
 
@@ -379,6 +488,8 @@ pub(super) fn receive(
     fence: Option<u64>,
 ) {
     let mut hot = shared.hot.lock().expect("hot lock");
+    // 0.8.0 to 0.8.6-beta.1 report a fence of 0 when they were locked before hearing any `Focus`.
+    let fence = fence.filter(|e| *e > 0 || shared.start_opts.has_old_focus_rules());
     if !hot.peer_routes.contains_key(&from)
         || fence.is_some_and(|e| !hot.session.is_valid_wire_epoch(e))
     {
@@ -399,18 +510,7 @@ pub(super) fn receive(
     if !first && !changed && hot.input.hosts.accepts(hot.session.focus()) {
         return;
     }
-    let mut actions = hot.status_changed();
-    if let Some(f) = hot.deferred_focus.filter(|f| {
-        !hot.input.waiting_for(*f)
-            && (f.host == hot.session.local_host() || hot.peer_routes.contains_key(&f.host))
-    }) {
-        hot.deferred_focus = None;
-        let hot = &mut *hot;
-        actions.extend(
-            hot.session
-                .on_focus_message(f, |id| hot.peer_routes.contains_key(&id)),
-        );
-    }
+    let actions = hot.status_changed();
     let headless = status == InputAvailability::Available
         && hot.local_displays.is_empty()
         && hot.session.is_focus();
@@ -490,6 +590,20 @@ pub(super) fn tick(shared: &Arc<SharedEngine>) {
     }
 }
 
+/// As if `peer` had sent no report for longer than its lease.
+#[cfg(test)]
+pub(super) fn end_lease(shared: &Arc<SharedEngine>, peer: HostId) {
+    {
+        let mut hot = shared.hot.lock().unwrap();
+        hot.input.last_tick = None;
+        let long_ago = Instant::now().checked_sub(LEASE + Duration::from_secs(1)).unwrap();
+        if let Some(seen) = hot.input.last_seen.get_mut(&peer) {
+            *seen = long_ago;
+        }
+    }
+    tick(shared);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +629,7 @@ mod tests {
                     jump_order: Vec::new(),
                     stay_told: seam_core::Stay::Off,
                     stay_shown: None,
+                    history_peers: HashSet::new(),
                 };
                 hot.input.last_service_ms = 10;
                 hot.session

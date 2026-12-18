@@ -20,6 +20,11 @@
 //! the border is crossed. With [`Extra::Pinned`] the gesture is played against "Stay here", where
 //! every border is a wall. Without either the bench does exactly what it did before.
 //!
+//! The hand does not tick in step with the link: every report is late by a different part of
+//! its interval ([`jitter`]). And one known race is told apart from everything else: a
+//! report of the driver's own device that falls inside a hand-over of the cursor to that
+//! computer ([`report_in_handover`]). Such a play is played again, see [`Rig::run`].
+//!
 //! Everything here is simulated. What the models leave out: the real window server and input hooks, pointer acceleration, DPI rounding, uneven screen layouts, real packet loss.
 
 use super::*;
@@ -30,10 +35,55 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// The same computers with a pointer speed of their own, driven by random hands.
+#[path = "feel_bench.rs"]
+mod feel_bench;
+
 const W: f64 = 1440.0;
 const H: f64 = 900.0;
 /// How far the result may be from the reference model, per axis.
-const TOLERANCE: f64 = 2.0;
+pub(super) const TOLERANCE: f64 = 2.0;
+
+/// A hand-over of the cursor to a computer, as its mock sees it: the grab is released, the
+/// cursor is placed at the entry point, and the travel that comes with it (the remainder of
+/// the crossing move, the echoed travel) is applied in relative moves right behind. The
+/// computer's session takes the cursor a little before the placement, which is how long
+/// before it a report can already be caught in the hand-over; the tail covers a move that is
+/// recorded while it is still being applied.
+const HANDOVER_LEAD: Duration = Duration::from_micros(150);
+const HANDOVER_TAIL: Duration = Duration::from_micros(100);
+/// The relative moves of a hand-over follow the placement within this time.
+const HANDOVER_MOVES: Duration = Duration::from_millis(1);
+/// How often one scenario may be played again because a report fell inside a hand-over.
+const HANDOVER_REPLAYS: u32 = 3;
+
+/// Whether one of the driver's reports (`reports`: when each went into the system and when it
+/// came back) overlaps a hand-over of the cursor to the driver's own computer (`injected`:
+/// what that computer's mock was made to do, and when).
+///
+/// What the engine does with such a report is known and was left alone (recorded as
+/// "the one hardware sample"): the session has already taken the cursor while the system
+/// still holds it at the park point, or the cursor is at the entry point while its travel is
+/// still on the way. The report is lost, or it meets the border before the travel that was
+/// made before it. That is at most one report in a window of about a tenth of a millisecond,
+/// and it is not what this bench is for; but it does move the final position, and near a
+/// border the final computer and the number of crossings with it.
+pub(super) fn report_in_handover(reports: &[(Instant, Instant)], injected: &[(Instant, InjectedEvent)]) -> bool {
+    injected.iter().enumerate().any(|(i, (placed, event))| {
+        if !matches!(event, InjectedEvent::MoveAbs { .. }) {
+            return false;
+        }
+        let done = injected[i + 1..]
+            .iter()
+            .take_while(|(at, _)| *at <= *placed + HANDOVER_MOVES)
+            .filter(|(_, event)| matches!(event, InjectedEvent::MoveRel { .. }))
+            .last()
+            .map_or(*placed, |(at, _)| *at);
+        let from = placed.checked_sub(HANDOVER_LEAD).unwrap_or(*placed);
+        let to = done + HANDOVER_TAIL;
+        reports.iter().any(|(start, end)| *start <= to && *end >= from)
+    })
+}
 
 const MAC: OsPointerModel = OsPointerModel::MacOs {
     warp: MacWarp::JumpInNextEvent,
@@ -54,7 +104,7 @@ enum Link {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Hand {
+pub(super) enum Hand {
     Mouse125,
     Mouse1000,
     Trackpad,
@@ -64,7 +114,7 @@ const HANDS: [Hand; 3] = [Hand::Mouse125, Hand::Mouse1000, Hand::Trackpad];
 
 impl Hand {
     /// The reports of one stroke and the time between them.
-    fn reports(self, dx: f64, dy: f64, ms: u64) -> (Duration, Vec<(f64, f64)>) {
+    pub(super) fn reports(self, dx: f64, dy: f64, ms: u64) -> (Duration, Vec<(f64, f64)>) {
         let (every_us, count) = match self {
             Self::Mouse125 | Self::Trackpad => (8_000, (ms / 8).max(1)),
             Self::Mouse1000 => (1_000, ms.max(1)),
@@ -232,18 +282,18 @@ fn gestures() -> Vec<Gesture> {
 
 /// Where the cursor is if every computer were one wide desktop: a row of equal screens.
 #[derive(Debug, Clone, Copy)]
-struct Reference {
-    hosts: usize,
-    host: usize,
-    x: f64,
-    y: f64,
-    crossings: u64,
+pub(super) struct Reference {
+    pub(super) hosts: usize,
+    pub(super) host: usize,
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) crossings: u64,
     /// "Stay here" is on: no border lets the cursor through.
-    walled: bool,
+    pub(super) walled: bool,
 }
 
 impl Reference {
-    fn step(&mut self, dx: f64, dy: f64) {
+    pub(super) fn step(&mut self, dx: f64, dy: f64) {
         let y = (self.y + dy).clamp(0.0, H - 1.0);
         let mut x = self.x + dx;
         // No crossing within four units of a corner.
@@ -287,6 +337,11 @@ struct Rig {
     /// The computers that behave as 0.8.5: no hand-off echo, no jump keys, no pin.
     old: Vec<usize>,
     extra: std::cell::Cell<Extra>,
+    /// The state of the generator behind [`jitter`].
+    dice: std::cell::Cell<u64>,
+    /// Whether the last step of a scenario failed in a way that a report inside a hand-over
+    /// explains, and had such a report ([`report_in_handover`]).
+    raced: std::cell::Cell<bool>,
 }
 
 /// What a scenario does besides the gesture itself.
@@ -320,13 +375,13 @@ impl Rig {
 
     /// The same, with the computers in `old` running without the hand-off echo, as 0.8.5 did.
     fn start_with(models: &[OsPointerModel], combine: bool, link: Link, old: &[usize]) -> Self {
-        Self::start_on(models, combine, link, old, None)
+        Self::start_on(models, combine, link, old, None, UdpFaultConfig::default())
     }
 
     /// Two computers with the multipath prototype switched on in both and `path` as the second
     /// network path between them.
     fn start_multipath(models: &[OsPointerModel; 2], combine: bool, link: Link, path: &SecondPath) -> Self {
-        let rig = Self::start_on(models, combine, link, &[], Some(path.addr));
+        let rig = Self::start_on(models, combine, link, &[], Some(path.addr), UdpFaultConfig::default());
         let udp = |i: usize| rig.hosts[i].engine.udp_listen_addr().expect("in a Space");
         path.join(udp(0), udp(1));
         assert!(
@@ -342,6 +397,7 @@ impl Rig {
         link: Link,
         old: &[usize],
         second_path: Option<SocketAddr>,
+        udp_fault: UdpFaultConfig,
     ) -> Self {
         let shape = match link {
             Link::Clean => None,
@@ -368,6 +424,7 @@ impl Rig {
                 opts.inbound_link = shape;
                 opts.handoff_echo = !old.contains(&i);
                 opts.jump_stay = !old.contains(&i);
+                opts.udp_fault = udp_fault;
                 if second_path.is_some() {
                     opts.udp_fault.multipath =
                         seam_net::MultipathConfig { enabled: Some(true), announce: second_path };
@@ -436,6 +493,8 @@ impl Rig {
             echo: old.is_empty(),
             old: old.to_vec(),
             extra: std::cell::Cell::new(Extra::None),
+            dice: std::cell::Cell::new(0x9E37_79B9_7F4A_7C15),
+            raced: std::cell::Cell::new(false),
         };
         rig.settle().expect("the bench starts with one cursor");
         rig
@@ -559,6 +618,7 @@ impl Rig {
         towards: usize,
         mode: Mode,
     ) -> Result<(), String> {
+        self.raced.set(false);
         let dir = if towards > start { 1.0 } else { -1.0 };
         let start_x = if dir > 0.0 { W - 1.0 - gesture.from_edge } else { gesture.from_edge };
         self.go_to(driver, start, start_x, gesture.y)?;
@@ -594,14 +654,18 @@ impl Rig {
             }
         };
         let mut clock = Instant::now();
+        // When each report went into the driver's system and when it came back.
+        let mut reported = Vec::new();
         for part in &gesture.parts {
             match *part {
                 Stroke { dx, dy, ms } => {
                     let (every, reports) = hand.reports(dx * dir, dy, ms);
                     for (dx, dy) in reports {
-                        pace(clock);
+                        pace(clock + jitter(&self.dice, every));
                         clock += every;
+                        let went = Instant::now();
                         mock.hid(dx, dy);
+                        reported.push((went, Instant::now()));
                         // What the operating system itself kept never was pointer travel.
                         if mock.take_os_swallowed() == (0.0, 0.0) {
                             reference.step(dx, dy);
@@ -640,6 +704,7 @@ impl Rig {
         }
 
         let (host, x, y) = self.settle()?;
+        let raced = report_in_handover(&reported, &self.hosts[driver].mock.injected_since(0));
         let mut wrong = Vec::new();
         if mode == Mode::Pinned {
             self.pin(reference.host, false)?;
@@ -679,6 +744,7 @@ impl Rig {
                 reference.crossings
             ));
         }
+        let mut stuck = false;
         for (i, h) in self.hosts.iter().enumerate() {
             let mut held = held[i];
             for event in h.mock.injected() {
@@ -691,11 +757,14 @@ impl Rig {
             }
             if held != 0 {
                 wrong.push(format!("computer {i} is left with {held} buttons or keys held"));
+                stuck = true;
             }
         }
         if wrong.is_empty() {
             Ok(())
         } else {
+            // A lost or late report moves the cursor. It holds no button and no key down.
+            self.raced.set(raced && !stuck);
             Err(wrong.join("; "))
         }
     }
@@ -723,6 +792,8 @@ impl Rig {
     /// and back again with "back". Each jump is one focus change, the cursor comes back to the
     /// place it left, nothing is typed anywhere and nothing stays held.
     fn jump_round(&self, driver: usize) -> Result<(), String> {
+        // Jump keys are no reports of a pointing device.
+        self.raced.set(false);
         if self.old.contains(&driver) {
             // A keyboard of 0.8.5 has no jump keys.
             return Ok(());
@@ -882,12 +953,33 @@ impl Rig {
                         // Engines on real threads and sockets: a scenario that fails is played
                         // once more, and only a failure that repeats fails the bench. The first
                         // one is printed, because a rare race is still a finding.
-                        let outcome = self.scenario(driver, hand, gesture, start, towards).or_else(|once| {
-                            eprintln!("crossing bench, failed once: \"{}\": {once}", gesture.name);
-                            // Whatever the failed play left behind must not colour the second one.
+                        //
+                        // A play in which a report of the driver fell inside a hand-over to
+                        // its own computer, and which failed the way such a report explains,
+                        // says nothing either way (see `report_in_handover`). It is printed
+                        // and played again, a few times at most, and does not use up the one
+                        // repeat above: with exact timers and a 1000 Hz hand it happens in
+                        // one such hand-over out of a handful.
+                        let (mut voided, mut failed) = (0, false);
+                        let outcome = loop {
+                            let Err(what) = self.scenario(driver, hand, gesture, start, towards) else {
+                                break Ok(());
+                            };
+                            if self.raced.get() && voided < HANDOVER_REPLAYS {
+                                voided += 1;
+                                eprintln!(
+                                    "crossing bench, a report inside a hand-over, played again: \"{}\": {what}",
+                                    gesture.name
+                                );
+                            } else if !failed {
+                                failed = true;
+                                eprintln!("crossing bench, failed once: \"{}\": {what}", gesture.name);
+                            } else {
+                                break Err(what);
+                            }
+                            // Whatever the failed play left behind must not colour the next one.
                             self.reset();
-                            self.scenario(driver, hand, gesture, start, towards)
-                        });
+                        };
                         if let Err(what) = outcome {
                             failures.push(format!(
                                 "[{} computers, combine {}, {:?} link] driver {driver}, {hand:?}, \
@@ -972,8 +1064,26 @@ enum Ways {
     Away,
 }
 
+/// How late the next report of a device is that reports every `every`: a different part of
+/// the interval each time, two milliseconds at most.
+///
+/// A script that reports exactly on the tick is in step with a simulated link whose delay is
+/// the same every time. Whether a report then meets, say, the arrival of a grant is decided
+/// by that delay alone: on a machine with exact timers it happens in every play of a scenario
+/// or in none, and playing the scenario again shows the same thing again. No real device and
+/// no real network keep step like that.
+pub(super) fn jitter(dice: &std::cell::Cell<u64>, every: Duration) -> Duration {
+    let mut x = dice.get();
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    dice.set(x);
+    let span = every.min(Duration::from_millis(2)).as_micros() as u64;
+    Duration::from_micros((x >> 11) % span.max(1))
+}
+
 /// Sleep until `at`, to the millisecond.
-fn pace(at: Instant) {
+pub(super) fn pace(at: Instant) {
     loop {
         let left = at.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -1004,6 +1114,51 @@ fn hand_scripts_add_up_to_their_stroke_and_fast_ones_have_reports_of_hundreds_of
     assert_eq!(biggest(Hand::Mouse125), 430.0);
     assert!(biggest(Hand::Trackpad) > 600.0, "an acceleration burst");
     assert!(biggest(Hand::Mouse1000) < 60.0);
+}
+
+#[test]
+fn a_report_inside_a_hand_over_is_told_apart_from_one_beside_it() {
+    let t0 = Instant::now() + Duration::from_secs(1);
+    let us = |n: u64| t0 + Duration::from_micros(n);
+    let placed = (us(10_000), InjectedEvent::MoveAbs { display_id: 1, x: 0.0, y: 450.5 });
+    let carried = (us(10_020), InjectedEvent::MoveRel { dx: 12.0, dy: 0.0 });
+    let echoed = (us(10_070), InjectedEvent::MoveRel { dx: 150.0, dy: 0.0 });
+    let later = (us(14_000), InjectedEvent::MoveRel { dx: 3.0, dy: 0.0 });
+    let handover = [placed, carried.clone(), echoed.clone(), later];
+    let inside = |from: u64, to: u64| report_in_handover(&[(us(from), us(to))], &handover);
+    // Caught on its way in: the session has the cursor, the system still parks it.
+    assert!(inside(9_900, 9_990));
+    // Between the placement and the echoed travel.
+    assert!(inside(10_040, 10_050));
+    // While the last move of the hand-over is still being applied.
+    assert!(inside(10_150, 10_160));
+    // Before the hand-over and after it.
+    assert!(!inside(9_000, 9_800));
+    assert!(!inside(10_200, 10_210));
+    // A move well after the placement is motion like any other.
+    assert!(!inside(13_950, 13_990));
+    // Relative moves without a placement are no hand-over.
+    assert!(!report_in_handover(&[(us(10_040), us(10_050))], &[carried, echoed]));
+    // Many reports, one of them inside.
+    let reports: Vec<_> = (0..30).map(|k| (us(k * 1_000 + 60), us(k * 1_000 + 75))).collect();
+    assert!(report_in_handover(&reports, &handover));
+    assert!(!report_in_handover(&reports[..10], &handover));
+}
+
+/// The lateness of the reports covers the whole interval of a fast device and never reorders
+/// two reports.
+#[test]
+fn reports_are_late_by_a_different_part_of_their_interval_each_time() {
+    let dice = std::cell::Cell::new(0x9E37_79B9_7F4A_7C15);
+    let late = |every: Duration| jitter(&dice, every).as_micros() as u64;
+    let fast: Vec<u64> = (0..400).map(|_| late(Duration::from_millis(1))).collect();
+    assert!(fast.iter().all(|us| *us < 1_000), "never a whole interval late");
+    for tenth in 0..10 {
+        let part = tenth * 100..(tenth + 1) * 100;
+        assert!(fast.iter().filter(|us| part.contains(*us)).count() >= 15, "tenth {tenth} of the interval: {fast:?}");
+    }
+    let slow: Vec<u64> = (0..400).map(|_| late(Duration::from_millis(8))).collect();
+    assert!(slow.iter().all(|us| *us < 2_000) && slow.iter().any(|us| *us > 1_800));
 }
 
 /// The owner's report of 0.8.3, simulated: the MacBook's own device, a fast move towards

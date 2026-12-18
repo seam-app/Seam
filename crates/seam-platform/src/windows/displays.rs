@@ -1505,6 +1505,10 @@ impl Displays for WindowsDisplays {
         self.cache.refresh();
         Ok(())
     }
+
+    fn cue_surface(&self) -> Option<Box<dyn crate::CueSurface>> {
+        Some(Box::new(super::cue::WindowsCueSurface::new(Arc::clone(&self.cache))))
+    }
 }
 
 impl Drop for WindowsDisplays {

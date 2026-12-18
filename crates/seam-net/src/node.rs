@@ -474,6 +474,53 @@ impl PeerHandle {
     }
 }
 
+/// Tests: the far end of a [`PeerHandle`] that has no network behind it. What is sent through the
+/// handle waits here until the test takes it.
+#[cfg(feature = "test-links")]
+pub struct UnconnectedPeer {
+    hi_rx: mpsc::Receiver<(Instant, Message)>,
+    lo_rx: mpsc::Receiver<(Instant, Message)>,
+    udp_tx: Arc<UdpPeerTx>,
+}
+
+#[cfg(feature = "test-links")]
+impl UnconnectedPeer {
+    /// The next message of the control stream, in the order the writer would send it.
+    pub fn next_message(&mut self) -> Option<Message> {
+        self.hi_rx.try_recv().or_else(|_| self.lo_rx.try_recv()).ok().map(|(_, message)| message)
+    }
+
+    /// The motion that would go out with the next datagram.
+    pub fn next_motion(&self) -> Option<Motion> {
+        self.udp_tx.take_pending_motion()
+    }
+}
+
+#[cfg(feature = "test-links")]
+impl PeerHandle {
+    pub fn unconnected(host_id: HostId, conn_id: u64, os: Os) -> (Self, UnconnectedPeer) {
+        let (hi_tx, hi_rx) = mpsc::channel(PEER_HI_QUEUE_CAP);
+        let (lo_tx, lo_rx) = mpsc::channel(PEER_LO_QUEUE_CAP);
+        let metrics = Arc::new(PeerLinkMetrics::new());
+        let (udp_tx, udp_rx) = crate::udp::unconnected_pair(host_id, conn_id, Arc::clone(&metrics));
+        let handle = Self {
+            host_id,
+            conn_id,
+            os,
+            hi_tx,
+            lo_tx,
+            udp_tx: Arc::clone(&udp_tx),
+            udp_rx,
+            tcp_motion_pending: Arc::default(),
+            tcp_motion_notify: Arc::default(),
+            ewma_us: Arc::new(AtomicU64::new(LATENCY_UNSET)),
+            rtt_jitter: Arc::default(),
+            metrics,
+        };
+        (handle, UnconnectedPeer { hi_rx, lo_rx, udp_tx })
+    }
+}
+
 /// Events emitted by [`NetNode`] to the daemon engine.
 #[derive(Debug, Clone)]
 pub enum NetEvent {

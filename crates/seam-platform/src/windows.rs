@@ -15,9 +15,11 @@
 //!   `move_rel_checked`, and `SEAM_MAGIC` tagging ([`inject`]).
 //! - A click-through overlay that draws the pointer on a computer without a pointing device while
 //!   another computer drives it ([`overlay`]).
+//! - The focus cue: a click-through window that exists only while a cue is shown ([`cue`]).
 //! - Process elevation inspection and optional UAC relaunch ([`permissions`]).
 
 mod capture;
+mod cue;
 mod cursor;
 mod displays;
 mod inject;

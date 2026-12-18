@@ -319,7 +319,7 @@ fn a_late_notice_about_an_earlier_owner_does_not_empty_seams_clipboard() {
     worker.write(kept.clone()).unwrap();
     pump(&mut worker);
     assert!(worker.owned.is_some(), "Seam forgot its content on a notice about an earlier owner");
-    assert_eq!(worker.read().unwrap(), Some(kept.clone()));
+    assert_eq!(worker.read_marked().unwrap().map(|read| read.content), Some(kept.clone()));
     assert!(changes.try_recv().is_err(), "an owner that is already gone is not a change to report");
     // A paste from another program gets the content. Seam's side is served by hand here.
     std::thread::scope(|scope| {
@@ -364,4 +364,70 @@ fn unfinished_long_answers_are_bounded() {
     let bytes: usize = worker.outgoing.iter().map(|o| o.data.len()).sum();
     assert!(worker.outgoing.len() <= OUTGOING_MOST && bytes <= OUTGOING_MOST_BYTES, "{} answers, {bytes} bytes", worker.outgoing.len());
     assert_eq!(worker.outgoing.last().map(|o| o.requestor), Some(39), "the newest answer is kept");
+}
+
+/// A password manager offers KDE's hint beside the text. `hint` is what it answers for it;
+/// `None` refuses to say.
+fn owner_with_a_password_hint(display: &str, hint: Option<&'static [u8]>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+    let (conn, screen) = x11rb::connect(Some(display)).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let window = conn.generate_id().unwrap();
+    conn.create_window(0, window, root, -1, -1, 1, 1, 0, xproto::WindowClass::INPUT_ONLY, x11rb::COPY_FROM_PARENT, &xproto::CreateWindowAux::new())
+        .unwrap()
+        .check()
+        .unwrap();
+    let atom = |name: &str| conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+    let (clipboard, targets, utf8) = (atom("CLIPBOARD"), atom("TARGETS"), atom("UTF8_STRING"));
+    let hint_atom = atom(target::KDE_PASSWORD_HINT);
+    conn.set_selection_owner(window, clipboard, x11rb::CURRENT_TIME).unwrap().check().unwrap();
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            let Some(Event::SelectionRequest(request)) = conn.poll_for_event().unwrap() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let replace = xproto::PropMode::REPLACE;
+            let mut property = request.property;
+            if request.target == targets {
+                let list = [targets, utf8, hint_atom];
+                conn.change_property32(replace, request.requestor, property, xproto::AtomEnum::ATOM, &list).unwrap();
+            } else if request.target == utf8 {
+                conn.change_property8(replace, request.requestor, property, utf8, b"a test password").unwrap();
+            } else if let Some(hint) = hint {
+                conn.change_property8(replace, request.requestor, property, hint_atom, hint).unwrap();
+            } else {
+                property = x11rb::NONE;
+            }
+            let notify = xproto::SelectionNotifyEvent {
+                response_type: xproto::SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: request.time,
+                requestor: request.requestor,
+                selection: request.selection,
+                target: request.target,
+                property,
+            };
+            conn.send_event(false, request.requestor, xproto::EventMask::NO_EVENT, notify).unwrap();
+            conn.flush().unwrap();
+        }
+    })
+}
+
+#[test]
+fn the_kde_password_hint_marks_the_content_as_private() {
+    let Some(display) = test_display() else { return };
+    let _guard = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let seam = X11Clipboard::new(Some(&display)).unwrap();
+    for (hint, private) in [(Some(&b"secret"[..]), true), (None, true), (Some(b"public"), false)] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let owner = owner_with_a_password_hint(&display, hint, stop.clone());
+        let read = seam.read_marked().unwrap();
+        stop.store(true, Ordering::Release);
+        owner.join().unwrap();
+        let read = read.expect("the text itself is read as before");
+        assert_eq!(read.content, ClipboardContent::Text { plain: "a test password".into(), html: None });
+        assert_eq!(read.private, private);
+    }
+    seam.write(&ClipboardContent::Text { plain: "plain".into(), html: None }).unwrap();
+    assert!(!seam.read_marked().unwrap().unwrap().private);
 }

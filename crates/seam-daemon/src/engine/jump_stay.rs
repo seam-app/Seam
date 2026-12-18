@@ -29,7 +29,7 @@ pub(super) fn enabled(start_opts: &EngineStartOptions) -> bool {
 
 pub(super) fn configure(session: &mut FocusSession, start_opts: &EngineStartOptions, options: &Options) {
     session.set_jump_stay(enabled(start_opts));
-    session.set_hotkeys(options.hotkeys.clone());
+    session.set_hotkeys(clipboard_history::live_hotkeys(options));
     session.set_hotkey_mask(mask_enabled());
 }
 
@@ -39,13 +39,25 @@ pub(super) struct Cue {
     host: Option<HostId>,
 }
 
+const OPEN_HISTORY: &str = "clipboard:open";
+
 impl Cue {
-    fn new(code: &'static str, host: Option<HostId>) -> Option<Self> {
+    pub(super) fn new(code: &'static str, host: Option<HostId>) -> Option<Self> {
         Some(Self { code, host })
     }
 
+    /// Not a message: the window opens on the clipboard history.
+    pub(super) fn open_history() -> Option<Self> {
+        Self::new(OPEN_HISTORY, None)
+    }
+
     pub(super) fn send(self, shared: &SharedEngine) {
+        if self.code == OPEN_HISTORY {
+            let _ = shared.events_tx.send(EngineEvent::OpenClipboardHistory);
+            return;
+        }
         let _ = shared.events_tx.send(EngineEvent::Cue { code: self.code.to_string(), host: self.host });
+        shared.focus_cue.refused(self.code, self.host);
     }
 }
 
@@ -78,6 +90,9 @@ impl HotState {
         if action == HotkeyAction::Stay {
             let pinned = self.session.staying_host().is_some_and(|(_, auto)| !auto);
             return self.ask_stay(!pinned);
+        }
+        if action == HotkeyAction::Clipboard {
+            return self.open_history();
         }
         let order = self.jump_order.clone();
         let choice = jump_choice(action, &order, self.session.focus().host, self.session.back_host(), |host| {
@@ -179,6 +194,7 @@ pub(super) fn receive_note(shared: &SharedEngine, hot: &mut HotState, from: Host
             if hot.session.on_peer_stay(from, stay) {
                 let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
             }
+            shared.focus_cue.stay_is(hot.session.staying_host(), shared.monotonic_ms());
         }
         StayNote::Request(on) => {
             if hot.peer_routes.contains_key(&from) {
@@ -215,10 +231,11 @@ fn tell(shared: &SharedEngine, hot: &mut HotState, always: bool) {
         hot.stay_shown = shown;
         let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
     }
+    shared.focus_cue.stay_is(hot.session.staying_host(), shared.monotonic_ms());
 }
 
 impl Engine {
-    /// Give `action` (`"jump1"`..`"jump9"`, `"next"`, `"previous"`, `"back"`, `"stay"`) the
+    /// Give `action` (`"jump1"`..`"jump9"`, `"next"`, `"previous"`, `"back"`, `"stay"`, `"clipboard"`) the
     /// combination `chord` (`"Ctrl+Alt+Shift+Digit1"`), or none. The error is a code for the
     /// UI: `hotkey:unknown`, `hotkey:needsModifier`, `hotkey:reserved`,
     /// `hotkey:inUse:<action>`.
@@ -251,8 +268,9 @@ impl Engine {
             let mut state = self.shared.state.lock().expect("state lock");
             let mut hotkeys = state.config.options.hotkeys.clone();
             change(&mut hotkeys)?;
-            state.config.options.hotkeys = hotkeys.clone();
-            self.shared.hot.lock().expect("hot lock").session.set_hotkeys(hotkeys);
+            state.config.options.hotkeys = hotkeys;
+            let live = clipboard_history::live_hotkeys(&state.config.options);
+            self.shared.hot.lock().expect("hot lock").session.set_hotkeys(live);
             state.next_config_snapshot()
         };
         self.shared.persister.schedule(save_snap.0, save_snap.1);

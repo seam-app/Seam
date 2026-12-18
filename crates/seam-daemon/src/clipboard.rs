@@ -2,6 +2,8 @@
 //! ~10 s retention for done/failed entries), and safe Downloads/Seam file staging receiver.
 
 mod file_offer;
+mod history;
+use history::{CopyMark, HistoryKeeper};
 use file_offer::{outbound_ui, LocalFiles, PartialOffer, RemoteFiles, PREFETCH_BYTES};
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -14,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use seam_clipboard::history::HistorySource;
 use seam_clipboard::{
     commit_staged_dir_dedup, commit_staged_file_dedup, default_downloads_dir, sanitize_entry_name,
     validate_and_sanitize_rel_path, validate_png_bytes, ClipboardBackend, ClipboardContent,
@@ -425,7 +428,9 @@ struct ClipboardState {
     partial_offers: HashMap<HostId, PartialOffer>,
     peers: HashSet<HostId>,
     waiting: HashMap<HostId, u64>,
-    local_content: Option<(u64, ContentId, ClipboardContent)>,
+    local_content: Option<(u64, ContentId, Arc<ClipboardContent>)>,
+    /// `local_content` carries the mark of a password manager.
+    local_private: bool,
     /// Fingerprints (wire + committed local) of the most recently applied remote clipboard write,
     /// suppressing OS echo notifications even when the OS bumps sequence/changeCount.
     suppressed_content_ids: HashSet<ContentId>,
@@ -527,6 +532,11 @@ pub struct ClipboardManager {
     /// Lock-free fast-path hint checked on focus switches: `true` only when `enabled == true`
     /// and this host currently holds a local clipboard offer eligible to push.
     has_pending_local_offer: Arc<AtomicBool>,
+    history: Arc<HistoryKeeper>,
+    /// Held while received content or a history item goes to the system clipboard, so two such
+    /// writes cannot end up in another order than their bookkeeping. Never taken by the watcher
+    /// callback, which may run inside such a write, or by input threads.
+    write_order: Arc<Mutex<()>>,
 }
 
 impl ClipboardManager {
@@ -563,6 +573,7 @@ impl ClipboardManager {
                 waiting: HashMap::new(),
                 peers: HashSet::new(),
                 local_content: None,
+                local_private: false,
                 suppressed_content_ids: HashSet::new(),
                 last_local_content_id: None,
                 rejected_file_paths: None,
@@ -579,6 +590,8 @@ impl ClipboardManager {
                 send_peer: None,
                 broadcast: None,
             })),
+            history: Arc::new(HistoryKeeper::new(events_tx.clone())),
+            write_order: Arc::default(),
             transfers: Arc::new(TransferTracker::new(events_tx)),
             active_inbound_bytes: Arc::new(AtomicU64::new(0)),
             next_transfer_id: Arc::new(AtomicU64::new(1)),
@@ -673,6 +686,8 @@ impl ClipboardManager {
             transfers: Arc::clone(&self.transfers),
             active_inbound_bytes: Arc::clone(&self.active_inbound_bytes),
             has_pending_local_offer: Arc::clone(&self.has_pending_local_offer),
+            history: Arc::clone(&self.history),
+            write_order: Arc::clone(&self.write_order),
         });
 
         let bulk = Arc::new(BulkNode::start(
@@ -703,6 +718,7 @@ impl ClipboardManager {
         if let Some(old) = old_bulk {
             old.shutdown();
         }
+        self.history.set_in_space(true);
         Ok(())
     }
 
@@ -721,6 +737,7 @@ impl ClipboardManager {
 
     /// Shut down the bulk TCP listener and clear per-Space state when leaving a Space.
     pub fn on_space_stopped(&self) {
+        self.history.set_in_space(false);
         self.prefetch_pending.store(false, Ordering::Release);
         self.locally_focused.store(false, Ordering::Release);
         self.has_pending_local_offer.store(false, Ordering::Release);
@@ -1170,7 +1187,8 @@ impl ClipboardManager {
             let Some((_, _, content)) = st.local_content.clone() else {
                 return;
             };
-            let track_in_ui = match &content {
+            let private = st.local_private;
+            let track_in_ui = match &*content {
                 ClipboardContent::Files { .. } => true,
                 ClipboardContent::Image { png } => png.len() as u64 >= TRACKED_INLINE_IMAGE_MIN_BYTES,
                 ClipboardContent::Text { .. } => false,
@@ -1202,6 +1220,7 @@ impl ClipboardManager {
                     offer,
                     content_id,
                     content,
+                    private,
                     files,
                     transfer_id,
                     ui_id,
@@ -1212,8 +1231,11 @@ impl ClipboardManager {
             )
         };
 
-        let (bulk, offer, content_id, content, files, transfer_id, ui_id, track_in_ui, cancel) =
+        let (bulk, mut offer, content_id, content, private, files, transfer_id, ui_id, track_in_ui, cancel) =
             push_job;
+        if let Some(name) = CopyMark::transfer_name(&content, private) {
+            offer.summary_name = name.to_string();
+        }
         let transfers = Arc::clone(&self.transfers);
         let state = Arc::clone(&self.state);
         let rt_handle = bulk.runtime_handle().clone();
@@ -1224,6 +1246,7 @@ impl ClipboardManager {
         }
 
         rt_handle.spawn(async move {
+            let content = Arc::unwrap_or_clone(content);
             let outcome = match cancel
                 .run(execute_outbound_push(
                     Arc::clone(&bulk),
@@ -1417,13 +1440,18 @@ impl ClipboardManager {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (st.enabled, st.bulk.is_some(), st.max_file_bytes())
         };
-        if !enabled || !in_space {
+        let ticket = self.history.ticket();
+        if !in_space || (!enabled && ticket.is_none()) {
             return;
         }
 
-        let content = match self.backend.read() {
-            Ok(Some(c)) => c,
+        let (content, private) = match self.backend.read_marked() {
+            Ok(Some(read)) => (Arc::new(read.content), read.private),
             Ok(None) => {
+                self.history.saw_something_else();
+                if !enabled {
+                    return;
+                }
                 self.withdraw_local_files();
                 self.state
                     .lock()
@@ -1437,7 +1465,19 @@ impl ClipboardManager {
             }
         };
 
-        let mut files = if let ClipboardContent::Files { paths } = &content {
+        if let (Some(ticket), true) = (ticket, private) {
+            self.history.refuse(ticket, &content);
+        }
+        if !enabled {
+            // Only the history wants this copy; the state of the sync stays as it is.
+            if let (Some(ticket), false) = (ticket, private || self.is_received_content(&content)) {
+                self.history.record(ticket, &content, HistorySource::ThisComputer);
+            }
+            return;
+        }
+
+        let files = if let ClipboardContent::Files { paths } = &*content {
+            self.history.saw_something_else();
             match LocalFiles::snapshot(paths, max_file_bytes) {
                 Ok(files) => Some(files),
                 Err(reason) => {
@@ -1466,26 +1506,51 @@ impl ClipboardManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .rejected_file_paths = None;
+        let send_private = private || self.history.must_stay_private(&content);
+        let echo = self.publish_local(Arc::clone(&content), files, send_private, false);
+        if let (Some(ticket), false) = (ticket, private || echo) {
+            self.history.record(ticket, &content, HistorySource::ThisComputer);
+        }
+    }
+
+    /// Whether the clipboard still holds what Seam itself received and wrote.
+    fn is_received_content(&self, content: &ClipboardContent) -> bool {
+        summarize_and_fingerprint(content, None).is_some_and(|(.., content_id)| {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.suppressed_content_ids.contains(&content_id)
+        })
+    }
+
+    /// Offer what this computer's clipboard holds now to the other computers. `put_back`: it was
+    /// put there from the history, so a peer may have had it before and lost it since. Returns
+    /// `true` when the content is an echo of what Seam received and wrote.
+    fn publish_local(
+        &self,
+        content: Arc<ClipboardContent>,
+        mut files: Option<LocalFiles>,
+        private: bool,
+        put_back: bool,
+    ) -> bool {
         let Some((kind, summary_name, total_bytes, file_count, content_id)) =
             summarize_and_fingerprint(&content, files.as_ref())
         else {
             self.withdraw_local_files();
-            return;
+            return false;
         };
 
         let (meta, broadcast_fn, cancelled_ui, bulk_rt) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.enabled || st.bulk.is_none() {
-                return;
+                return false;
             }
             // Anti-echo guard 1: suppress any notification whose content fingerprint matches what
             // Seam itself just received and wrote to the OS clipboard.
-            if st.suppressed_content_ids.contains(&content_id) {
+            if !put_back && st.suppressed_content_ids.contains(&content_id) {
                 tracing::debug!(
                     summary = %summary_name,
                     "suppressing local clipboard echo matching last received content"
                 );
-                return;
+                return true;
             }
             // Anti-echo guard 2: suppress duplicate notifications when local clipboard content has
             // not actually changed (e.g. OS clipboard history or pasteboard metadata bumps).
@@ -1499,14 +1564,19 @@ impl ClipboardManager {
                     summary = %summary_name,
                     "suppressing duplicate local clipboard change with unchanged content id"
                 );
-                return;
+                // Copied again from a password manager: what is still to be sent is private.
+                st.local_private |= private;
+                if put_back {
+                    st.peer_delivered.clear();
+                }
+                return false;
             }
 
             // Genuinely new local copy: clear remote suppression, cancel obsolete outbound
             // transfers, prune stale failure entries, and announce new offer.
             st.retire_files(&self.transfers, "Clipboard offer superseded");
             st.suppressed_content_ids.clear();
-            if files.is_some() {
+            if files.is_some() || put_back {
                 // An intervening unpasted offer can replace a previously delivered clipboard.
                 // This is a genuinely new copy. Duplicate notifications returned above.
                 st.peer_delivered.clear();
@@ -1545,6 +1615,7 @@ impl ClipboardManager {
                 st.local_files = Some(files.clone());
             }
             st.local_content = Some((seq, content_id, content));
+            st.local_private = private;
             st.last_applied_seq = st.last_applied_seq.max(seq);
             self.has_pending_local_offer.store(true, Ordering::Release);
             let rt = st.bulk.as_ref().map(|b| b.runtime_handle().clone());
@@ -1574,6 +1645,7 @@ impl ClipboardManager {
         } else if let Some(broadcast) = broadcast_fn {
             broadcast(&Message::ClipboardOffer(meta));
         }
+        false
     }
 }
 
@@ -1982,6 +2054,8 @@ struct DaemonBulkHandler {
     transfers: Arc<TransferTracker>,
     active_inbound_bytes: Arc<AtomicU64>,
     has_pending_local_offer: Arc<AtomicBool>,
+    history: Arc<HistoryKeeper>,
+    write_order: Arc<Mutex<()>>,
 }
 
 impl DaemonBulkHandler {
@@ -1995,10 +2069,13 @@ impl DaemonBulkHandler {
         seq: u64,
         content_id: ContentId,
         content: ClipboardContent,
+        mark: CopyMark,
     ) {
         if seq == 0 || seq >= MAX_WIRE_SEQ {
             return;
         }
+        let ticket = self.history.ticket();
+        let _order = self.write_order.lock().unwrap_or_else(|e| e.into_inner());
         let should_apply = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.enabled
@@ -2022,8 +2099,12 @@ impl DaemonBulkHandler {
             }
         };
         if should_apply {
+            self.history.before_remote_write(mark, &content);
             if let Err(err) = self.backend.write(&content) {
                 tracing::warn!(error = %err, "failed to write received clipboard content to OS");
+            } else if let (Some(ticket), CopyMark::Ordinary) = (ticket, mark) {
+                let source = HistorySource::Computer(from.to_string());
+                self.history.record(ticket, &Arc::new(content), source);
             }
         }
     }
@@ -2084,7 +2165,13 @@ impl BulkHandler for DaemonBulkHandler {
         }
 
         let ui_id = Self::inbound_ui_id(from, header.transfer_id);
-        let safe_summary = sanitize_name(&header.summary_name, MAX_SUMMARY_NAME_LEN, "Clipboard");
+        let mark = CopyMark::of_transfer(&header.summary_name);
+        let safe_summary = if matches!(header.payload, BulkPayloadHeader::Files { .. }) {
+            sanitize_name(&header.summary_name, MAX_SUMMARY_NAME_LEN, "Clipboard")
+        } else {
+            self.history.announce(from, header.transfer_id, mark);
+            sanitize_name(CopyMark::display_name(&header.summary_name), MAX_SUMMARY_NAME_LEN, "Clipboard")
+        };
 
         match &header.payload {
             BulkPayloadHeader::InlineText { .. } => Ok(None),
@@ -2337,6 +2424,8 @@ impl BulkHandler for DaemonBulkHandler {
                     state: Arc::clone(&self.state),
                     transfers: Arc::clone(&self.transfers),
                     has_pending_local_offer: Arc::clone(&self.has_pending_local_offer),
+                    history: Arc::clone(&self.history),
+                    write_order: Arc::clone(&self.write_order),
                     rt_handle,
                 })))
             }
@@ -2351,13 +2440,14 @@ impl BulkHandler for DaemonBulkHandler {
     fn on_inline_text(
         &self,
         from: HostId,
-        _transfer_id: u64,
+        transfer_id: u64,
         seq: u64,
         plain: String,
         html: Option<String>,
     ) {
+        let mark = self.history.take_mark(from, transfer_id);
         let cid = content_id_text(&plain, html.as_deref());
-        self.apply_clipboard_if_current(from, seq, cid, ClipboardContent::Text { plain, html });
+        self.apply_clipboard_if_current(from, seq, cid, ClipboardContent::Text { plain, html }, mark);
     }
 
     fn on_inline_image(&self, from: HostId, transfer_id: u64, seq: u64, png: Vec<u8>) {
@@ -2381,11 +2471,14 @@ impl BulkHandler for DaemonBulkHandler {
             );
             return;
         }
+        let mark = self.history.take_mark(from, transfer_id);
         let cid = content_id_image(&png);
-        self.apply_clipboard_if_current(from, seq, cid, ClipboardContent::Image { png });
+        self.apply_clipboard_if_current(from, seq, cid, ClipboardContent::Image { png }, mark);
     }
 
     fn on_inbound_finished(&self, from: HostId, transfer_id: u64, result: Result<(), String>) {
+        // A transfer that failed has left its mark behind.
+        self.history.take_mark(from, transfer_id);
         let ui_id = Self::inbound_ui_id(from, transfer_id);
         self.transfers.finish_with_state(
             &ui_id,
@@ -2443,6 +2536,8 @@ struct DiskBulkFileReceiver {
     state: Arc<Mutex<ClipboardState>>,
     transfers: Arc<TransferTracker>,
     has_pending_local_offer: Arc<AtomicBool>,
+    history: Arc<HistoryKeeper>,
+    write_order: Arc<Mutex<()>>,
     rt_handle: Option<tokio::runtime::Handle>,
 }
 
@@ -2636,6 +2731,8 @@ impl BulkFileReceiver for DiskBulkFileReceiver {
             } else {
                 None
             };
+            let write_order = Arc::clone(&self.write_order);
+            let _order = write_order.lock().unwrap_or_else(|e| e.into_inner());
             let should_apply = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !st.enabled
@@ -2670,11 +2767,14 @@ impl BulkFileReceiver for DiskBulkFileReceiver {
                 }
             };
             if should_apply && publish_paths {
-                if let Err(err) = self
+                match self
                     .backend
                     .write(&ClipboardContent::Files { paths: final_paths })
                 {
-                    tracing::warn!(error = %err, "failed to put received file references on clipboard");
+                    Ok(()) => self.history.saw_something_else(),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to put received file references on clipboard");
+                    }
                 }
             }
         }
@@ -2780,6 +2880,8 @@ mod tests {
             transfers: Arc::clone(&mgr.transfers),
             active_inbound_bytes: Arc::clone(&mgr.active_inbound_bytes),
             has_pending_local_offer: Arc::clone(&mgr.has_pending_local_offer),
+            history: Arc::new(HistoryKeeper::new(broadcast::channel(8).0)),
+            write_order: Arc::default(),
         };
 
         // 1. Out-of-range seq (u64::MAX) rejected for ClipboardOffer and bulk header.
@@ -3041,6 +3143,8 @@ mod tests {
             transfers: Arc::clone(&mgr.transfers),
             active_inbound_bytes: Arc::clone(&mgr.active_inbound_bytes),
             has_pending_local_offer: Arc::clone(&mgr.has_pending_local_offer),
+            history: Arc::new(HistoryKeeper::new(broadcast::channel(8).0)),
+            write_order: Arc::default(),
         };
 
         let make_hdr = |tid: u64, seq: u64, name: &str| BulkTransferHeader {
@@ -3337,6 +3441,8 @@ mod tests {
             transfers: Arc::clone(&mgr.transfers),
             active_inbound_bytes: Arc::clone(&mgr.active_inbound_bytes),
             has_pending_local_offer: Arc::clone(&mgr.has_pending_local_offer),
+            history: Arc::new(HistoryKeeper::new(broadcast::channel(8).0)),
+            write_order: Arc::default(),
         };
 
         let small_hdr = BulkTransferHeader {
@@ -3464,6 +3570,8 @@ mod tests {
             transfers: Arc::clone(&mgr.transfers),
             active_inbound_bytes: Arc::clone(&mgr.active_inbound_bytes),
             has_pending_local_offer: Arc::clone(&mgr.has_pending_local_offer),
+            history: Arc::new(HistoryKeeper::new(broadcast::channel(8).0)),
+            write_order: Arc::default(),
         };
         let offer = |from: HostId, seq: u64| {
             Message::ClipboardOffer(ClipboardMeta {
