@@ -4,18 +4,36 @@
 
 # Seam
 
-**One mouse, one keyboard, one clipboard and one set of speakers across your Windows, macOS and (experimental) Linux computers.**
+**Use one mouse and keyboard for two computers: your Windows PC and your Mac.**
+
+Push the mouse past the edge of one screen and it is on the other computer, and the keyboard follows.
+Copy on one and paste on the other, and play the sound of one through the speakers of the other.
+Free and open source. Linux is experimental.
 
 [![Latest release](https://img.shields.io/github/v/release/seam-app/Seam?label=release)](https://github.com/seam-app/Seam/releases/latest)
 [![CI](https://github.com/seam-app/Seam/actions/workflows/ci.yml/badge.svg)](https://github.com/seam-app/Seam/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%28experimental%29-lightgrey)
 
-[Website](https://seam-beta.vercel.app) · [Install](#install) · [Quick start](#quick-start) · [Build from source](#build-from-source) · [Contributing](CONTRIBUTING.md)
+[Website](https://seam-beta.vercel.app) · [Install](#install) · [Quick start](#quick-start) · [Questions](#questions) · [Build from source](#build-from-source) · [Contributing](CONTRIBUTING.md)
 
 <img src="assets/demo.gif" width="640" alt="Animation: the cursor and keyboard move from a Windows PC to a MacBook, an image copied on one is pasted on the other, and the PC's music plays through the speakers by the MacBook">
 
+If Seam is useful to you, a star helps other people find it.
+
 </div>
+
+## Why Seam
+
+- **Set up with a code.** No server and client to configure: create a space on one computer and type its code on the
+  others. They find each other on your network.
+- **Any computer can drive any other** (except Linux in a Wayland session). Arrange every monitor of every computer the
+  way they stand on your desk.
+- **One clipboard.** Text, pictures and files: copy on one, paste on another.
+- **Sound too.** Play one computer through the speakers or headset of another.
+- **Yours alone.** No account, no cloud, no telemetry. Encrypted end to end, on your own network. Free under the MIT
+  license. The Windows installer is under 6 MB.
+- **Never stuck.** `Ctrl+Alt+Shift+Esc` (`⌃⌥⇧Esc` on a Mac) brings the mouse and keyboard back at any time.
 
 ## Install
 
@@ -45,29 +63,57 @@ curl -fsSL https://raw.githubusercontent.com/seam-app/Seam/main/scripts/install-
 Or download `Seam_<version>_universal.dmg` from the **[latest release](https://github.com/seam-app/Seam/releases/latest)**.
 The first launch needs a few extra clicks, see [Manual install](#manual-install).
 
-**Linux**, 64-bit Intel or AMD: **experimental, and not yet tried by anyone on a real Linux desktop**. See
-[what works on Linux](#linux-is-experimental) first. In a terminal:
+**Linux**, 64-bit Intel or AMD: **experimental, tested by machine only and not yet on a real Linux desktop**. Read
+[Linux is experimental](#linux-is-experimental) first; it also says how to install while 0.8.6 is still a beta.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/seam-app/Seam/main/scripts/install-linux.sh | bash
 ```
 
-Or download the `.AppImage`, `.deb` or `.rpm` from the **[Releases page](https://github.com/seam-app/Seam/releases)**.
-Linux packages start with version 0.8.6. If the command finds none, 0.8.6 is still a beta:
-[install the beta](#linux-is-experimental).
-
 The one-line commands install the latest release, with no security warnings on the way; on Windows and macOS they also
 start Seam. Running them again later updates Seam. After the first install Seam updates itself, except a `.deb` or
 `.rpm` on Linux, where it tells you that a new version is out. All computers in a Space should run the same version.
 
-## What you get
+## Quick start
 
-- **One cursor and keyboard.** Push the cursor past the edge of a monitor and it continues on the next computer. The
-  keyboard follows it.
-- **Clipboard and files.** Copy text, images or files on one computer and paste them on another.
-- **Sound where your speakers are.** Play the sound of any computer through another one.
-- **Local and encrypted.** No account and no cloud. Computers talk over your local network, encrypted end to end.
-- **Free and open source**, under the MIT license.
+Computers that work together form a **Space**.
+
+1. On the first computer press **Create space**. Seam shows a join code. You can add a password.
+2. On every other computer press **Join** and type the code.
+3. Open **Arrange**, drag the monitors so that their edges touch the way they stand on your desk, and press **Apply**.
+4. Move the cursor across a shared edge. You now control the other computer.
+
+<img src="assets/screenshot.png" width="820" alt="Seam with three computers arranged on one canvas">
+
+Closing the window keeps Seam running in the tray. Choose **Quit** in the tray menu to stop it.
+
+> **Emergency release:** press **`Ctrl+Alt+Shift+Esc`** (`⌃⌥⇧Esc` on a Mac) at any time to return the cursor and
+> keyboard to the computer in front of you. Seam also does this by itself when the other computer stops answering,
+> goes to sleep or disconnects.
+
+## After installing
+
+**Windows.** When Windows Firewall asks, allow Seam on **private** networks.
+
+**macOS.** Seam asks for the permissions it needs, in **System Settings → Privacy & Security**:
+
+- **Accessibility**: to move the cursor and type on this Mac.
+- **Input Monitoring**: to read this Mac's mouse and keyboard.
+- **System Audio Recording**: only if you send this Mac's sound to another computer.
+
+Quit and reopen Seam after granting them.
+
+<details>
+<summary><b>macOS: permissions are switched on, but Seam says they are missing</b></summary>
+
+This happens when an older copy of Seam was installed before. Reset the permissions and grant them again:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/seam-app/Seam/main/scripts/install-macos.sh | SEAM_RESET_PERMISSIONS=1 bash
+```
+</details>
+
+**Linux.** See [the step for Wayland and the firewall ports](#linux-is-experimental).
 
 ## Linux is experimental
 
@@ -89,6 +135,10 @@ system's input devices: where a real desktop then puts the pointer is not known.
 Seam needs a 64-bit Intel or AMD processor, and PipeWire or PulseAudio for sound (only PulseAudio has been tested). The
 AppImage is built to update itself, which has not been tried yet. A `.deb` or `.rpm` install tells you when a new
 version is out.
+
+**Packages.** Besides the one-line command in [Install](#install), there is an `.AppImage`, a `.deb` and an `.rpm` on
+the **[Releases page](https://github.com/seam-app/Seam/releases)**. Linux packages start with version 0.8.6. If the
+command finds none, 0.8.6 is still a beta: see "Installing a beta" below.
 
 **One step on Wayland.** Other computers can control this one only after you allow Seam to create a virtual mouse and
 keyboard. This lets **every** program you run type and click as you, not only Seam. The install script asks: answer `y`.
@@ -141,29 +191,29 @@ session, if your system offers one.
 - There is no ARM build, Flatpak or Snap.
 </details>
 
-## After installing
+## More features
 
-**Windows.** When Windows Firewall asks, allow Seam on **private** networks.
+Features marked "From 0.8.6" are only in the beta for now: see [Stable and Beta](#stable-and-beta).
 
-**macOS.** Seam asks for the permissions it needs, in **System Settings → Privacy & Security**:
-
-- **Accessibility**: to move the cursor and type on this Mac.
-- **Input Monitoring**: to read this Mac's mouse and keyboard.
-- **System Audio Recording**: only if you send this Mac's sound to another computer.
-
-Quit and reopen Seam after granting them.
-
-<details>
-<summary><b>macOS: permissions are switched on, but Seam says they are missing</b></summary>
-
-This happens when an older copy of Seam was installed before. Reset the permissions and grant them again:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/seam-app/Seam/main/scripts/install-macos.sh | SEAM_RESET_PERMISSIONS=1 bash
-```
-</details>
-
-**Linux.** See [the step for Wayland and the firewall ports](#linux-is-experimental) above.
+- **No fixed "server".** Every computer can drive every other one from its own mouse and keyboard. (The exception is
+  Linux in a Wayland session.)
+- **Jump keys.** `Ctrl+Alt+Shift+1`, `2` or `3` takes the cursor and keyboard straight to that computer,
+  counted from the left. You can change the keys. From 0.8.6.
+- **Stay here.** Pin the cursor to one computer, so that a screen edge does not take it away in a game or a full-screen
+  video. From 0.8.6.
+- **Clipboard history.** Get back any of the last 20 texts and images a computer's clipboard held, from any of your
+  computers. In memory only, and never what a password manager marks as private. Off by default: turn it on in
+  **Settings → Clipboard**. From 0.8.6.
+- **Combine devices.** Use the mouse of one computer with the keyboard of another.
+- **Files on demand.** A file copy is instant; the transfer starts when you paste.
+- **Windows and macOS together.** Modifier keys are mapped between the two layouts.
+- **Shortcuts by meaning.** `Cmd+C` on a Mac keyboard copies on Windows, and `Ctrl+C` on a PC keyboard copies on a Mac.
+  Off by default: choose **By meaning** in **Settings → Input** on the computer you control. From 0.8.6.
+- **Private by design.** No telemetry. Computers find each other on the local network and talk over encrypted
+  connections (Noise protocol, ChaCha20-Poly1305).
+- **Built-in updates.** New versions arrive inside the app and install with one click (a `.deb` or `.rpm` on Linux is
+  updated by hand). Updates are signed.
+- **Small and native.** Written in Rust with a Tauri interface. The Windows installer is under 6 MB.
 
 ## Manual install
 
@@ -209,45 +259,6 @@ The `.rpm` carries no package signature, so `dnf` is told not to look for one. I
 Each computer has an update channel in **Settings → Version**. **Stable**, the default, gets released versions only.
 **Beta** also gets test versions before they are released; they may work worse or break. Choose it on every computer in
 the Space, at your own risk. Switching back to Stable keeps the installed beta until a newer stable version comes out.
-
-## Quick start
-
-Computers that work together form a **Space**.
-
-1. On the first computer press **Create space**. Seam shows a join code. You can add a password.
-2. On every other computer press **Join** and type the code.
-3. Open **Arrange**, drag the monitors so that their edges touch the way they stand on your desk, and press **Apply**.
-4. Move the cursor across a shared edge. You now control the other computer.
-
-<img src="assets/screenshot.png" width="820" alt="Seam with three computers arranged on one canvas">
-
-Closing the window keeps Seam running in the tray. Choose **Quit** in the tray menu to stop it.
-
-> **Emergency release:** press **`Ctrl+Alt+Shift+Esc`** (`⌃⌥⇧Esc` on a Mac) at any time to return the cursor and
-> keyboard to the computer in front of you. Seam also does this by itself when the other computer stops answering,
-> goes to sleep or disconnects.
-
-## More features
-
-- **Any computer can drive any other.** Arrange every monitor of every computer on a shared canvas. There is no fixed
-  "server". (The exception is Linux in a Wayland session.)
-- **Jump keys.** `Ctrl+Alt+Shift+1`, `2` or `3` takes the cursor and keyboard straight to that computer,
-  counted from the left. You can change the keys. From 0.8.6.
-- **Stay here.** Pin the cursor to one computer, so that a screen edge does not take it away in a game or a full-screen
-  video. From 0.8.6.
-- **Clipboard history.** Get back any of the last 20 texts and images a computer's clipboard held, from any of your
-  computers. In memory only, and never what a password manager marks as private. Off by default: turn it on in
-  **Settings → Clipboard**. From 0.8.6.
-- **Combine devices.** Use the mouse of one computer with the keyboard of another.
-- **Files on demand.** A file copy is instant; the transfer starts when you paste.
-- **Windows and macOS together.** Modifier keys are mapped between the two layouts.
-- **Shortcuts by meaning.** `Cmd+C` on a Mac keyboard copies on Windows, and `Ctrl+C` on a PC keyboard copies on a Mac.
-  Off by default: choose **By meaning** in **Settings → Input** on the computer you control. From 0.8.6.
-- **Private by design.** No telemetry. Computers find each other on the local network and talk over encrypted
-  connections (Noise protocol, ChaCha20-Poly1305).
-- **Built-in updates.** New versions arrive inside the app and install with one click (a `.deb` or `.rpm` on Linux is
-  updated by hand). Updates are signed.
-- **Small and native.** Written in Rust with a Tauri interface. The Windows installer is about 5 MB.
 
 ## Uninstall
 
@@ -352,6 +363,32 @@ How the code is organised is described in [ARCHITECTURE.md](ARCHITECTURE.md).
   Administrator. Run Seam as Administrator if you need that.
 - **Windows lock screen and UAC prompts** do not accept remote input.
 - Computers must be on the same local network. Seam does not work over the internet.
+- Seam runs on computers only: there is no version for phones or tablets.
+- Seam does not show or stream a screen: each computer keeps its own monitors.
+
+## Questions
+
+### Does it work over the internet?
+
+No. The computers must be on the same local network, Wi-Fi or Ethernet. Seam has no account and no cloud service in
+between, and its ports should not be opened to the internet.
+
+### Is it a KVM switch?
+
+Not quite. Seam is software, sometimes called a software KVM: it lets one mouse and keyboard work on several
+computers, with no box and no cables. Unlike a KVM switch it does not switch, share or stream a screen. Each computer
+keeps its own monitors, and the mouse moves between them.
+
+### Can I copy and paste between a Mac and a PC?
+
+Yes. Copy text, a picture or files on one computer, move the mouse to the other and paste there. It works in both
+directions and between any Windows and macOS computers in the Space.
+
+### Does it work on Linux?
+
+Experimentally, from version 0.8.6, which is still a beta. So far Seam for Linux has been tested by machine only, not
+yet on a real Linux desktop. In an X11 session it is built to work in both directions. In a Wayland session other
+computers can control the Linux one, but it cannot control them yet. See [Linux is experimental](#linux-is-experimental).
 
 ## Security
 
