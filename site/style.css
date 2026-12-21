@@ -159,6 +159,17 @@ html[data-os]:not([data-os="linux"]) :is([data-os-panel="linux"],[data-note-linu
 
 .hero-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:24px}
 
+/* phones and tablets: send the page to a computer instead of downloading (html.handheld is set in <head>) */
+.handheld .send{display:flex;flex-direction:column;align-items:center;text-align:center}
+.handheld .hero :is(.installer,.installer-note,.hero-actions){display:none}
+.hero .send{margin-top:36px}
+.send-box{margin-top:40px;padding:28px 20px 16px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface-1)}
+.handheld .send-box + .platforms{margin-top:16px}
+.send-text{max-width:300px;font-size:17px;line-height:1.5;color:var(--text-1);text-wrap:balance}
+.send .btn{height:48px;margin-top:20px;padding:0 24px;font-size:15px}
+.send-status{min-height:20px;margin-top:12px;font-size:13px;line-height:20px;color:var(--text-2)}
+.send-more,.handheld .platform-foot .btn{height:44px;padding:0;display:inline-flex;align-items:center;border:0;background:none;font-size:14px;font-weight:400;color:var(--text-2);text-decoration:underline;text-decoration-color:var(--border-hover);text-underline-offset:3px}
+
 /* command line */
 .cmd{position:relative;display:flex;align-items:center;gap:10px;min-height:46px;padding:0 6px 0 14px;border:1px solid var(--border-strong);border-radius:var(--r-lg);background:var(--bg)}
 .cmd-prompt{font:500 13px/1 var(--mono);color:var(--text-3);user-select:none}
@@ -346,6 +357,7 @@ h3{font-weight:600;letter-spacing:-.015em;color:var(--text-1)}
   .steps{grid-template-columns:1fr;max-width:560px}
   .privacy{grid-template-columns:repeat(2,minmax(0,1fr))}
   .platforms{grid-template-columns:1fr}
+  .handheld .platforms{grid-template-columns:minmax(0,1fr)} /* a one-line command must not widen the page */
   .reqs{grid-template-columns:1fr;gap:8px}
 }
 @media (max-width: 760px){

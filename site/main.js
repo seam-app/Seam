@@ -5,6 +5,7 @@
 
   var root = document.documentElement;
   var REPO = 'seam-app/Seam';
+  var SITE = 'https://seam-beta.vercel.app';
   var RELEASES = 'https://github.com/' + REPO + '/releases/latest';
   // Every release, betas too: the latest stable release may have no Linux packages.
   var LINUX_RELEASES = 'https://github.com/' + REPO + '/releases';
@@ -56,6 +57,7 @@
     ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
     document.body.appendChild(ta);
     ta.select();
+    ta.setSelectionRange(0, text.length); // for iPhones, where select() alone may select nothing
     var ok = false;
     try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
     document.body.removeChild(ta);
@@ -82,6 +84,28 @@
         live.textContent = 'Copied to clipboard';
         clearTimeout(timer);
         timer = setTimeout(function () { btn.classList.remove('done'); live.textContent = ''; }, 1600);
+      });
+    });
+  });
+
+  /* ---------- phones and tablets: send the page to a computer ---------- */
+  $$('[data-send]').forEach(function (btn) {
+    var status = btn.parentNode.querySelector('.send-status');
+
+    function copyLink() {
+      copyText(SITE).then(function (ok) {
+        if (document.activeElement !== btn) btn.focus({ preventScroll: true }); // the copy fallback takes the focus
+        status.textContent = ok ? 'Link copied. Paste it in a message to yourself.' : 'Copy failed. The address is ' + SITE.replace('https://', '');
+      });
+    }
+
+    btn.addEventListener('click', function () {
+      status.textContent = '';
+      if (!navigator.share) { copyLink(); return; }
+      navigator.share({ title: 'Seam', url: SITE }).catch(function (err) {
+        // AbortError: the person closed the share sheet. InvalidStateError: it is still open.
+        if (err && (err.name === 'AbortError' || err.name === 'InvalidStateError')) return;
+        copyLink();
       });
     });
   });

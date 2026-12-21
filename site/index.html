@@ -27,7 +27,12 @@
   <script>
     (function (d) {
       var n = navigator, p = [n.userAgentData && n.userAgentData.platform, n.platform, n.userAgent].join(' ');
-      d.className = 'js';
+      // Seam does not run on phones and tablets: they get "Send the link" instead of a download. An iPad reports itself
+      // as a Mac, and an Android tablet asking for desktop pages as Linux on ARM; a computer's main pointer is not a finger.
+      var touch = n.maxTouchPoints > 1;
+      var handheld = /android|iphone|ipad|ipod/i.test(p) || (touch && /mac/i.test(p)) ||
+        (touch && /linux arm/i.test(p) && matchMedia('(pointer: coarse)').matches);
+      d.className = handheld ? 'js handheld' : 'js';
       d.setAttribute('data-os', /mac|iphone|ipad|ipod/i.test(p) ? 'mac' : /linux|x11/i.test(p) && !/android|cros|windows/i.test(p) ? 'linux' : 'win');
     })(document.documentElement);
   </script>
@@ -75,6 +80,14 @@
 
     <h1 id="hero-title">One mouse.<br><span class="dim">Every screen.</span></h1>
     <p class="lede">Seam joins your Windows, macOS and (experimental) Linux computers into one Space: one cursor and keyboard across every monitor, one clipboard and one set of speakers.</p>
+
+    <!-- phones and tablets only: shown by html.handheld in place of the installer. `hidden` keeps it away everywhere else. -->
+    <div class="send" hidden>
+      <p class="send-text">Seam runs on your computers. Send this page to yourself.</p>
+      <button class="btn btn-primary btn-lg" type="button" data-send>Send the link</button>
+      <p class="send-status" role="status"></p>
+      <a class="send-more" href="#downloads">See the downloads</a>
+    </div>
 
     <div class="installer" data-tabs>
       <div class="installer-head">
@@ -373,7 +386,13 @@
       <p class="sec-sub">The command downloads the latest release, installs Seam and starts it (on Linux you start it yourself), with no security warnings on the way. Running it again later updates Seam. After the first install Seam updates itself, except a .deb or .rpm on Linux.</p>
     </header>
 
-    <div class="platforms">
+    <div class="send send-box" hidden>
+      <p class="send-text">Seam runs on your computers. Send this page to yourself.</p>
+      <button class="btn btn-primary btn-lg" type="button" data-send>Send the link</button>
+      <p class="send-status" role="status"></p>
+    </div>
+
+    <div class="platforms" id="downloads">
       <article class="platform reveal" id="install-win" aria-labelledby="pl-win">
         <header class="platform-head">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="6" height="6" rx=".6"/><rect x="8.5" y="1.5" width="6" height="6" rx=".6"/><rect x="1.5" y="8.5" width="6" height="6" rx=".6"/><rect x="8.5" y="8.5" width="6" height="6" rx=".6"/></svg>
