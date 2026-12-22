@@ -1054,6 +1054,28 @@ pub(crate) fn park_display_center(
     ))
 }
 
+/// How long (milliseconds) after an entry placement a cursor reading that still shows the place
+/// from before it is not believed. The placement is a posted event: the system applies it a
+/// moment later.
+pub(crate) const PLACEMENT_SETTLE_MS: u64 = 30;
+
+/// A cursor reading `read`, taken `since_ms` after the cursor was placed at `placed` from
+/// `before` (global points), still shows where the cursor was before the placement. Reading it
+/// as the truth would continue the remote motion from the park point instead of the entry
+/// point.
+#[inline]
+pub(crate) fn reading_predates_placement(
+    read: (f64, f64),
+    before: (f64, f64),
+    placed: (f64, f64),
+    since_ms: u64,
+) -> bool {
+    let near = |a: (f64, f64), b: (f64, f64)| {
+        (a.0 - b.0).abs() <= GRAB_PARK_DRIFT_TOLERANCE_PT && (a.1 - b.1).abs() <= GRAB_PARK_DRIFT_TOLERANCE_PT
+    };
+    since_ms <= PLACEMENT_SETTLE_MS && near(read, before) && !near(read, placed)
+}
+
 /// Returns `true` if a pointer position reported during grab has drifted away from the parked
 /// center (indicating macOS broke cursor dissociation, e.g. after Mission Control or app switch).
 #[inline]
@@ -1907,6 +1929,21 @@ pub(crate) fn normalize_macos_origins(
 mod tests {
     use super::*;
     use crate::warp::GrabbedMove;
+
+    #[test]
+    fn a_cursor_reading_from_before_an_entry_placement_is_not_believed() {
+        let (park, entry) = ((720.0, 450.0), (2.0, 300.0));
+        // A local move right after the placement: the system still reports the park point.
+        assert!(reading_predates_placement(park, park, entry, 1));
+        assert!(reading_predates_placement((723.0, 448.0), park, entry, PLACEMENT_SETTLE_MS));
+        // The placement took effect, or the hand has moved the cursor since: believed.
+        assert!(!reading_predates_placement((40.0, 310.0), park, entry, 1));
+        assert!(!reading_predates_placement((600.0, 450.0), park, entry, 1));
+        // Later the park point is a place like any other.
+        assert!(!reading_predates_placement(park, park, entry, PLACEMENT_SETTLE_MS + 1));
+        // Placed where it already was: nothing to tell apart.
+        assert!(!reading_predates_placement(park, park, (724.0, 452.0), 1));
+    }
 
     // -----------------------------------------------------------------------
     // LocalPassThroughTracker bitset & grab transition tests (Finding 1)

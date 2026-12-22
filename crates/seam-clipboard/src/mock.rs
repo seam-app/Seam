@@ -17,6 +17,8 @@ struct MockClipboardInner {
     /// The content carries the mark of a password manager.
     private: AtomicBool,
     writes: Mutex<Vec<ClipboardContent>>,
+    /// For each of `writes`, whether Seam asked for the private marks.
+    write_marks: Mutex<Vec<bool>>,
     writes_cv: Condvar,
     watch_cb: Mutex<Option<WatchCallback>>,
     /// When `true`, `write()` also invokes `watch_cb`, simulating an OS clipboard listener
@@ -41,6 +43,7 @@ impl Default for MockClipboardInner {
             content: Mutex::new(None),
             private: AtomicBool::new(false),
             writes: Mutex::new(Vec::new()),
+            write_marks: Mutex::new(Vec::new()),
             writes_cv: Condvar::new(),
             watch_cb: Mutex::new(None),
             echo_on_write: AtomicBool::new(false),
@@ -139,6 +142,25 @@ impl MockClipboard {
             .clone()
     }
 
+    /// For every write, in order, whether Seam wrote it with the private marks.
+    pub fn write_marks(&self) -> Vec<bool> {
+        let _writes = self.inner.writes.lock().expect("mock clipboard writes");
+        self.inner.write_marks.lock().expect("mock clipboard write marks").clone()
+    }
+
+    /// Every write with its mark, read in one step.
+    pub fn marked_writes(&self) -> Vec<(ClipboardContent, bool)> {
+        let writes = self.inner.writes.lock().expect("mock clipboard writes");
+        let marks = self.inner.write_marks.lock().expect("mock clipboard write marks");
+        writes.iter().cloned().zip(marks.iter().copied()).collect()
+    }
+
+    /// Whether the clipboard holds content with a private mark now, set by a copy or by Seam.
+    pub fn current_is_private(&self) -> bool {
+        let slot = self.inner.content.lock().expect("mock clipboard content");
+        slot.is_some() && self.inner.private.load(Ordering::Acquire)
+    }
+
     /// Total number of writes performed via [`ClipboardBackend::write`].
     pub fn write_count(&self) -> usize {
         self.inner
@@ -150,11 +172,9 @@ impl MockClipboard {
 
     /// Clear recorded Seam writes (does not alter current clipboard content).
     pub fn clear_writes(&self) {
-        self.inner
-            .writes
-            .lock()
-            .expect("mock clipboard writes")
-            .clear();
+        let mut writes = self.inner.writes.lock().expect("mock clipboard writes");
+        writes.clear();
+        self.inner.write_marks.lock().expect("mock clipboard write marks").clear();
     }
 
     /// Block until `pred(&writes)` returns `true` or `timeout` elapses.
@@ -200,7 +220,7 @@ impl ClipboardBackend for MockClipboard {
         Ok(())
     }
 
-    fn write(&self, content: &ClipboardContent) -> Result<()> {
+    fn write_marked(&self, content: &ClipboardContent, private: bool) -> Result<()> {
         if self.inner.fail_writes.load(Ordering::Acquire) {
             anyhow::bail!("mock clipboard write failed");
         }
@@ -208,11 +228,13 @@ impl ClipboardBackend for MockClipboard {
         {
             let mut slot = self.inner.content.lock().expect("mock clipboard content");
             *slot = Some(content.clone());
-            self.inner.private.store(false, Ordering::Release);
+            // As on a real system: the marks Seam set are what the next read finds.
+            self.inner.private.store(private, Ordering::Release);
         }
         {
             let mut writes = self.inner.writes.lock().expect("mock clipboard writes");
             writes.push(content.clone());
+            self.inner.write_marks.lock().expect("mock clipboard write marks").push(private);
             self.inner.writes_cv.notify_all();
         }
         if self.inner.echo_on_write.load(Ordering::Acquire) {
@@ -279,5 +301,23 @@ mod tests {
             html: None,
         });
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_private_write_is_read_back_as_private_and_an_ordinary_one_is_not() {
+        let mock = MockClipboard::new();
+        let text = |plain: &str| ClipboardContent::Text { plain: plain.into(), html: None };
+        mock.write_marked(&text("secret"), true).unwrap();
+        assert!(mock.read_marked().unwrap().unwrap().private);
+        assert!(mock.current_is_private());
+        mock.write(&text("plain")).unwrap();
+        assert!(!mock.read_marked().unwrap().unwrap().private);
+        mock.set_external_private(text("copied"));
+        assert!(mock.current_is_private());
+        assert_eq!(mock.write_marks(), [true, false]);
+        assert_eq!(mock.writes(), [text("secret"), text("plain")]);
+        assert_eq!(mock.marked_writes(), [(text("secret"), true), (text("plain"), false)]);
+        mock.clear_writes();
+        assert!(mock.write_marks().is_empty());
     }
 }

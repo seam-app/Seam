@@ -99,6 +99,25 @@ impl Rig {
         self.handler.on_inbound_finished(PEER, self.seq, Ok(()));
     }
 
+    /// The same transfer of `plain` once more under the sequence number `seq`, named `name`.
+    fn receive_as(&mut self, plain: &str, name: &str, seq: u64) {
+        let header = BulkTransferHeader {
+            transfer_id: self.seq + 1_000,
+            seq,
+            summary_name: name.into(),
+            total_bytes: plain.len() as u64,
+            payload: BulkPayloadHeader::InlineText { plain_len: plain.len() as u32, html_len: 0 },
+        };
+        assert!(self.handler.accept_transfer(PEER, &header).unwrap().is_none());
+        self.handler.on_inline_text(PEER, header.transfer_id, seq, plain.into(), None);
+        self.handler.on_inbound_finished(PEER, header.transfer_id, Ok(()));
+    }
+
+    /// Whether Seam wrote the clipboard with the private marks, write by write.
+    fn marks(&self) -> Vec<bool> {
+        self.clipboard.write_marks()
+    }
+
     fn list(&self) -> Vec<String> {
         self.manager.history().into_iter().map(|(item, _)| item.preview).collect()
     }
@@ -139,11 +158,11 @@ fn a_private_copy_is_offered_as_before_and_never_listed() {
     rig.clipboard.set_external_private(text("hunter2"));
     assert_eq!(rig.list(), ["between"], "its earlier copy goes too");
     assert_eq!(rig.offers(), 3, "the sync does not look at marks");
-    assert!(rig.manager.state.lock().unwrap().local_private);
+    assert_eq!(rig.manager.state.lock().unwrap().local_mark, CopyMark::Private);
 
     // The same password without its mark, here and from the other computer.
     rig.clipboard.set_external(text("more"));
-    assert!(!rig.manager.state.lock().unwrap().local_private);
+    assert_eq!(rig.manager.state.lock().unwrap().local_mark, CopyMark::Ordinary);
     rig.clipboard.set_external(text("hunter2"));
     rig.receive("hunter2", ORDINARY_TEXT);
     assert_eq!(rig.list(), ["more", "between"]);
@@ -155,7 +174,7 @@ fn a_copy_repeated_from_a_password_manager_is_sent_as_private() {
     rig.clipboard.set_external(text("hunter2"));
     rig.clipboard.set_external_private(text("hunter2"));
     assert_eq!(rig.offers(), 1);
-    assert!(rig.manager.state.lock().unwrap().local_private);
+    assert_eq!(rig.manager.state.lock().unwrap().local_mark, CopyMark::Private);
     assert!(rig.list().is_empty());
 }
 
@@ -198,15 +217,16 @@ fn private_content_received_while_the_history_is_off_is_not_listed_when_it_comes
 fn the_names_tell_the_three_cases_apart_and_look_the_same_to_the_user() {
     let image = ClipboardContent::Image { png: vec![1] };
     for (content, plain) in [(text("a"), TEXT), (image, IMAGE)] {
-        let ordinary = CopyMark::transfer_name(&content, false).unwrap();
-        let private = CopyMark::transfer_name(&content, true).unwrap();
+        let ordinary = CopyMark::transfer_name(&content, CopyMark::Ordinary).unwrap();
+        let private = CopyMark::transfer_name(&content, CopyMark::Private).unwrap();
+        assert_eq!(CopyMark::transfer_name(&content, CopyMark::Unknown), Some(plain), "passed on as it came");
         assert_eq!(CopyMark::of_transfer(ordinary), CopyMark::Ordinary);
         assert_eq!(CopyMark::of_transfer(private), CopyMark::Private);
         assert_eq!(CopyMark::of_transfer(plain), CopyMark::Unknown, "what an older Seam sends");
         assert_eq!(CopyMark::display_name(ordinary), plain);
         assert_eq!(CopyMark::display_name(private), plain);
     }
-    assert!(CopyMark::transfer_name(&ClipboardContent::Files { paths: vec![] }, true).is_none());
+    assert!(CopyMark::transfer_name(&ClipboardContent::Files { paths: vec![] }, CopyMark::Private).is_none());
 }
 
 #[test]
@@ -394,8 +414,9 @@ fn unlisted_or_refused_secret_is_never_republished_as_ordinary() {
     rig.enter_space();
     rig.clipboard.trigger_spurious_change();
     assert!(rig.list().is_empty());
-    assert!(
-        rig.manager.state.lock().unwrap().local_private,
+    assert_eq!(
+        rig.manager.state.lock().unwrap().local_mark,
+        CopyMark::Private,
         "received secret re-announced after rejoin must not be published as ordinary"
     );
 
@@ -408,8 +429,9 @@ fn unlisted_or_refused_secret_is_never_republished_as_ordinary() {
     );
     rig.clipboard.set_external(ClipboardContent::Text { plain: "line1\r\nline2".into(), html: None });
     assert!(rig.list().is_empty());
-    assert!(
-        rig.manager.state.lock().unwrap().local_private,
+    assert_eq!(
+        rig.manager.state.lock().unwrap().local_mark,
+        CopyMark::Private,
         "normalized echo of received secret must not be published as ordinary"
     );
 
@@ -419,8 +441,9 @@ fn unlisted_or_refused_secret_is_never_republished_as_ordinary() {
     rig.clipboard.set_external(text("other"));
     rig.clipboard.set_external(text("hunter2"));
     assert_eq!(rig.list(), ["other"]);
-    assert!(
-        rig.manager.state.lock().unwrap().local_private,
+    assert_eq!(
+        rig.manager.state.lock().unwrap().local_mark,
+        CopyMark::Private,
         "previously refused secret must not be published as ordinary"
     );
 }
@@ -508,4 +531,196 @@ fn putting_back_received_item_after_peer_copied_something_else_offers_it() {
         !rig.manager.state.lock().unwrap().peer_delivered.contains_key(&PEER),
         "put-back with echo_on_write must clear peer_delivered"
     );
+}
+
+// --- The private mark on the receiving computer --------------------------------------------------
+
+/// What a password manager marked on the sending computer is written here with this system's
+/// own marks. The history, which is off by default, has no say in that.
+#[test]
+fn received_private_content_is_written_with_the_private_marks() {
+    let image = || ClipboardContent::Image { png: seam_clipboard::dib_to_png(&one_pixel()).unwrap() };
+    for history in [true, false] {
+        for echo in [false, true] {
+            let mut rig = Rig::new();
+            rig.manager.set_history(history);
+            rig.clipboard.set_echo_on_write(echo);
+
+            rig.receive("hunter2", PRIVATE_TEXT);
+            assert_eq!(rig.clipboard.current(), Some(text("hunter2")));
+            assert!(rig.clipboard.current_is_private(), "history {history}, echo {echo}");
+            rig.receive_content(image(), PRIVATE_IMAGE);
+            assert_eq!(rig.clipboard.current(), Some(image()));
+            assert_eq!(rig.marks(), [true, true], "history {history}, echo {echo}");
+            // The system announces its clipboard again, now with the mark.
+            rig.clipboard.trigger_spurious_change();
+            assert!(rig.list().is_empty());
+            assert_eq!(rig.offers(), 0, "what was received is not offered back");
+        }
+    }
+}
+
+fn one_pixel() -> Vec<u8> {
+    let mut dib = vec![0u8; 44];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+    dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    dib
+}
+
+/// Nothing changes for content without a mark: from this version ("Copied") and from an older
+/// one, whose plain name cannot say whether it looked.
+#[test]
+fn received_content_without_a_mark_is_written_without_marks_as_before() {
+    for history in [true, false] {
+        let mut rig = Rig::new();
+        rig.manager.set_history(history);
+        let image = ClipboardContent::Image { png: seam_clipboard::dib_to_png(&one_pixel()).unwrap() };
+        rig.receive("copied", ORDINARY_TEXT);
+        rig.receive("from 0.8.5", TEXT);
+        rig.receive_content(image.clone(), ORDINARY_IMAGE);
+        rig.receive_content(image.clone(), IMAGE);
+        rig.receive("a name nobody sends", "Clipboard");
+        assert_eq!(rig.marks(), [false; 5], "history {history}");
+        assert!(!rig.clipboard.current_is_private());
+        assert_eq!(rig.clipboard.current(), Some(text("a name nobody sends")));
+        // Only what the sender looked at is listed, as before: the picture, then the text.
+        assert_eq!(rig.list(), if history { vec!["", "copied"] } else { vec![] }, "history {history}");
+    }
+}
+
+/// The names are the wire: 0.8.6-beta.2 sends and reads exactly these, 0.8.5 the plain two.
+#[test]
+fn the_names_on_the_wire_are_frozen() {
+    assert_eq!([TEXT, ORDINARY_TEXT, PRIVATE_TEXT], ["Text", "Copied text", "Private text"]);
+    assert_eq!([IMAGE, ORDINARY_IMAGE, PRIVATE_IMAGE], ["Image.png", "Copied image.png", "Private image.png"]);
+}
+
+/// The mark is needed for the write, so it is remembered while the history is off and across a
+/// wipe between the header of a transfer and its content. What the history may list is as before.
+#[test]
+fn the_mark_of_a_transfer_survives_the_history_being_switched_meanwhile() {
+    for (name, private) in [(PRIVATE_TEXT, true), (ORDINARY_TEXT, false)] {
+        for (before, after) in [(false, true), (true, false), (true, true), (false, false)] {
+            let rig = Rig::new();
+            rig.manager.set_history(before);
+            let header = BulkTransferHeader {
+                transfer_id: 1,
+                seq: 1,
+                summary_name: name.into(),
+                total_bytes: 7,
+                payload: BulkPayloadHeader::InlineText { plain_len: 7, html_len: 0 },
+            };
+            assert!(rig.handler.accept_transfer(PEER, &header).unwrap().is_none());
+            // Off and on again is a wipe, also when it ends where it began.
+            rig.manager.set_history(!before);
+            rig.manager.set_history(after);
+            rig.handler.on_inline_text(PEER, 1, 1, "hunter2".into(), None);
+            assert_eq!(rig.marks(), [private], "{name}, history {before} then {after}");
+            rig.clipboard.trigger_spurious_change();
+            assert!(rig.list().is_empty(), "announced before a wipe: not listed, {name}, {before} then {after}");
+        }
+    }
+    // Without any switch an ordinary copy is listed, and one announced while the history was off
+    // is not: both as before.
+    let mut rig = Rig::new();
+    rig.receive("listed", ORDINARY_TEXT);
+    assert_eq!(rig.list(), ["listed"]);
+}
+
+/// A marked item that arrives is never in this computer's list, and an earlier unmarked copy of
+/// the same text leaves it.
+#[test]
+fn a_received_private_item_is_not_listed_and_takes_its_unmarked_copy_out_of_the_list() {
+    let mut rig = Rig::new();
+    rig.clipboard.set_echo_on_write(true);
+    rig.clipboard.set_external(text("hunter2"));
+    rig.receive("other", ORDINARY_TEXT);
+    assert_eq!(rig.list(), ["other", "hunter2"]);
+    rig.receive("hunter2", PRIVATE_TEXT);
+    assert_eq!(rig.list(), ["other"]);
+    rig.clipboard.trigger_spurious_change();
+    rig.manager.set_history(false);
+    rig.manager.set_history(true);
+    rig.clipboard.trigger_spurious_change();
+    assert!(rig.list().is_empty());
+    assert_eq!(rig.marks(), [false, true]);
+}
+
+/// The known limit "a late private mark may never reach the peer", on the sending computer: the
+/// same text is copied again, now from a password manager, after the other computer got it.
+#[test]
+fn a_private_mark_found_later_sends_the_copy_again_to_a_computer_that_has_it() {
+    let rig = Rig::new();
+    let other = HostId::from_u128(0xC);
+    rig.clipboard.set_external(text("hunter2"));
+    let cid = rig.manager.state.lock().unwrap().local_content.as_ref().unwrap().1;
+    {
+        let mut st = rig.manager.state.lock().unwrap();
+        st.peer_delivered.insert(PEER, cid);
+        st.peer_delivered.insert(other, [9; 32]);
+    }
+    // Announced again without a mark: nothing to send.
+    rig.clipboard.trigger_spurious_change();
+    assert!(rig.manager.state.lock().unwrap().peer_delivered.contains_key(&PEER));
+
+    rig.clipboard.set_external_private(text("hunter2"));
+    let st = rig.manager.state.lock().unwrap();
+    assert_eq!(st.local_mark, CopyMark::Private);
+    assert!(!st.peer_delivered.contains_key(&PEER), "it goes there again, as private");
+    assert_eq!(st.peer_delivered.get(&other), Some(&[9; 32]), "what another computer has is something else");
+    drop(st);
+    assert_eq!(rig.offers(), 1, "the same copy, no new offer");
+}
+
+/// The same limit on the receiving computer: the copy arrives a second time, marked.
+#[test]
+fn a_copy_that_arrives_again_as_private_gets_the_marks_and_leaves_the_list() {
+    // Still on the clipboard: written again with the marks.
+    let mut rig = Rig::new();
+    rig.receive("hunter2", ORDINARY_TEXT);
+    assert_eq!(rig.list(), ["hunter2"]);
+    let seq = rig.seq;
+    rig.receive_as("hunter2", PRIVATE_TEXT, seq);
+    assert_eq!(rig.marks(), [false, true]);
+    assert!(rig.clipboard.current_is_private());
+    assert!(rig.list().is_empty());
+
+    // This computer has copied something else since: its clipboard stays, the list is corrected.
+    let mut rig = Rig::new();
+    rig.receive("hunter2", ORDINARY_TEXT);
+    let seq = rig.seq;
+    rig.clipboard.set_external(text("newer"));
+    assert_eq!(rig.list(), ["newer", "hunter2"]);
+    rig.receive_as("hunter2", PRIVATE_TEXT, seq);
+    assert_eq!(rig.clipboard.current(), Some(text("newer")));
+    assert_eq!(rig.marks(), [false], "not written a second time");
+    assert_eq!(rig.list(), ["newer"]);
+    // "newer" is still what the clipboard holds: announced again, it is not a new copy.
+    rig.clipboard.trigger_spurious_change();
+    assert_eq!(rig.list(), ["newer"]);
+    // An ordinary transfer that is not written changes nothing.
+    rig.receive_as("newer", ORDINARY_TEXT, seq);
+    assert_eq!(rig.list(), ["newer"]);
+}
+
+/// Only content known to be private is passed on as private. What an older Seam sent is passed
+/// on as it came, and what a current Seam sent without a mark stays ordinary, with the history
+/// on or off: the receiving computer sets its private marks only for a real mark.
+#[test]
+fn content_copied_again_is_passed_on_with_what_is_known_about_it() {
+    for history in [true, false] {
+        for (name, expected) in
+            [(TEXT, CopyMark::Unknown), (ORDINARY_TEXT, CopyMark::Ordinary), (PRIVATE_TEXT, CopyMark::Private)]
+        {
+            let mut rig = Rig::new();
+            rig.manager.set_history(history);
+            rig.receive("line1\nline2", name);
+            // The system hands the same text back in its own form: not an echo, a copy made here.
+            rig.clipboard.set_external(text("line1\r\nline2"));
+            assert_eq!(rig.manager.state.lock().unwrap().local_mark, expected, "{name}, history {history}");
+        }
+    }
 }

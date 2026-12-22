@@ -148,13 +148,76 @@ fn a_private_copy_reaches_the_other_computer_and_no_list() {
     t.mock[0].clipboard().set_external_private(text("hunter2"));
     t.go(1);
     assert!(wait_until(WAIT, || t.holds(1, "hunter2")), "what is shared did not change");
-    // Nothing on the second computer's clipboard says that this is a password.
+    // The second computer's clipboard says that this is a password, as the first one's did.
+    assert!(t.mock[1].clipboard().current_is_private());
     t.mock[1].clipboard().trigger_spurious_change();
     t.go(2);
     t.go(0);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(t.list(0), ["ordinary"]);
     assert!(t.list(1).is_empty() && t.list(2).is_empty());
+}
+
+/// The whole path of the mark: a password manager's copy on one computer, the cursor moving, the
+/// other computers' clipboards. The history is off by default and has no say in it.
+#[test]
+fn a_private_copy_arrives_with_the_private_marks_and_an_ordinary_one_without() {
+    for history in [false, true] {
+        let mut t = Trio::new(true);
+        t.engine.iter().for_each(|engine| switch(engine, history));
+        t.mock[1].clipboard().set_echo_on_write(true);
+        t.copy(0, "ordinary");
+        t.go(1);
+        assert!(wait_until(WAIT, || t.holds(1, "ordinary")));
+        t.go(0);
+        t.mock[0].clipboard().set_external_private(text("hunter2"));
+        t.go(1);
+        assert!(wait_until(WAIT, || t.holds(1, "hunter2")));
+        t.go(2);
+        assert!(wait_until(WAIT, || t.holds(2, "hunter2")), "the third computer gets it from where it was copied");
+        t.go(0);
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(
+            t.mock[1].clipboard().marked_writes(),
+            [(text("ordinary"), false), (text("hunter2"), true)],
+            "history {history}"
+        );
+        assert_eq!(t.mock[2].clipboard().marked_writes(), [(text("hunter2"), true)], "history {history}");
+        assert!(t.mock[1].clipboard().current_is_private() && t.mock[2].clipboard().current_is_private());
+        assert_eq!(t.mock[0].clipboard().write_count(), 0, "nothing comes back");
+        if history {
+            assert_eq!(t.list(0), ["ordinary"]);
+            assert_eq!(t.list(1), ["ordinary@computer 1"]);
+        }
+        assert!(t.list(2).is_empty());
+    }
+}
+
+/// The same text is copied first from an ordinary program and, after the other computer got it,
+/// from a password manager. The other computer gets it again with the mark, once.
+#[test]
+fn a_private_mark_found_later_reaches_the_computer_that_already_has_the_copy() {
+    let mut t = trio();
+    t.copy(0, "hunter2");
+    t.go(1);
+    t.wait_list(1, &["hunter2@computer 1"]);
+    assert_eq!(t.mock[1].clipboard().write_marks(), [false]);
+    t.go(0);
+    t.mock[0].clipboard().set_external_private(text("hunter2"));
+    assert!(t.list(0).is_empty());
+
+    t.go(1);
+    assert!(wait_until(WAIT, || t.mock[1].clipboard().write_marks() == [false, true]));
+    t.wait_list(1, &[]);
+    assert!(t.holds(1, "hunter2") && t.mock[1].clipboard().current_is_private());
+    for to in [0, 1, 2, 1, 0] {
+        t.go(to);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(t.mock[1].clipboard().write_marks(), [false, true], "not a third time");
+    assert_eq!(t.mock[2].clipboard().marked_writes(), [(text("hunter2"), true)]);
+    assert_eq!(t.mock[0].clipboard().write_count(), 0);
 }
 
 #[test]
@@ -413,6 +476,12 @@ fn random_use_of_three_computers() {
     for i in 0..3 {
         received += t.mock[i].clipboard().write_count();
         check(&t.engine[i], true, &format!("seed {seed}, end"));
+        // Every password Seam wrote to a clipboard got the private marks, with the history and
+        // the sync switched at random on the way, and nothing else did.
+        for (written, private) in t.mock[i].clipboard().marked_writes() {
+            let secret = matches!(&written, ClipboardContent::Text { plain, .. } if plain.starts_with("SECRET"));
+            assert_eq!(private, secret, "seed {seed}: a write on computer {i} has the wrong mark");
+        }
     }
     println!("{copies} copies, {secrets} of them private, {put_back} put back, {received} clipboard writes by Seam");
 }

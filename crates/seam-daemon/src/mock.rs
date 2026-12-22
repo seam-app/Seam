@@ -51,7 +51,9 @@ pub enum OsPointerModel {
     /// The low-level hook sees a move before it is applied and can refuse it. A grab parks the
     /// hidden cursor at the centre of the primary display; deltas are measured from there.
     /// With `stale_sample` the first hardware sample after a park was computed from the old
-    /// position, which the real hook drops.
+    /// position. The hook has to recognise it (`seam_platform::warp::sample_from_before_move`,
+    /// the rule the real hook applies): recognised, it is dropped; taken for motion from the
+    /// park point, it carries the distance from the border to the park on top of the hand's.
     Windows { stale_sample: bool },
 }
 
@@ -99,6 +101,12 @@ struct OsPointer {
     filter: ParkWarpFilter,
     last_warp: Option<Warp>,
     stale_next: bool,
+    /// Windows: where the cursor was when it was parked (global units).
+    parked_from: (f64, f64),
+    /// Windows: the hand's last report and when, as the hook remembers it.
+    last_hand: Option<(f64, f64, u64)>,
+    /// Windows: the hook recognises a leftover sample as 0.8.0 to 0.8.6-beta.2 did.
+    old_stale_rule: bool,
     /// Hand travel the simulated system itself never delivered.
     swallowed: (f64, f64),
     /// Released from a grab and not placed anywhere since: the cursor still sits at the park
@@ -145,7 +153,10 @@ impl OsPointer {
                 self.filter.note_warp(Some(from), to, now_ms);
                 self.last_warp = Some(Warp { at: now, from, park: to });
             }
-            OsPointerModel::Windows { stale_sample } => self.stale_next = stale_sample,
+            OsPointerModel::Windows { stale_sample } => {
+                self.stale_next = stale_sample;
+                self.parked_from = from;
+            }
         }
         *cursor = park;
         self.parked = Some(park);
@@ -281,10 +292,22 @@ impl MockHandle {
             filter: ParkWarpFilter::new(),
             last_warp: None,
             stale_next: false,
+            parked_from: (0.0, 0.0),
+            last_hand: None,
+            old_stale_rule: false,
             swallowed: (0.0, 0.0),
             resting_at_park: false,
             driven_from_park: 0,
         });
+    }
+
+    /// Tests: the simulated Windows hook recognises a sample left over from before a park as
+    /// 0.8.0 to 0.8.6-beta.2 did, only within 128 units of where the cursor was. Kept to prove
+    /// that the crossing bench catches what that rule let through.
+    pub fn set_old_stale_sample_rule(&self, on: bool) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.old_stale_rule = on;
+        }
     }
 
     /// One report of this host's own pointing device: the hand moved it by `(dx, dy)`.
@@ -338,16 +361,31 @@ impl MockHandle {
                     CapturedEvent::Move { x: at.0, y: at.1, dx, dy }
                 }
                 (OsPointerModel::Windows { .. }, Some(park)) => {
-                    if std::mem::take(&mut os.stale_next) {
-                        os.swallowed.0 += dx;
-                        os.swallowed.1 += dy;
-                        return true;
-                    }
                     let loc = global_point(&displays, park);
+                    let hint = os
+                        .last_hand
+                        .replace((dx, dy, now_ms))
+                        .filter(|(_, _, at)| now_ms.saturating_sub(*at) <= seam_platform::warp::HAND_HINT_MS)
+                        .map_or((0.0, 0.0), |(hx, hy, _)| (hx, hy));
+                    let (mut dx, mut dy) = (dx, dy);
+                    if std::mem::take(&mut os.stale_next) {
+                        // Windows computed this sample where the cursor was before the park.
+                        let from = os.parked_from;
+                        let at = (from.0 + dx, from.1 + dy);
+                        let hint = (!os.old_stale_rule).then_some(hint);
+                        if seam_platform::warp::sample_from_before_move(at, from, loc, hint) {
+                            os.swallowed.0 += dx;
+                            os.swallowed.1 += dy;
+                            return true;
+                        }
+                        // Not recognised: the hook measures it from the park point.
+                        (dx, dy) = (at.0 - loc.0, at.1 - loc.1);
+                    }
                     while_parked = true;
                     CapturedEvent::Move { x: loc.0, y: loc.1, dx, dy }
                 }
                 (OsPointerModel::Windows { .. }, None) => {
+                    os.last_hand = Some((dx, dy, now_ms));
                     let before = *self.inner.cursor.lock().expect("mock cursor");
                     let out = step_in_displays(&displays, before.0, before.1, before.2, dx, dy);
                     let proposed = (out.display_id, out.x, out.y);

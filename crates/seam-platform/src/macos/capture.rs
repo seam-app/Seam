@@ -248,6 +248,9 @@ impl TapContext {
     }
 }
 
+/// How long after a release the focus trace lists this computer's own pointer reports.
+const RELEASE_TRACE_MS: u64 = 300;
+
 const fn event_mask_bit(ty: CGEventType) -> CGEventMask {
     1u64 << (ty.0 as u64)
 }
@@ -868,6 +871,21 @@ fn handle_tap_event(
                 hand
             } else {
                 ctx.last_hand = Some((dx, dy, ffi::capture_clock_ms()));
+                if crate::trace_focus_enabled() {
+                    // The reports of the first moments after the cursor came home: where the
+                    // system has the cursor, and what the report says the hand did.
+                    if let Some(ms_after_release) = ffi::ms_since_ungrab(RELEASE_TRACE_MS) {
+                        tracing::info!(
+                            target: "seam_focus",
+                            loc_x = loc.x,
+                            loc_y = loc.y,
+                            dx,
+                            dy,
+                            ms_after_release,
+                            "macos capture move after release"
+                        );
+                    }
+                }
                 (dx, dy)
             };
             let sink_suppress = (ctx.sink)(CapturedEvent::Move {

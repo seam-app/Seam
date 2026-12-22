@@ -518,7 +518,13 @@ struct ConfigPersister {
     last_written_gen: Mutex<u64>,
     dirty_notify: Notify,
     shutdown_notify: Notify,
+    /// Test only: runs before each write to disk. It may block (a slow disk) or fail.
+    #[cfg(test)]
+    save_hook: Mutex<Option<SaveHook>>,
 }
+
+#[cfg(test)]
+type SaveHook = Box<dyn FnMut() -> Result<()> + Send>;
 
 impl ConfigPersister {
     fn new(config_dir: PathBuf) -> Self {
@@ -528,6 +534,8 @@ impl ConfigPersister {
             last_written_gen: Mutex::new(0),
             dirty_notify: Notify::new(),
             shutdown_notify: Notify::new(),
+            #[cfg(test)]
+            save_hook: Mutex::new(None),
         }
     }
 
@@ -549,6 +557,10 @@ impl ConfigPersister {
         let item = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((generation, config)) = item {
             if generation > *last_written {
+                #[cfg(test)]
+                if let Some(hook) = self.save_hook.lock().unwrap().as_mut() {
+                    hook()?;
+                }
                 config.save(&self.config_dir)?;
                 *last_written = generation;
             }
@@ -1015,6 +1027,11 @@ struct SharedEngine {
     overlay_log: crate::overlay_diagnostics::OverlayLog,
     state: Mutex<EngineState>,
     hot: Mutex<HotState>,
+    /// One owner's change to who may join or stay at a time (joining on or off, a removal, a
+    /// new code or password): the state, the network and the disk then change in one order.
+    /// Lock order: before `state`, and never taken under `state` or `hot`. The disk and the
+    /// network are called under it, never under `state`.
+    access_change: Mutex<()>,
     inject_tx: flume::Sender<InjectJob>,
     inject_latency: Arc<Mutex<RingRecorder>>,
     persister: Arc<ConfigPersister>,
@@ -1365,6 +1382,7 @@ impl Engine {
                 stay_shown: None,
                 history_peers: HashSet::new(),
             }),
+            access_change: Mutex::new(()),
             inject_tx,
             inject_latency,
             persister: Arc::clone(&persister),
@@ -1655,6 +1673,7 @@ impl Engine {
         // same step, is what keeps it out (SEAM-08-25); it needs the password, which only the
         // OS store has. Read before the state lock: the store may be slow.
         let stored_password = self.space_password().ok().flatten();
+        let _access = self.shared.access_change.lock().unwrap_or_else(|e| e.into_inner());
         let (cfg_gen, cfg_snap, net, new_state, new_join, removed_static_pub, updated_layout, updated_options, effects) = {
             let mut state = self.shared.state.lock().expect("state lock");
             let space = state
@@ -1757,7 +1776,7 @@ impl Engine {
         }
         self.shared.audio.on_peer_disconnected(host_id);
         self.shared.clipboard.on_peer_disconnected(host_id);
-        self.shared.persister.save_now(cfg_gen, cfg_snap)?;
+        // A removal takes effect on the network at once, whatever happens to the disk.
         if let Some(net) = net {
             if let Some(key) = removed_static_pub {
                 net.revoke_static_pub(key);
@@ -1773,8 +1792,9 @@ impl Engine {
                 net.broadcast(&Message::Layout(layout));
             }
         }
+        let saved = self.shared.persister.save_now(cfg_gen, cfg_snap);
         let _ = self.shared.events_tx.send(EngineEvent::SnapshotChanged);
-        Ok(())
+        saved
     }
 
     /// Owner-only: explicitly clear a previously removed computer's static public key from the
@@ -1783,6 +1803,7 @@ impl Engine {
         let key = decode_static_pub_hex(static_pub_hex)
             .ok_or_else(|| anyhow!("invalid static public key hex"))?;
         let canonical = encode_static_pub_hex(&key);
+        let _access = self.shared.access_change.lock().unwrap_or_else(|e| e.into_inner());
         let (cfg_gen, cfg_snap, net) = {
             let mut state = self.shared.state.lock().expect("state lock");
             let is_owner = state
@@ -1814,6 +1835,7 @@ impl Engine {
     /// Existing members keep working via their static keys & `member_psk`; new joiners must use
     /// the new password.
     pub fn change_password(&self, password: Option<String>) -> Result<()> {
+        let _access = self.shared.access_change.lock().unwrap_or_else(|e| e.into_inner());
         let (cfg_gen, cfg_snap, net, new_join_psk, code_tag_hex, new_state) = {
             let mut state = self.shared.state.lock().expect("state lock");
             let space = state
@@ -1847,6 +1869,7 @@ impl Engine {
     /// Owner-only: regenerate the 10-character join code (with optional password). Existing
     /// members keep membership by static key without needing the new code.
     pub fn regenerate_code(&self, password: Option<String>) -> Result<String> {
+        let _access = self.shared.access_change.lock().unwrap_or_else(|e| e.into_inner());
         let (code, cfg_gen, cfg_snap, net, new_join_psk, code_tag_hex, new_state) = {
             let mut state = self.shared.state.lock().expect("state lock");
             let space = state
@@ -2802,6 +2825,13 @@ impl Engine {
         self.shared.password_vault.clear();
     }
 
+    /// Run `hook` before every write of `config.json`: it blocks for a slow disk and returns an
+    /// error for a failed save. `None` takes it away.
+    #[cfg(test)]
+    pub(crate) fn test_set_save_hook(&self, hook: Option<SaveHook>) {
+        *self.shared.persister.save_hook.lock().unwrap() = hook;
+    }
+
     /// The code tag this computer's mDNS record carries now (TXT `jt`), if any. For tests.
     #[doc(hidden)]
     pub fn advertised_code_tag(&self) -> Option<String> {
@@ -3398,6 +3428,19 @@ fn make_capture_sink(
                     } else {
                         "take_request"
                     };
+                    if trace_focus_enabled() && hot.session.focus() != prev_focus {
+                        // The report that took the cursor over a border, as the system gave it.
+                        tracing::info!(
+                            target: "seam_focus",
+                            x,
+                            y,
+                            dx,
+                            dy,
+                            to_host = %hot.session.focus().host,
+                            epoch = hot.session.focus().epoch,
+                            "local move crossed a border"
+                        );
+                    }
                     (r, sup, acts)
                 }
                 CapturedEvent::Button { button, down } => {
@@ -4083,6 +4126,26 @@ fn apply_injected_motion_and_check_crossing(
                     let after = (outcome.display_id, outcome.x, outcome.y);
                     let (rest_dx, rest_dy) = blocked_remainder(before, after, dx, dy, edge);
                     let (rest_dx, rest_dy) = (speed.to_hand(rest_dx), speed.to_hand(rest_dy));
+                    if trace_focus_enabled() {
+                        // The move from another computer that took the cursor over a border.
+                        tracing::info!(
+                            target: "seam_focus",
+                            %from,
+                            dx,
+                            dy,
+                            before_display = before.0,
+                            before_x = before.1,
+                            before_y = before.2,
+                            display_id = outcome.display_id,
+                            x = outcome.x,
+                            y = outcome.y,
+                            rest_dx,
+                            rest_dy,
+                            to_host = %now_focus.host,
+                            epoch = now_focus.epoch,
+                            "injected move crossed a border"
+                        );
+                    }
                     actions.extend(hot.session.carry_handoff_motion(from, rest_dx, rest_dy));
                     if now_focus.host == from && hot.session.echoes_handoff_to(from) {
                         // The cursor goes home to the computer whose motion pushed it. Tell it
@@ -4884,12 +4947,17 @@ fn handle_space_state_updated(shared: &Arc<SharedEngine>, new_state: SpaceState)
 
 /// Turn "Allow new computers" on or off on the owner. `auto` says that Seam is closing it by
 /// itself and why; the owner is shown that, so a later failed join is not a surprise.
+///
+/// Closing reaches the network before the disk and whatever the save does; a failed save is
+/// still reported. Opening reaches the network only once it is saved: if the save fails, the
+/// state goes back to what it was, so the app shows what the network does.
 fn set_allow_joins(
     shared: &Arc<SharedEngine>,
     allow: bool,
     auto: Option<JoinsAutoClosed>,
 ) -> Result<()> {
-    let (cfg_gen, cfg_snap, net, new_state) = {
+    let _access = shared.access_change.lock().unwrap_or_else(|e| e.into_inner());
+    let (cfg_gen, cfg_snap, net, new_state, before) = {
         let mut state = shared.state.lock().expect("state lock");
         if allow && state.config.new_code_required {
             // The removed computer still knows the old code and password (SEAM-08-25).
@@ -4905,7 +4973,15 @@ fn set_allow_joins(
         if auto.is_some() && !space.space_state.as_ref().is_some_and(|st| st.allow_joins) {
             return Ok(());
         }
+        let prev_state = space.space_state.clone();
         let next_state = apply_set_allow_joins(space, allow, &shared.identity)?;
+        let before = (
+            prev_state,
+            state.config.revoked_static_pubs.clone(),
+            state.config.joins_closed_by_removal,
+            state.joins_opened_at,
+            state.joins_auto_closed,
+        );
         state.config.joins_closed_by_removal = false;
         state.joins_opened_at = allow.then(Instant::now);
         state.joins_auto_closed = if allow { None } else { auto };
@@ -4917,13 +4993,41 @@ fn set_allow_joins(
         }
         let net = state.net.clone();
         let save_snap = state.next_config_snapshot();
-        (save_snap.0, save_snap.1, net, next_state)
+        (save_snap.0, save_snap.1, net, next_state, before)
     };
-    shared.persister.save_now(cfg_gen, cfg_snap)?;
-    if let Some(net) = net {
-        if allow {
-            net.set_revoked_static_pubs(std::iter::empty());
+    if !allow {
+        if let Some(net) = net {
+            net.update_space_state(new_state);
         }
+        let saved = shared.persister.save_now(cfg_gen, cfg_snap);
+        let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
+        return saved;
+    }
+    if let Err(err) = shared.persister.save_now(cfg_gen, cfg_snap) {
+        {
+            let mut state = shared.state.lock().expect("state lock");
+            // Only this function's own state is taken back; the network never saw it.
+            let ours = state
+                .config
+                .space
+                .as_ref()
+                .is_some_and(|sp| sp.space_state.as_ref() == Some(&new_state));
+            if ours {
+                let (prev_state, revoked, closed_by_removal, opened_at, auto_closed) = before;
+                if let Some(space) = state.config.space.as_mut() {
+                    space.space_state = prev_state;
+                }
+                state.config.revoked_static_pubs = revoked;
+                state.config.joins_closed_by_removal = closed_by_removal;
+                state.joins_opened_at = opened_at;
+                state.joins_auto_closed = auto_closed;
+            }
+        }
+        let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
+        return Err(err);
+    }
+    if let Some(net) = net {
+        net.set_revoked_static_pubs(std::iter::empty());
         net.update_space_state(new_state);
     }
     let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);

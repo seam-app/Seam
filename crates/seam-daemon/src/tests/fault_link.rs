@@ -17,7 +17,7 @@ use std::collections::BinaryHeap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -116,6 +116,17 @@ struct Inner {
     connections: AtomicU64,
     udp_forwarded: AtomicU64,
     udp_dropped: AtomicU64,
+    /// Every direction of every relayed connection that is not over.
+    streams: Mutex<Vec<Arc<StreamLane>>>,
+}
+
+/// One direction of one relayed connection.
+#[derive(Default)]
+struct StreamLane {
+    /// Chunks taken from the sender and not yet given to the receiver.
+    waiting: AtomicUsize,
+    /// The connection is over: what still waited is lost with it.
+    over: AtomicBool,
 }
 
 pub(crate) struct FaultLink {
@@ -151,6 +162,7 @@ impl FaultLink {
             connections: AtomicU64::new(0),
             udp_forwarded: AtomicU64::new(0),
             udp_dropped: AtomicU64::new(0),
+            streams: Mutex::new(Vec::new()),
         });
         // Datagrams: one socket per face. What arrives at one face leaves from the other.
         let udp_b = Arc::new(UdpSocket::bind((face_b, a.port())).expect("fault link: face towards B"));
@@ -220,6 +232,19 @@ impl FaultLink {
             state.reset_gen += 1;
         }
         self.toward_a()
+    }
+
+    /// Whether the relay holds bytes of the control stream that a computer has sent and the other
+    /// has not been given yet: a stream that stands still, or one that waits for the sender's
+    /// next retransmission after it was opened again. What a connection that has ended still
+    /// held does not count: it is lost, and both computers learn that the connection is gone.
+    pub fn stream_in_flight(&self) -> bool {
+        self.inner
+            .streams
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|lane| !lane.over.load(Ordering::Acquire) && lane.waiting.load(Ordering::Acquire) > 0)
     }
 
     pub fn stats(&self) -> LinkStats {
@@ -415,6 +440,12 @@ fn connect_from(ip: Ipv4Addr, to: SocketAddr) -> std::io::Result<TcpStream> {
 /// Carry the bytes of one direction of one connection, as the link's state allows.
 fn relay(inner: Arc<Inner>, mut from: TcpStream, mut to: TcpStream, a_to_b: bool, gen: u64) {
     let (tx, rx) = flume::unbounded::<(Instant, Vec<u8>)>();
+    let stream = Arc::new(StreamLane::default());
+    {
+        let mut streams = inner.streams.lock().unwrap();
+        streams.retain(|lane| !lane.over.load(Ordering::Acquire));
+        streams.push(stream.clone());
+    }
     let dead = Arc::new(AtomicBool::new(false));
     // Set by the writer when the far end is gone: the near end must hear of it too.
     let kill = Arc::new(AtomicBool::new(false));
@@ -441,6 +472,7 @@ fn relay(inner: Arc<Inner>, mut from: TcpStream, mut to: TcpStream, a_to_b: bool
     }
     {
         let dead = dead.clone();
+        let stream = stream.clone();
         std::thread::Builder::new()
             .name("seam-fault-read".into())
             .spawn(move || {
@@ -449,6 +481,7 @@ fn relay(inner: Arc<Inner>, mut from: TcpStream, mut to: TcpStream, a_to_b: bool
                     match from.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(len) => {
+                            stream.waiting.fetch_add(1, Ordering::AcqRel);
                             if tx.send((Instant::now(), buf[..len].to_vec())).is_err() {
                                 break;
                             }
@@ -518,12 +551,70 @@ fn relay(inner: Arc<Inner>, mut from: TcpStream, mut to: TcpStream, a_to_b: bool
                     }
                     std::thread::sleep(left.min(Duration::from_millis(1)));
                 }
-                if to.write_all(&data).is_err() {
+                let written = to.write_all(&data);
+                stream.waiting.fetch_sub(1, Ordering::AcqRel);
+                if written.is_err() {
                     kill.store(true, Ordering::Release);
                     break;
                 }
             }
+            stream.over.store(true, Ordering::Release);
             let _ = to.shutdown(Shutdown::Both);
         })
         .expect("fault link thread");
+}
+
+/// The stress test asks "is a key left held" only once nothing is on its way: a release that
+/// was sent into a stream that stood still arrives with the sender's next retransmission, long
+/// after the path is open again.
+#[test]
+#[cfg_attr(not(windows), ignore = "the relay needs every 127.x.y.z address, which only Windows gives")]
+fn a_stream_that_stood_still_is_in_flight_until_the_retransmission() {
+    let ip = |last: u8| IpAddr::V4(Ipv4Addr::new(127, 78, 250, last));
+    // Computer B listens; computer A only needs a port number of its own for the relay's face.
+    let listener_b = TcpListener::bind((ip(2), 0)).unwrap();
+    let port_a = TcpListener::bind((ip(1), 0)).unwrap();
+    let (a, b) = (port_a.local_addr().unwrap(), listener_b.local_addr().unwrap());
+    let link = FaultLink::start(a, b, 250);
+    let mut from_a = TcpStream::connect(link.toward_a()).unwrap();
+    let (mut at_b, _) = listener_b.accept().unwrap();
+    at_b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = [0u8; 16];
+    let settled = |link: &FaultLink| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while link.stream_in_flight() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        !link.stream_in_flight()
+    };
+
+    // An open stream holds nothing once the bytes are through.
+    from_a.write_all(b"one").unwrap();
+    assert_eq!(at_b.read(&mut buf).unwrap(), 3);
+    assert!(settled(&link), "nothing is on its way on an open stream");
+
+    // The stream stands still: what A sends now waits in the relay.
+    link.set(|f| f.a_to_b.tcp_closed = true);
+    let sent = Instant::now();
+    from_a.write_all(b"two").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(link.stream_in_flight(), "held while the stream stands still");
+
+    // Open again after 0.4 s: A's retransmission at 0.3 s met the closed path, the next one is
+    // due 0.9 s after the first sending. Until then the bytes are still on their way.
+    link.set(|f| f.a_to_b.tcp_closed = false);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(link.stream_in_flight(), "open again, but the retransmission has not come yet");
+    assert_eq!(at_b.read(&mut buf).unwrap(), 3);
+    let took = sent.elapsed();
+    assert!(took >= Duration::from_millis(880), "arrived with the second retransmission, after {took:?}");
+    assert!(settled(&link), "nothing is on its way after the retransmission");
+
+    // A connection that ends takes what it still held with it.
+    link.set(|f| f.a_to_b.tcp_closed = true);
+    from_a.write_all(b"three").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(link.stream_in_flight());
+    link.reset();
+    assert!(settled(&link), "what a reset connection held is lost, not on its way");
 }

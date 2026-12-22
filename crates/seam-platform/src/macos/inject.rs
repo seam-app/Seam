@@ -75,6 +75,8 @@ const DOUBLE_CLICK_MAX_DIST_PT: f64 = 4.0;
 const FALLBACK_DOUBLE_CLICK_SECS: f64 = 0.5;
 /// Maximum age of cached active display rectangles before refreshing.
 const DISPLAY_CACHE_TTL: Duration = Duration::from_millis(500);
+/// How long after an entry placement the focus trace reports cursor readings.
+const PLACEMENT_TRACE: Duration = Duration::from_secs(1);
 
 /// Wrapper around `CFRetained<CGEventSource>` serialized by `MacInject`'s internal `Mutex`.
 struct SendEventSource(CFRetained<CGEventSource>);
@@ -150,6 +152,11 @@ struct InjectState {
     source: Option<SendEventSource>,
     /// Current logical cursor estimate as `(display_id, local_x, local_y)`.
     cursor: Option<(u32, f64, f64)>,
+    /// When the cursor was last placed at an entry point.
+    placed_at: Option<Instant>,
+    /// Where the system had the cursor before that placement, and where it was placed
+    /// (global points). Entry placements only.
+    placed_from_to: Option<((f64, f64), (f64, f64))>,
     /// Last observed `ffi::local_pointer_gen()` so local Mac trackpad/mouse movement invalidates
     /// our cached cursor estimate without polling WindowServer during 1000 Hz remote injection.
     seen_local_gen: u64,
@@ -171,6 +178,8 @@ impl InjectState {
         Self {
             source,
             cursor: None,
+            placed_at: None,
+            placed_from_to: None,
             seen_local_gen: ffi::local_pointer_gen(),
             displays: Vec::new(),
             displays_refreshed: None,
@@ -202,6 +211,7 @@ impl InjectState {
     fn ensure_cursor(&mut self) -> (u32, f64, f64) {
         let cur_local_gen = ffi::local_pointer_gen();
         let local_moved = cur_local_gen != self.seen_local_gen;
+        let tracked = self.cursor;
         if local_moved {
             self.seen_local_gen = cur_local_gen;
             self.cursor = None;
@@ -223,7 +233,38 @@ impl InjectState {
             }
         }
         let (gx, gy) = query_os_cursor_global().unwrap_or((0.0, 0.0));
-        let local = global_to_display_local(gx, gy, &self.displays, CGMainDisplayID());
+        // A local move right after an entry placement: the system can still report the park
+        // point, because the placement is a posted event. The placed position stays.
+        let stale = match (tracked, self.placed_at, self.placed_from_to) {
+            (Some(_), Some(at), Some((before, placed))) if local_moved => {
+                super::logic::reading_predates_placement((gx, gy), before, placed, at.elapsed().as_millis() as u64)
+            }
+            _ => false,
+        };
+        let local = match tracked {
+            Some(tracked) if stale => tracked,
+            _ => global_to_display_local(gx, gy, &self.displays, CGMainDisplayID()),
+        };
+        if local_moved && crate::trace_focus_enabled() {
+            // Right after an entry placement this shows whether the system already has the
+            // cursor where it was placed, or still where it was parked.
+            if let Some(since) = self.placed_at.map(|at| at.elapsed()).filter(|d| *d < PLACEMENT_TRACE) {
+                tracing::info!(
+                    target: "seam_focus",
+                    tracked_display = tracked.map(|c| c.0),
+                    tracked_x = tracked.map(|c| c.1),
+                    tracked_y = tracked.map(|c| c.2),
+                    system_gx = gx,
+                    system_gy = gy,
+                    display_id = local.0,
+                    x = local.1,
+                    y = local.2,
+                    us_after_placement = since.as_micros() as u64,
+                    kept_placed = stale,
+                    "macos inject cursor read from the system after a local move"
+                );
+            }
+        }
         self.cursor = Some(local);
         local
     }
@@ -360,8 +401,13 @@ impl MacInject {
         CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaX, 0);
         CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaY, 0);
         CGEvent::set_flags(Some(&ev), flags);
+        let before = (!allow_fallback || crate::trace_focus_enabled()).then(query_os_cursor_global).flatten();
         stamp_and_post(&ev);
+        st.placed_at = Some(Instant::now());
+        st.placed_from_to = before.filter(|_| !allow_fallback).map(|before| (before, (gx, gy)));
         if crate::trace_focus_enabled() {
+            // `after` is read at once: it shows whether the system applied the move already.
+            let after = query_os_cursor_global();
             tracing::info!(
                 target: "seam_focus",
                 display_id,
@@ -369,6 +415,10 @@ impl MacInject {
                 y,
                 gx,
                 gy,
+                before_gx = before.map(|p| p.0),
+                before_gy = before.map(|p| p.1),
+                after_gx = after.map(|p| p.0),
+                after_gy = after.map(|p| p.1),
                 allow_fallback,
                 "macos inject place_absolute"
             );

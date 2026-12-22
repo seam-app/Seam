@@ -1205,6 +1205,97 @@ fn the_bench_catches_the_0_8_3_fast_crossing_bounce() {
     rig.stop();
 }
 
+/// A sharp move made with a Windows computer's own mouse, simulated: the sample that Windows
+/// computed before the park and delivered after it was recognised only when the hand had moved
+/// 128 units or less in it (0.8.0 to 0.8.6-beta.2). A slow move crosses. A fast one arrives
+/// with the distance from the border to the park point on top: the cursor is thrown across
+/// the other computer's screen. With today's rule the same gestures are part of
+/// `two_computers_every_gesture_with_every_device_and_driver`.
+#[test]
+fn the_bench_catches_a_sharp_windows_move_measured_before_the_park() {
+    let rig = Rig::start(&[MAC, WIN], true, Link::Clean);
+    rig.hosts[1].mock.set_old_stale_sample_rule(true);
+    let all = gestures();
+    let find = |name: &str| all.iter().find(|g| g.name == name).unwrap();
+
+    rig.play(1, Hand::Mouse125, find("slow drag"), 1, 0)
+        .expect("a slow move crossed with the old rule too");
+
+    let leap = rig
+        .play(1, Hand::Mouse125, find("fast flick"), 1, 0)
+        .expect_err("the old rule must fail the fast flick");
+    assert!(leap.contains("travel lost or invented"), "{leap}");
+    let (host, x, _) = rig.settle().unwrap();
+    assert_eq!(host, 0, "the cursor did cross");
+    let expected: f64 = leap
+        .split("expected (")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|x| x.parse().ok())
+        .expect("the expected place is in the message");
+    assert!(
+        expected - x > W / 4.0,
+        "thrown on across the screen by about the way to the park point: at {x}, expected {expected}"
+    );
+
+    // Today's rule, same rig, same gestures, with both mice. Not with the trackpad script:
+    // after a burst of 650 units its next report is some 500 smaller, and a leftover sample
+    // that differs from the report before it by more than half the way to the park point is
+    // still taken for fresh motion (the limit stated at `sample_from_before_move`).
+    rig.hosts[1].mock.set_old_stale_sample_rule(false);
+    for name in ["fast flick", "hardest flick", "far overshoot", "flick that ends right after the edge"] {
+        for hand in [Hand::Mouse125, Hand::Mouse1000] {
+            let gesture = find(name);
+            if let Err(what) = rig.play(1, hand, gesture, 1, 0) {
+                if !rig.raced.get() || rig.play(1, hand, gesture, 1, 0).is_err() {
+                    panic!("{hand:?} {name}: {what}");
+                }
+            }
+        }
+    }
+    rig.stop();
+}
+
+/// A system (or a device) that adds no warp displacement, and a mouse that goes across and
+/// at once sharply back: reports of +200, then of -450. Until 0.8.6-beta.2 the park filter went
+/// on waiting for the displacement for 400 ms and longer and took the first report back for
+/// "displacement plus hand": it went out turned round, and the cursor ended half a screen
+/// away on the other computer.
+///
+/// Known limit, not played here: the trackpad script. Its burst (450) is the crossing report
+/// and the report after it (75) is the first at the park point; a drop of more than half the
+/// way to the park cannot be told from a displacement, so on such a system the report goes
+/// out as 794 and the cursor ends 720 units too far (computer 1 at 218.5 instead of computer
+/// 0 at 938.5 in "fast there and back"). With the displacement the same reports are right.
+#[test]
+fn without_the_warp_displacement_a_sharp_move_back_is_not_turned_round() {
+    let plain_mac = OsPointerModel::MacOs { warp: MacWarp::NoJump, filter: MacFilter::Current };
+    let across = |dx: f64, ms: u64| Stroke { dx, dy: 0.0, ms };
+    let sharp = gesture(
+        "sharp there and back",
+        300.5,
+        450.5,
+        vec![across(600.0, 24), across(-900.0, 16), Pause(250), across(-100.0, 16)],
+    );
+    let all = gestures();
+    let back = all.iter().find(|g| g.name == "fast there and back").unwrap();
+    let mice = [Hand::Mouse125, Hand::Mouse1000];
+    let mut failures = Vec::new();
+    let rig = Rig::start(&[plain_mac, WIN], true, Link::Clean);
+    for hand in mice {
+        for gesture in [&sharp, back] {
+            let Err(what) = rig.play(0, hand, gesture, 0, 1) else { continue };
+            if rig.raced.get() && rig.play(0, hand, gesture, 0, 1).is_ok() {
+                continue;
+            }
+            failures.push(format!("{hand:?}, {}: {what}", gesture.name));
+        }
+    }
+    rig.run(Set::Fast, &[0], &mice, Ways::Away, &mut failures);
+    rig.stop();
+    report(failures);
+}
+
 /// The other suspects of the 0.8.3 report: a large remainder, the travel carried home, the
 /// numbering of the first samples and the entry guard. With a system that adds no warp
 /// displacement the 0.8.3 rule and today's engine cross at any speed, over any link, so none of

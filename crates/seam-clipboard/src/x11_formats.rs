@@ -2,6 +2,9 @@
 //! the choice between the formats an owner offers. Compiled and tested on every system.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::{marks, ClipboardContent};
 
 /// Selection targets Seam understands, by the names X clients use.
 pub mod target {
@@ -21,6 +24,69 @@ pub mod target {
     pub const KDE_CUT_SELECTION: &str = "application/x-kde-cutselection";
     /// What KeePassXC and KDE's own programs offer beside a password. Never content to read.
     pub const KDE_PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+}
+
+/// Every target Seam asks for or answers. The X11 backend has an atom for each.
+pub const KNOWN_TARGETS: [&str; 13] = [
+    target::TARGETS,
+    target::TIMESTAMP,
+    target::UTF8_STRING,
+    target::TEXT_PLAIN_UTF8,
+    target::TEXT_PLAIN,
+    target::STRING,
+    target::TEXT,
+    target::TEXT_HTML,
+    target::IMAGE_PNG,
+    target::URI_LIST,
+    target::GNOME_COPIED_FILES,
+    target::KDE_CUT_SELECTION,
+    target::KDE_PASSWORD_HINT,
+];
+
+/// One target Seam answers while it owns the clipboard: its name, the type of the answer, and
+/// the bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteTarget {
+    pub target: &'static str,
+    pub kind: &'static str,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// Everything Seam offers for `content`, in the order of its `TARGETS` answer. With `private`,
+/// the KDE hint that password managers offer beside a password is added: Klipper and the
+/// clipboard managers that follow it then do not keep the content. X11 has no mark that every
+/// desktop honours.
+pub fn write_targets(content: &ClipboardContent, private: bool) -> Vec<WriteTarget> {
+    let mut targets = Vec::new();
+    let mut add = |target: &'static str, kind: &'static str, bytes: &Arc<Vec<u8>>| {
+        targets.push(WriteTarget { target, kind, bytes: Arc::clone(bytes) });
+    };
+    let mut add_text = |text: &str| {
+        let bytes = Arc::new(text.as_bytes().to_vec());
+        add(target::UTF8_STRING, target::UTF8_STRING, &bytes);
+        add(target::TEXT_PLAIN_UTF8, target::TEXT_PLAIN_UTF8, &bytes);
+        add(target::TEXT_PLAIN, target::TEXT_PLAIN, &bytes);
+        add(target::TEXT, target::UTF8_STRING, &bytes);
+        add(target::STRING, target::STRING, &Arc::new(encode_latin1(text)));
+    };
+    match content {
+        ClipboardContent::Text { plain, html } => {
+            add_text(plain);
+            if let Some(html) = html {
+                add(target::TEXT_HTML, target::TEXT_HTML, &Arc::new(html.as_bytes().to_vec()));
+            }
+        }
+        ClipboardContent::Image { png } => add(target::IMAGE_PNG, target::IMAGE_PNG, &Arc::new(png.clone())),
+        ClipboardContent::Files { paths } => {
+            add_text(&String::from_utf8_lossy(&format_paths_as_text(paths)));
+            add(target::URI_LIST, target::URI_LIST, &Arc::new(format_uri_list(paths)));
+            add(target::GNOME_COPIED_FILES, target::GNOME_COPIED_FILES, &Arc::new(format_gnome_copied_files(paths)));
+        }
+    }
+    if private {
+        add(target::KDE_PASSWORD_HINT, target::KDE_PASSWORD_HINT, &Arc::new(marks::KDE_HINT_SECRET.to_vec()));
+    }
+    targets
 }
 
 /// What to fetch from a clipboard owner, decided from the list of targets it offers. The order is
@@ -303,6 +369,70 @@ mod tests {
         assert_eq!(decode_html(&big_endian), "<i>x</i>");
         assert_eq!(decode_html(&[0xEF, 0xBB, 0xBF, b'a', 0]), "a");
         assert_eq!(decode_html(b""), "");
+    }
+
+    fn offered(content: &ClipboardContent, private: bool) -> Vec<(&'static str, &'static str)> {
+        write_targets(content, private).into_iter().map(|t| (t.target, t.kind)).collect()
+    }
+
+    /// The lists the X11 backend answers with. No X server is involved.
+    #[test]
+    fn ordinary_content_is_offered_as_before_and_private_content_adds_only_the_kde_hint() {
+        let text = ClipboardContent::Text { plain: "caf\u{e9}".into(), html: Some("<b>x</b>".into()) };
+        let plain = ClipboardContent::Text { plain: "a".into(), html: None };
+        let image = ClipboardContent::Image { png: vec![1, 2, 3] };
+        let files = ClipboardContent::Files { paths: vec![PathBuf::from("/a/b c")] };
+        let text_targets = [
+            ("UTF8_STRING", "UTF8_STRING"),
+            ("text/plain;charset=utf-8", "text/plain;charset=utf-8"),
+            ("text/plain", "text/plain"),
+            ("TEXT", "UTF8_STRING"),
+            ("STRING", "STRING"),
+        ];
+        let mut with_html = text_targets.to_vec();
+        with_html.push(("text/html", "text/html"));
+        assert_eq!(offered(&text, false), with_html);
+        assert_eq!(offered(&plain, false), text_targets);
+        assert_eq!(offered(&image, false), [("image/png", "image/png")]);
+        let mut file_targets = text_targets.to_vec();
+        file_targets.extend([("text/uri-list", "text/uri-list"), ("x-special/gnome-copied-files", "x-special/gnome-copied-files")]);
+        assert_eq!(offered(&files, false), file_targets);
+
+        let hint = ("x-kde-passwordManagerHint", "x-kde-passwordManagerHint");
+        for content in [&text, &plain, &image, &files] {
+            let ordinary = write_targets(content, false);
+            let private = write_targets(content, true);
+            assert!(!ordinary.iter().any(|t| t.target == hint.0), "no mark on ordinary content");
+            assert_eq!(private[..ordinary.len()], ordinary[..], "the content is offered the same");
+            assert_eq!(private.len(), ordinary.len() + 1);
+            let mark = private.last().unwrap();
+            assert_eq!((mark.target, mark.kind), hint);
+            assert_eq!(mark.bytes.as_slice(), b"secret");
+            assert!(marks::kde_hint_is_secret(Some(mark.bytes.as_slice())), "Seam reads its own mark as private");
+            // The hint is never content to read.
+            let names: Vec<&str> = private.iter().map(|t| t.target).collect();
+            assert_eq!(plan_read(&names), plan_read(&names[..ordinary.len()]));
+        }
+
+        let utf8 = write_targets(&text, true);
+        assert_eq!(utf8[0].bytes.as_slice(), "caf\u{e9}".as_bytes());
+        assert_eq!(utf8[4].bytes.as_slice(), [b'c', b'a', b'f', 0xE9]);
+        assert!(Arc::ptr_eq(&utf8[0].bytes, &utf8[3].bytes), "one copy of the text for its four names");
+    }
+
+    #[test]
+    fn every_offered_target_has_a_known_name() {
+        let contents = [
+            ClipboardContent::Text { plain: "a".into(), html: Some("b".into()) },
+            ClipboardContent::Image { png: vec![0] },
+            ClipboardContent::Files { paths: vec![PathBuf::from("/a")] },
+        ];
+        for content in &contents {
+            for offer in write_targets(content, true) {
+                assert!(KNOWN_TARGETS.contains(&offer.target), "{}", offer.target);
+                assert!(KNOWN_TARGETS.contains(&offer.kind), "{}", offer.kind);
+            }
+        }
     }
 
     #[test]

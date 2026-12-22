@@ -10,6 +10,18 @@ notice in the app show, so it must be readable in fifteen seconds:
 - No Markdown beyond the bullets (no bold, code or links): the app shows this text as it is.
 - Everything else, with every number and caveat, goes under `### Details` in the same section.
 
+## 0.8.6-beta.3 (2026-12-22, protocol 8)
+- Fixed: a sharp move from a Windows computer's mouse could throw the pointer half a screen too far on the other computer.
+- Fixed: on a Mac, a sharp move to another computer and straight back could send the pointer the wrong way.
+- Fixed: turning off "Allow new computers" and removing a computer now take effect at once.
+- Fixed: a password copied from a password manager keeps its private mark on the other computer.
+
+These fixes were tested by machine only, not yet on real computers.
+Works with 0.8.0 and newer. Every computer should update to get all the fixes.
+
+### Details
+Only what is new since 0.8.6-beta.2. The full list for 0.8.6, with details, is in the next section.
+
 ## 0.8.6 (unreleased, protocol 8)
 - New: Seam for Linux (AppImage, .deb, .rpm). Experimental: tested by machine only, not yet on a real Linux desktop.
 - New: clipboard history. Get back any of the last 20 things you copied. Off until you turn it on in Settings.
@@ -24,10 +36,13 @@ Works with 0.8.0 to 0.8.5; computers can update one at a time. Each fix and Stay
 
 ### Details
 The summary above groups these, as they were written when each was added:
+- Fixed: turning off "Allow new computers" and removing a computer now take effect on the network at once. Before, they waited for the settings file to be saved: a computer could still join in that moment, and if the file could not be saved, joining stayed open or the removed computer stayed in while the app showed otherwise. If turning joining on cannot be saved, it stays off and the app says so.
 - New: "By meaning" in Settings → Input. Shortcuts from a Mac keyboard do on a PC what they do on the Mac, and the other way round (copy, paste, switching apps, moving by words). Off unless you choose it; set it on the computer you control.
 - New: Seam for Linux (64-bit Intel and AMD) as an AppImage, a .deb and an .rpm. Experimental: so far it was tested by machine only, never on a real Linux desktop. It is built for X11 sessions; in a Wayland session the other computers can control it, and it does not control them yet.
 - Better: when the Mac's Wi-Fi keeps dropping out for a moment (AirDrop, Handoff, AirPlay nearby), the pointer freezes about a third as often and no longer runs late by mistake.
 - Fixed: a fast move to another computer and straight back could lose part of the way on a slow connection.
+- Fixed: with a mouse on a Windows computer, a sharp move to another computer could throw the pointer half a screen too far, and a sharp move back could leave it in the middle of the Windows screen. Tested by machine only, not on a real mouse.
+- Fixed: with a Mac's mouse or trackpad, moving sharply to another computer and at once sharply back could send the pointer the other way, half a screen into the other computer. Tested by machine only; whether this is the jump seen on real computers is not confirmed yet.
 - Fixed: with three computers and "Combine devices" off, the cursor could arrive short on the third computer.
 - Fixed: with three computers, a lost connection between two of them could stop the pointer and keys between the other two.
 - Fixed: when the network stopped while a letter was down, it could keep repeating on the other computer for up to four seconds; and keys typed into a dead connection are no longer replayed later.
@@ -40,8 +55,9 @@ The summary above groups these, as they were written when each was added:
 - New: clipboard history. Turn it on in Settings, Clipboard, on each computer where you want it: a Clipboard tab then lists the last 20 texts and images that computer's clipboard held, its own and those from your other computers. Choose one to put it back, then paste. Ctrl+Alt+Shift+\ opens it. Kept in memory only, for up to 8 hours; what a password manager marks as private, and files, are never in it.
 - New: Show where the pointer arrives. A brief glow on the screen the pointer comes to, and a short note on the screen when a Seam shortcut can't work. Windows and Mac, off by default: Settings → Input, on each computer that should show it.
 - New: pointer speed, scroll speed and scroll direction for input from other computers, in Settings on each computer. Its own mouse is never changed, and with the defaults nothing changes.
+- Fixed: a password copied from a password manager arrived on the other computer without its "do not record" mark, so that computer's clipboard history could keep it. The mark now arrives with it.
 
-Compatibility in full: works with 0.8.0 to 0.8.5. The crossing fix needs the new version on both computers of a crossing, and the three-computer fix on all three; with an older one they behave as before. Jump keys work from an updated computer; Stay here needs the update on the computer it holds the pointer on. The clipboard history does not list what comes from a computer with an older version.
+Compatibility in full: works with 0.8.0 to 0.8.5. The crossing fix needs the new version on both computers of a crossing, and the three-computer fix on all three; with an older one they behave as before. Jump keys work from an updated computer; Stay here needs the update on the computer it holds the pointer on. The clipboard history does not list what comes from a computer with an older version. A password keeps its "do not record" mark only on a receiving computer with the new version.
 
 - **Speed and direction of other computers' mice (2026-12-17, simulated and type-checked only; no real mouse, wheel or touchpad
   has moved through it).** Settings → Input from other computers: pointer speed and scroll speed from 25 % to 300 %, "Reverse
@@ -75,8 +91,21 @@ Compatibility in full: works with 0.8.0 to 0.8.5. The crossing fix needs the new
   Space erases it. Not kept: files; content marked as private (on Windows `ExcludeClipboardContentFromMonitorProcessing`,
   `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory` = 0; on macOS the nspasteboard.org types; on Linux KDE's password
   hint); and everything from a computer with an older Seam, which cannot say whether it was marked. Marked content is still
-  shared between computers as before: only the history leaves it out. An item that is put back is shared like any new copy.
+  shared between computers as before, and arrives with its mark (next entry). An item that is put back is shared like any new copy.
   Seam does not paste for you. No protocol change.
+- **A private copy keeps its mark on the other computer (2026-12-20, simulated with mock clipboards; the three system writers
+  are type-checked and their format lists unit-tested; no real clipboard, password manager, Win+V or clipboard manager was
+  used).** What a password manager marks as "do not record" was shared with the other computers and written to their clipboards
+  without the mark, so the system's own history there could record it. The mark now travels with the item, as the name of the
+  transfer ("Private text"), which older versions only show: no protocol change, and a computer on 0.8.5 or 0.8.6-beta.2
+  receives the item as before, without the mark. A receiving computer with this version writes it with its own system's marks.
+  Windows: `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory` = 0 and
+  `CanUploadToCloudClipboard` = 0, which keep it out of Win+V and the cloud clipboard. macOS: `org.nspasteboard.ConcealedType`,
+  which clipboard managers honour. Linux (X11): KDE's password hint, which Klipper and the managers that follow it honour;
+  X11 has no mark that every desktop honours, so other clipboard managers there still record it. This works whether or not the
+  clipboard history is on. When the same text is copied again from a password manager after it was already shared, it is
+  shared again with the mark; what the other system recorded in between stays recorded. Content from a computer with 0.8.5 or
+  older says nothing about a mark and is written as before. Files carry no mark.
 - **Show where the pointer arrives (2026-12-17, simulated; on Windows one glow was shown on a real screen for under a second; the
   Mac part is type-checked only).** After a crossing the edge the pointer came through glows softly; after a jump a thin ring stands around
   the pointer. It fades by itself in 0.7 seconds. A jump key that cannot work says why on the screen of the computer with the

@@ -28,17 +28,34 @@ const MAX_PENDING_MARKS: usize = 64;
 
 /// What the sending computer says about inline content.
 ///
-/// The receiving computer cannot see the marks of a password manager: they are not part of what
-/// is synced. The sender therefore names the transfer. The name is a free text of the encrypted
-/// bulk header that every version sends and that no version acts on, so nothing changes on the
-/// wire. An older Seam uses the plain names and cannot say that it looked for a mark.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The receiving computer cannot see the marks of a password manager: they are not part of the
+/// content. The sender therefore names the transfer. The name is a free text of the encrypted
+/// bulk header that every version sends and that versions before 0.8.6 do not act on, so nothing
+/// changes on the wire. An older Seam uses the plain names and cannot say that it looked for a
+/// mark.
+///
+/// The receiver acts on it twice: private content is written with the system's own private marks
+/// (`ClipboardBackend::write_marked`), and only ordinary content may be listed in the history.
+///
+/// Ordered by how careful the receiver has to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CopyMark {
     /// The sender looked and found no mark.
     Ordinary,
-    Private,
-    /// From a version that does not look. Not kept.
+    /// From a version that does not look, or content of which this computer cannot say. Written
+    /// like ordinary content, as it always was, and not kept in the history.
     Unknown,
+    Private,
+}
+
+/// What is known about received content when it is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReceivedMark {
+    /// What the sending computer said. Known whether or not the history is on.
+    pub(super) said: CopyMark,
+    /// The history may list it: the sender said "ordinary" while the history was on, and the
+    /// history was not wiped since.
+    pub(super) listable: bool,
 }
 
 const TEXT: &str = "Text";
@@ -50,12 +67,14 @@ const PRIVATE_IMAGE: &str = "Private image.png";
 
 impl CopyMark {
     /// The name for the bulk header. `None` for files, which keep their own.
-    pub(super) fn transfer_name(content: &ClipboardContent, private: bool) -> Option<&'static str> {
-        match (content, private) {
-            (ClipboardContent::Text { .. }, false) => Some(ORDINARY_TEXT),
-            (ClipboardContent::Text { .. }, true) => Some(PRIVATE_TEXT),
-            (ClipboardContent::Image { .. }, false) => Some(ORDINARY_IMAGE),
-            (ClipboardContent::Image { .. }, true) => Some(PRIVATE_IMAGE),
+    pub(super) fn transfer_name(content: &ClipboardContent, mark: CopyMark) -> Option<&'static str> {
+        match (content, mark) {
+            (ClipboardContent::Text { .. }, Self::Ordinary) => Some(ORDINARY_TEXT),
+            (ClipboardContent::Text { .. }, Self::Private) => Some(PRIVATE_TEXT),
+            (ClipboardContent::Text { .. }, Self::Unknown) => Some(TEXT),
+            (ClipboardContent::Image { .. }, Self::Ordinary) => Some(ORDINARY_IMAGE),
+            (ClipboardContent::Image { .. }, Self::Private) => Some(PRIVATE_IMAGE),
+            (ClipboardContent::Image { .. }, Self::Unknown) => Some(IMAGE),
             (ClipboardContent::Files { .. }, _) => None,
         }
     }
@@ -91,12 +110,16 @@ struct Inner {
     epoch: u64,
     worker_running: bool,
     stop: bool,
-    marks: VecDeque<(HostId, u64, CopyMark)>,
-    /// Received content that must not be listed and that is on the clipboard now, as a hash. The
-    /// system holds it without any mark, and may announce it again at any time. This is the one
-    /// thing remembered while the history is off, and it survives a wipe: otherwise switching
-    /// the history on at such a moment could list a password.
-    unlisted: Option<HistoryKey>,
+    /// The marks of transfers under way: who sends, the transfer, what the sender said, and the
+    /// `epoch` when it was said if the history was on then. Kept whether or not the history is
+    /// on, and across a wipe: the write of the content needs the mark.
+    marks: VecDeque<(HostId, u64, CopyMark, Option<u64>)>,
+    /// Received content that must not be listed and that is on the clipboard now, as a hash, with
+    /// what its sender said. Where the system has no private mark, or the sender could not say,
+    /// the system holds it without any mark, and may announce it again at any time. This is the
+    /// one thing remembered while the history is off, and it survives a wipe: otherwise
+    /// switching the history on at such a moment could list a password.
+    unlisted: Option<(HistoryKey, CopyMark)>,
 }
 
 struct Shared {
@@ -141,8 +164,8 @@ impl HistoryKeeper {
         let enabled = inner.wanted && inner.in_space;
         let switched = inner.store.set_enabled(enabled);
         if switched {
+            // Marks announced before this are no longer listable; they stay for the write.
             inner.epoch += 1;
-            inner.marks.clear();
             // The worker of a disabled history ends by itself.
             self.shared.wake.notify_all();
         }
@@ -170,7 +193,7 @@ impl HistoryKeeper {
             return;
         };
         let recorded = self.with_ticket(ticket, |inner| {
-            if inner.unlisted == Some(candidate.key()) {
+            if inner.unlisted.is_some_and(|(key, _)| key == candidate.key()) {
                 inner.store.saw(candidate.key());
                 return Recorded::Refused;
             }
@@ -194,19 +217,25 @@ impl HistoryKeeper {
         }
     }
 
-    /// Whether `content` is already known to be unlisted or refused (e.g. a secret received
-    /// earlier and now sitting unmarked on this clipboard), so it must never be re-published as
-    /// ordinary to other computers.
-    pub(super) fn must_stay_private(&self, content: &ClipboardContent) -> bool {
+    /// What is already known about `content` that this computer's clipboard holds without a mark:
+    /// `Private` for a secret refused or received earlier, so it is never published as ordinary
+    /// to other computers; `Unknown` for what an older Seam sent and is still there.
+    pub(super) fn known_mark(&self, content: &ClipboardContent) -> CopyMark {
         {
             let inner = self.shared.lock();
             if inner.unlisted.is_none() && !inner.store.has_refused() {
-                return false;
+                return CopyMark::Ordinary;
             }
         }
-        let Some(key) = HistoryKey::of(content) else { return false };
+        let Some(key) = HistoryKey::of(content) else { return CopyMark::Ordinary };
         let inner = self.shared.lock();
-        inner.unlisted == Some(key) || inner.store.is_refused(key)
+        if inner.store.is_refused(key) {
+            return CopyMark::Private;
+        }
+        match inner.unlisted {
+            Some((unlisted, said)) if unlisted == key => said,
+            _ => CopyMark::Ordinary,
+        }
     }
 
     /// The clipboard holds files, or nothing the history could keep.
@@ -219,39 +248,56 @@ impl HistoryKeeper {
     /// A transfer begins; its content arrives later, without the header.
     pub(super) fn announce(&self, from: HostId, transfer_id: u64, mark: CopyMark) {
         let mut inner = self.shared.lock();
-        if !inner.store.enabled() {
-            return;
-        }
-        inner.marks.retain(|(host, id, _)| (*host, *id) != (from, transfer_id));
-        inner.marks.push_back((from, transfer_id, mark));
+        let epoch = inner.store.enabled().then_some(inner.epoch);
+        inner.marks.retain(|(host, id, ..)| (*host, *id) != (from, transfer_id));
+        inner.marks.push_back((from, transfer_id, mark, epoch));
         if inner.marks.len() > MAX_PENDING_MARKS {
             inner.marks.pop_front();
         }
     }
 
     /// The mark of a transfer, once. Unknown when nothing was announced.
-    pub(super) fn take_mark(&self, from: HostId, transfer_id: u64) -> CopyMark {
+    pub(super) fn take_mark(&self, from: HostId, transfer_id: u64) -> ReceivedMark {
         let mut inner = self.shared.lock();
-        let found = inner.marks.iter().position(|(host, id, _)| (*host, *id) == (from, transfer_id));
-        found.and_then(|at| inner.marks.remove(at)).map_or(CopyMark::Unknown, |(_, _, mark)| mark)
+        let found = inner.marks.iter().position(|(host, id, ..)| (*host, *id) == (from, transfer_id));
+        let Some((_, _, said, epoch)) = found.and_then(|at| inner.marks.remove(at)) else {
+            return ReceivedMark { said: CopyMark::Unknown, listable: false };
+        };
+        let listable = said == CopyMark::Ordinary && inner.store.enabled() && epoch == Some(inner.epoch);
+        ReceivedMark { said, listable }
     }
 
     /// Received content is about to be written. What must not be listed is noted before that, so
     /// nothing that follows from the write can list it.
-    pub(super) fn before_remote_write(&self, mark: CopyMark, content: &ClipboardContent) {
-        if mark == CopyMark::Ordinary {
+    pub(super) fn before_remote_write(&self, mark: ReceivedMark, content: &ClipboardContent) {
+        if mark.listable {
             return;
         }
         let key = HistoryKey::of(content);
         let mut inner = self.shared.lock();
-        inner.unlisted = key;
+        inner.unlisted = key.map(|key| (key, mark.said));
         let Some(key) = key else { return };
         let mut removed = false;
-        if mark == CopyMark::Private {
+        if mark.said == CopyMark::Private {
             removed = inner.store.refuse(key);
         } else {
             inner.store.saw(key);
         }
+        drop(inner);
+        if removed {
+            self.shared.changed();
+        }
+    }
+
+    /// Private content arrived that is not written, because this clipboard has moved on. The
+    /// same content may be in the list from an earlier, unmarked copy: it leaves it.
+    pub(super) fn refuse_received(&self, content: &ClipboardContent) {
+        let Some(key) = HistoryKey::of(content) else { return };
+        let mut inner = self.shared.lock();
+        // Not `refuse`: that would also say that the clipboard holds it now.
+        let last_seen = inner.store.last_seen();
+        let removed = inner.store.refuse(key);
+        inner.store.set_last_seen(last_seen);
         drop(inner);
         if removed {
             self.shared.changed();
@@ -352,7 +398,7 @@ impl ClipboardManager {
             return Err(anyhow!("The clipboard is busy. Try again."));
         }
         self.history.shared.lock().unlisted = None;
-        self.publish_local(content, None, false, true);
+        self.publish_local(content, None, CopyMark::Ordinary, true);
         Ok(())
     }
 

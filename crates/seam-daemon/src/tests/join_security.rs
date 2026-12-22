@@ -372,3 +372,172 @@ fn the_new_code_advice_can_be_dismissed() {
     owner.shutdown();
     cleanup(&[dir]);
 }
+
+/// A save that fails, as with a full disk or a file held by another program.
+fn failing_save() -> Option<Box<dyn FnMut() -> anyhow::Result<()> + Send>> {
+    Some(Box::new(|| Err(anyhow::anyhow!("the disk is full"))))
+}
+
+/// A save whose first write waits until the test lets it go: `(hook, entered, release)`.
+#[allow(clippy::type_complexity)]
+fn slow_save() -> (
+    Option<Box<dyn FnMut() -> anyhow::Result<()> + Send>>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let mut first = true;
+    let hook = Box::new(move || {
+        if std::mem::take(&mut first) {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(20));
+        }
+        Ok(())
+    });
+    (Some(hook), entered_rx, release_tx)
+}
+
+/// Closing takes effect on the network at once: while the save is still running, no computer
+/// gets in behind an app that already shows joining as closed.
+#[test]
+fn joining_is_closed_on_the_network_while_the_save_is_slow() {
+    let dirs = [temp_config_dir("slowclose-owner"), temp_config_dir("slowclose-joiner")];
+    let owner = start(&dirs[0], 9_381, "Owner", |_| {});
+    let joiner = start(&dirs[1], 9_382, "Joiner", |_| {});
+    let code = owner.create_space("Desk", None).unwrap();
+    let addr = owner.listen_addr().unwrap();
+
+    let (hook, entered, release) = slow_save();
+    owner.test_set_save_hook(hook);
+    std::thread::scope(|s| {
+        let closing = s.spawn(|| owner.set_allow_joins(false));
+        entered.recv_timeout(WAIT).expect("the save started");
+        assert!(wait_until(WAIT, || !owner.snapshot().space.unwrap().allow_joins));
+        let joined = joiner.join_space_at(&code, None, &[addr]);
+        release.send(()).unwrap();
+        assert_eq!(joined.unwrap_err(), JoinError::JoinsClosed);
+        closing.join().unwrap().unwrap();
+    });
+    owner.test_set_save_hook(None);
+
+    joiner.shutdown();
+    owner.shutdown();
+    cleanup(&dirs);
+}
+
+/// A failed save is reported, and joining is closed all the same: what the app shows is what
+/// the network does.
+#[test]
+fn joining_is_closed_on_the_network_when_the_save_fails() {
+    let dirs = [temp_config_dir("failclose-owner"), temp_config_dir("failclose-joiner")];
+    let owner = start(&dirs[0], 9_391, "Owner", |_| {});
+    let joiner = start(&dirs[1], 9_392, "Joiner", |_| {});
+    let code = owner.create_space("Desk", None).unwrap();
+    let addr = owner.listen_addr().unwrap();
+
+    owner.test_set_save_hook(failing_save());
+    assert!(owner.set_allow_joins(false).is_err(), "the failed save must be reported");
+    assert!(!owner.snapshot().space.unwrap().allow_joins);
+    let err = joiner.join_space_at(&code, None, &[addr]).unwrap_err();
+    assert_eq!(err, JoinError::JoinsClosed);
+    owner.test_set_save_hook(None);
+
+    joiner.shutdown();
+    owner.shutdown();
+    cleanup(&dirs);
+}
+
+/// Joining that could not be saved is not opened: the error is reported, the app goes on
+/// showing it closed, the network stays closed and the list of removed computers is kept.
+#[test]
+fn joining_that_could_not_be_saved_is_not_opened() {
+    let dirs = [temp_config_dir("failopen-owner"), temp_config_dir("failopen-joiner")];
+    let owner = start(&dirs[0], 9_401, "Owner", |o| o.auto_close_joins = true);
+    let joiner = start(&dirs[1], 9_402, "Joiner", |_| {});
+    let code = owner.create_space("Desk", None).unwrap();
+    let addr = owner.listen_addr().unwrap();
+    owner.set_allow_joins(false).unwrap();
+    let before = owner.snapshot();
+
+    owner.test_set_save_hook(failing_save());
+    assert!(owner.set_allow_joins(true).is_err(), "the failed save must be reported");
+    let after = owner.snapshot();
+    assert!(!after.space.as_ref().unwrap().allow_joins, "shown as open, though it is not");
+    assert_eq!(after.joins_auto_closed, before.joins_auto_closed);
+    assert_eq!(after.joins_closed_by_removal, before.joins_closed_by_removal);
+    let err = joiner.join_space_at(&code, None, &[addr]).unwrap_err();
+    assert_eq!(err, JoinError::JoinsClosed);
+    owner.test_set_save_hook(None);
+
+    owner.set_allow_joins(true).unwrap();
+    joiner.join_space_at(&code, None, &[addr]).unwrap();
+    assert!(wait_until(WAIT, || online(&owner, 9_402)));
+
+    joiner.shutdown();
+    owner.shutdown();
+    cleanup(&dirs);
+}
+
+/// Opening and closing at the same moment: the one that changed the state last is also the
+/// last to reach the network. A slow save of the opening must not open the network after the
+/// closing has closed it.
+#[test]
+fn a_close_right_after_a_slow_open_leaves_the_network_closed() {
+    let dirs = [temp_config_dir("order-owner"), temp_config_dir("order-joiner")];
+    let owner = start(&dirs[0], 9_411, "Owner", |_| {});
+    let joiner = start(&dirs[1], 9_412, "Joiner", |_| {});
+    let code = owner.create_space("Desk", None).unwrap();
+    let addr = owner.listen_addr().unwrap();
+    owner.set_allow_joins(false).unwrap();
+
+    let (hook, entered, release) = slow_save();
+    owner.test_set_save_hook(hook);
+    std::thread::scope(|s| {
+        let opening = s.spawn(|| owner.set_allow_joins(true));
+        entered.recv_timeout(WAIT).expect("the save of the opening started");
+        let closing = s.spawn(|| owner.set_allow_joins(false));
+        std::thread::sleep(Duration::from_millis(300));
+        release.send(()).unwrap();
+        opening.join().unwrap().unwrap();
+        closing.join().unwrap().unwrap();
+    });
+    owner.test_set_save_hook(None);
+
+    assert!(!owner.snapshot().space.unwrap().allow_joins);
+    let err = joiner.join_space_at(&code, None, &[addr]).unwrap_err();
+    assert_eq!(err, JoinError::JoinsClosed);
+
+    joiner.shutdown();
+    owner.shutdown();
+    cleanup(&dirs);
+}
+
+/// A removal takes effect on the network whatever happens to the disk: the removed computer
+/// is put out and its old code opens nothing, also when the save fails.
+#[test]
+fn a_removed_computer_is_put_out_when_the_save_fails() {
+    let dirs = [temp_config_dir("failremove-owner"), temp_config_dir("failremove-removed")];
+    let owner = start(&dirs[0], 9_421, "Owner", |_| {});
+    let removed = start(&dirs[1], 9_422, "Removed", |_| {});
+    let old_code = owner.create_space("Desk", None).unwrap();
+    let addr = owner.listen_addr().unwrap();
+    removed.join_space_at(&old_code, None, &[addr]).unwrap();
+    assert!(wait_until(WAIT, || online(&owner, 9_422)));
+
+    owner.test_set_save_hook(failing_save());
+    assert!(
+        owner.remove_member(Uuid::from_u128(9_422)).is_err(),
+        "the failed save must be reported"
+    );
+    owner.test_set_save_hook(None);
+    assert_eq!(owner.snapshot().space.unwrap().members.len(), 1);
+    assert!(wait_until(WAIT, || removed.snapshot().space.is_none()), "still in the Space");
+    assert!(!owner.advertises_join_code(&old_code));
+    assert!(removed.join_space_at(&old_code, None, &[addr]).is_err());
+    assert_eq!(owner.snapshot().space.unwrap().members.len(), 1);
+
+    removed.shutdown();
+    owner.shutdown();
+    cleanup(&dirs);
+}

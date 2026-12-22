@@ -379,6 +379,8 @@ static PARK_WARP: std::sync::Mutex<ParkWarpFilter> = std::sync::Mutex::new(ParkW
 /// Time of the last park warp, for suppressing premature drift detection while WindowServer
 /// settles.
 static LAST_WARP_MS: AtomicU64 = AtomicU64::new(0);
+/// When the last grab ended, for [`ms_since_ungrab`]. Zero before the first one.
+static LAST_UNGRAB_MS: AtomicU64 = AtomicU64::new(0);
 /// Monotonic process baseline + last drift re-assertion timestamp (ms) for tap-callback throttling.
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_DRIFT_REASSERT_MS: AtomicU64 = AtomicU64::new(0);
@@ -521,24 +523,45 @@ pub fn filter_grabbed_move(
         filter.note_hand(hx, hy, at_ms);
     }
     let owed = filter.pending_jump();
+    let park = filter.pending_park();
+    let (hint_x, hint_y) = filter.hand_hint(now_ms);
     let verdict = filter.on_grabbed_move((loc_x, loc_y), dx, dy, now_ms);
     drop(filter);
-    if let (Some((jump_x, jump_y)), true) = (owed, crate::trace_focus_enabled()) {
+    let ms_after_park = now_ms.saturating_sub(LAST_WARP_MS.load(Ordering::Acquire));
+    // Every move of the moments after a park, also when nothing is owed any more: a
+    // displacement that comes late, in two reports or away from the park point shows here.
+    if crate::trace_focus_enabled() && (owed.is_some() || ms_after_park <= crate::warp::WARP_SETTLE_MS) {
         let (hand_dx, hand_dy) = verdict.delta().unwrap_or((0.0, 0.0));
+        // Everything the filter decided from, so that one line shows why.
         tracing::info!(
             target: "seam_focus",
             dx,
             dy,
-            jump_x,
-            jump_y,
+            jump_x = owed.map(|j| j.0),
+            jump_y = owed.map(|j| j.1),
             hand_dx,
             hand_dy,
+            loc_x,
+            loc_y,
+            park_x = park.map(|p| p.0),
+            park_y = park.map(|p| p.1),
+            hint_x,
+            hint_y,
             corrected = !matches!(verdict, GrabbedMove::Hand { .. }),
-            ms_after_park = now_ms.saturating_sub(LAST_WARP_MS.load(Ordering::Acquire)),
+            ms_after_park,
             "macos capture move after park"
         );
     }
     verdict.delta()
+}
+
+/// Milliseconds since the last grab ended, while that is less than `within_ms`. For the focus
+/// trace: the pointer events of the moments after the cursor came home.
+#[inline]
+pub fn ms_since_ungrab(within_ms: u64) -> Option<u64> {
+    let at = LAST_UNGRAB_MS.load(Ordering::Acquire);
+    let since = monotonic_ms().saturating_sub(at);
+    (at != 0 && since < within_ms).then_some(since)
 }
 
 /// The clock [`filter_grabbed_move`] reads, for stamping the hand's last movement.
@@ -746,6 +769,7 @@ pub fn force_ungrab_os() -> bool {
     {
         PARK_VALID.store(false, Ordering::Release);
         LAST_WARP_MS.store(0, Ordering::Release);
+        LAST_UNGRAB_MS.store(monotonic_ms(), Ordering::Release);
         drain_ungrab_os();
         return true;
     }

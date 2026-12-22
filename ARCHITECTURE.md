@@ -117,9 +117,18 @@ real cursor must respect that ordering.
 **The park warp and the next report.** A park is a warp, and the first device report after a warp can carry the warp's displacement on
 top of the hand's motion. On macOS `seam_platform::warp::ParkWarpFilter` remembers the displacement at warp time and subtracts it from
 the first report that contains it; it tells "displacement plus hand" from "hand only" by the hand's motion just before the grab, so it
-works at any speed and also when the system adds nothing. Behind it the focus session has one more check
+works at any speed and also when the system adds nothing. Only the first report located at the park point is asked: reports located
+elsewhere were made before the warp and leave the displacement owed, and once one at the park point was the hand's own, nothing is
+owed any more. Behind it the focus session has one more check
 (`FocusSession::without_reverse_lunge`): the first report after this computer's own device took the cursor across a border may not go
-back towards that border by 120 units or more and further than the crossing move reached beyond it.
+back towards that border by 120 units or more and further than the crossing move reached beyond it. A focus change in between ends the check.
+On the way in, `MacInject` places the cursor with a posted event. A device report of the Mac right after it makes the injector read
+the cursor from the system; a reading within 30 ms that still shows the place from before the placement is not believed
+(`macos::logic::reading_predates_placement`).
+On Windows the park is a `SetCursorPos`, and the trouble is the other way round: a sample that Windows computed before the park
+(or, after a release, before the entry placement) arrives measured from the old place. `HookState` drops it; whether the first
+sample after the cursor was moved is such a leftover is decided by `seam_platform::warp::sample_from_before_move`, from the hand's
+previous report, at any speed. A move another program injected, or one without motion, does not count as that first sample.
 
 **Crossing bench.** `crates/seam-daemon/src/tests/crossing_bench.rs` drives real engines with scripted hands through mock hosts that
 park, warp and drop samples like macOS and Windows do (`mock::OsPointerModel`), over clean, delayed and bursty links
@@ -296,13 +305,25 @@ The data moves when the other side pastes. Selections up to 32 MiB may be prefet
 - A local file copy that cannot be offered (over the limit, too many files, unreadable) raises one `EngineEvent::Error` per copy; the message never names files.
 - Content fingerprints and delivered IDs prevent echo loops. Do not weaken them.
 
+**Private marks.** A password manager marks what it copies so that nothing records it. `ClipboardBackend::read_marked` returns
+the content and that mark; the names are in `seam-clipboard/src/marks.rs`. The mark is not part of the content, so the sender puts
+it into the free-text `summary_name` of the bulk header: "Copied text" or "Private text" ("Copied image.png", "Private image.png").
+A plain "Text" or "Image.png" is what 0.8.5 and older send and means "unknown". The header is the same bytes as before, and a
+version that does not know the names only shows them. The receiver remembers the name of each transfer under way
+(`HistoryKeeper::announce`, whether or not its history is on) and writes private content with `ClipboardBackend::write_marked`,
+which sets that system's own marks: on Windows `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`,
+`CanIncludeInClipboardHistory` = 0 and `CanUploadToCloudClipboard` = 0, set before the content; on macOS
+`org.nspasteboard.ConcealedType` on the same pasteboard item; on X11 the target `x-kde-passwordManagerHint` with the value
+`secret`, which Klipper and the managers that follow it honour (X11 has no mark that every desktop honours). "Unknown" is written
+without marks, as always. A mark that is found after the copy was delivered clears that peer's delivered ID, so the copy goes
+there again with the mark. Files carry no mark.
+
 **Clipboard history (off by default, per computer, memory only).** `ClipboardHistory` is a pure store with all the rules: 20 items,
 64 MiB together, 16 MiB each, 8 hours, no duplicates, refused secrets as hashes. `HistoryKeeper` feeds it under its own lock, which
 is never held together with the clipboard state, the system clipboard or the network, and which input threads never take. A ticket
-taken before the clipboard is read is void after a wipe. `ClipboardBackend::read_marked` returns the content and whether the
-program that copied it marked it as private. A receiver cannot see that mark, so the sender puts it into the free-text
-`summary_name` of the bulk header ("Copied text" or "Private text"); a name from an older version means "unknown" and is not kept.
-The sync itself ignores the mark. Putting an item back goes through `publish_local` like a copy; `write_order` keeps it and
+taken before the clipboard is read is void after a wipe. Content with a private mark (previous paragraph) is never kept, on the
+computer where it was copied or on one that receives it; a name from an older version means "unknown" and is not kept either.
+Putting an item back goes through `publish_local` like a copy; `write_order` keeps it and
 received content from overtaking each other. The list is not part of `Snapshot`: the UI asks for it (`clipboard_history`) while its tab is
 shown, after the content-free event `clipboard-history`. The hotkey opens the list on the computer with the cursor, through a
 `Motion` note like those of "Stay here" (`cum_dx` 20 and 21).

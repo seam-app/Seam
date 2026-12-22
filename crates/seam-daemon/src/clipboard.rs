@@ -3,7 +3,7 @@
 
 mod file_offer;
 mod history;
-use history::{CopyMark, HistoryKeeper};
+use history::{CopyMark, HistoryKeeper, ReceivedMark};
 use file_offer::{outbound_ui, LocalFiles, PartialOffer, RemoteFiles, PREFETCH_BYTES};
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -429,8 +429,9 @@ struct ClipboardState {
     peers: HashSet<HostId>,
     waiting: HashMap<HostId, u64>,
     local_content: Option<(u64, ContentId, Arc<ClipboardContent>)>,
-    /// `local_content` carries the mark of a password manager.
-    local_private: bool,
+    /// What the other computers are told about `local_content`: private when it carries the mark
+    /// of a password manager.
+    local_mark: CopyMark,
     /// Fingerprints (wire + committed local) of the most recently applied remote clipboard write,
     /// suppressing OS echo notifications even when the OS bumps sequence/changeCount.
     suppressed_content_ids: HashSet<ContentId>,
@@ -573,7 +574,7 @@ impl ClipboardManager {
                 waiting: HashMap::new(),
                 peers: HashSet::new(),
                 local_content: None,
-                local_private: false,
+                local_mark: CopyMark::Ordinary,
                 suppressed_content_ids: HashSet::new(),
                 last_local_content_id: None,
                 rejected_file_paths: None,
@@ -1187,7 +1188,7 @@ impl ClipboardManager {
             let Some((_, _, content)) = st.local_content.clone() else {
                 return;
             };
-            let private = st.local_private;
+            let mark = st.local_mark;
             let track_in_ui = match &*content {
                 ClipboardContent::Files { .. } => true,
                 ClipboardContent::Image { png } => png.len() as u64 >= TRACKED_INLINE_IMAGE_MIN_BYTES,
@@ -1220,7 +1221,7 @@ impl ClipboardManager {
                     offer,
                     content_id,
                     content,
-                    private,
+                    mark,
                     files,
                     transfer_id,
                     ui_id,
@@ -1231,9 +1232,10 @@ impl ClipboardManager {
             )
         };
 
-        let (bulk, mut offer, content_id, content, private, files, transfer_id, ui_id, track_in_ui, cancel) =
+        let (bulk, mut offer, content_id, content, mark, files, transfer_id, ui_id, track_in_ui, cancel) =
             push_job;
-        if let Some(name) = CopyMark::transfer_name(&content, private) {
+        // The mark travels as the name of the transfer.
+        if let Some(name) = CopyMark::transfer_name(&content, mark) {
             offer.summary_name = name.to_string();
         }
         let transfers = Arc::clone(&self.transfers);
@@ -1275,7 +1277,14 @@ impl ClipboardManager {
                 }
                 match if cancel.is_cancelled() { PushOutcome::Cancelled } else { outcome } {
                     PushOutcome::Ok => {
-                        st.peer_delivered.insert(new_focus_host, content_id);
+                        // A private mark that was found after this transfer began has not
+                        // reached the peer: the content goes there again, with it.
+                        let marked_since = mark != CopyMark::Private
+                            && st.local_mark == CopyMark::Private
+                            && st.local_content.as_ref().is_some_and(|(_, cid, _)| *cid == content_id);
+                        if !marked_since {
+                            st.peer_delivered.insert(new_focus_host, content_id);
+                        }
                         st.peer_failures.remove(&(new_focus_host, content_id));
                         TransferState::Done
                     }
@@ -1506,8 +1515,8 @@ impl ClipboardManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .rejected_file_paths = None;
-        let send_private = private || self.history.must_stay_private(&content);
-        let echo = self.publish_local(Arc::clone(&content), files, send_private, false);
+        let mark = if private { CopyMark::Private } else { self.history.known_mark(&content) };
+        let echo = self.publish_local(Arc::clone(&content), files, mark, false);
         if let (Some(ticket), false) = (ticket, private || echo) {
             self.history.record(ticket, &content, HistorySource::ThisComputer);
         }
@@ -1528,7 +1537,7 @@ impl ClipboardManager {
         &self,
         content: Arc<ClipboardContent>,
         mut files: Option<LocalFiles>,
-        private: bool,
+        mark: CopyMark,
         put_back: bool,
     ) -> bool {
         let Some((kind, summary_name, total_bytes, file_count, content_id)) =
@@ -1564,8 +1573,14 @@ impl ClipboardManager {
                     summary = %summary_name,
                     "suppressing duplicate local clipboard change with unchanged content id"
                 );
-                // Copied again from a password manager: what is still to be sent is private.
-                st.local_private |= private;
+                // Copied again from a password manager: what is still to be sent is private, and
+                // a computer that has it without the mark gets it again, with the mark.
+                if mark > st.local_mark {
+                    st.local_mark = mark;
+                    if mark == CopyMark::Private {
+                        st.peer_delivered.retain(|_, delivered| *delivered != content_id);
+                    }
+                }
                 if put_back {
                     st.peer_delivered.clear();
                 }
@@ -1615,7 +1630,7 @@ impl ClipboardManager {
                 st.local_files = Some(files.clone());
             }
             st.local_content = Some((seq, content_id, content));
-            st.local_private = private;
+            st.local_mark = mark;
             st.last_applied_seq = st.last_applied_seq.max(seq);
             self.has_pending_local_offer.store(true, Ordering::Release);
             let rt = st.bulk.as_ref().map(|b| b.runtime_handle().clone());
@@ -2069,7 +2084,7 @@ impl DaemonBulkHandler {
         seq: u64,
         content_id: ContentId,
         content: ClipboardContent,
-        mark: CopyMark,
+        mark: ReceivedMark,
     ) {
         if seq == 0 || seq >= MAX_WIRE_SEQ {
             return;
@@ -2098,14 +2113,19 @@ impl DaemonBulkHandler {
                 false
             }
         };
+        let private = mark.said == CopyMark::Private;
         if should_apply {
             self.history.before_remote_write(mark, &content);
-            if let Err(err) = self.backend.write(&content) {
+            // What was copied with a private mark is written with this system's private marks,
+            // so its own history and clipboard managers leave it out as the sender's did.
+            if let Err(err) = self.backend.write_marked(&content, private) {
                 tracing::warn!(error = %err, "failed to write received clipboard content to OS");
-            } else if let (Some(ticket), CopyMark::Ordinary) = (ticket, mark) {
+            } else if let (Some(ticket), true) = (ticket, mark.listable) {
                 let source = HistorySource::Computer(from.to_string());
                 self.history.record(ticket, &Arc::new(content), source);
             }
+        } else if private {
+            self.history.refuse_received(&content);
         }
     }
 }

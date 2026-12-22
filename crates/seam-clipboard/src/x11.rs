@@ -28,8 +28,8 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::x11_formats::{
-    decode_html, decode_text, encode_latin1, format_gnome_copied_files, format_paths_as_text, format_uri_list,
-    parse_gnome_copied_files, parse_uri_list, plan_read, plan_read_without_files, target, ReadPlan,
+    decode_html, decode_text, parse_gnome_copied_files, parse_uri_list, plan_read, plan_read_without_files, target,
+    write_targets, ReadPlan, KNOWN_TARGETS,
 };
 use crate::{marks, validate_png_bytes, ClipboardBackend, ClipboardContent, MarkedContent, MAX_INLINE_CLIPBOARD_BYTES};
 
@@ -48,7 +48,8 @@ const OUTGOING_MOST_BYTES: usize = 2 * MAX_INLINE_CLIPBOARD_BYTES;
 
 enum Command {
     Read(Sender<Result<Option<MarkedContent>>>),
-    Write(Box<ClipboardContent>, Sender<Result<()>>),
+    /// The content, and whether to offer the private mark beside it.
+    Write(Box<ClipboardContent>, bool, Sender<Result<()>>),
 }
 
 struct Shared {
@@ -76,6 +77,8 @@ pub struct X11Clipboard {
 /// What Seam owns on the clipboard: the content, and its bytes for every target it answers.
 struct Owned {
     content: ClipboardContent,
+    /// Offered with the private mark.
+    private: bool,
     data: Vec<(Atom, Atom, Arc<Vec<u8>>)>,
 }
 
@@ -107,22 +110,6 @@ struct Worker {
     owned_since: u32,
     outgoing: Vec<Outgoing>,
 }
-
-const KNOWN_TARGETS: [&str; 13] = [
-    target::TARGETS,
-    target::TIMESTAMP,
-    target::UTF8_STRING,
-    target::TEXT_PLAIN_UTF8,
-    target::TEXT_PLAIN,
-    target::STRING,
-    target::TEXT,
-    target::TEXT_HTML,
-    target::IMAGE_PNG,
-    target::URI_LIST,
-    target::GNOME_COPIED_FILES,
-    target::KDE_CUT_SELECTION,
-    target::KDE_PASSWORD_HINT,
-];
 
 impl Worker {
     /// Connects and prepares everything, without starting a thread. Returns the worker, the
@@ -216,8 +203,8 @@ impl ClipboardBackend for X11Clipboard {
         self.ask(Command::Read)
     }
 
-    fn write(&self, content: &ClipboardContent) -> Result<()> {
-        self.ask(|tx| Command::Write(Box::new(content.clone()), tx))
+    fn write_marked(&self, content: &ClipboardContent, private: bool) -> Result<()> {
+        self.ask(|tx| Command::Write(Box::new(content.clone()), private, tx))
     }
 
     fn start_watch(&self, on_change: Box<dyn Fn() + Send + Sync>) -> Result<()> {
@@ -260,8 +247,8 @@ impl Worker {
                     Command::Read(reply) => {
                         let _ = reply.send(self.read_marked());
                     }
-                    Command::Write(content, reply) => {
-                        let _ = reply.send(self.write(*content));
+                    Command::Write(content, private, reply) => {
+                        let _ = reply.send(self.write(*content, private));
                     }
                 }
             }
@@ -311,43 +298,20 @@ impl Worker {
         true
     }
 
-    fn build(&self, content: ClipboardContent) -> Owned {
-        let mut data: Vec<(Atom, Atom, Arc<Vec<u8>>)> = Vec::new();
-        let utf8 = self.atom(target::UTF8_STRING);
-        let mut add = |name: &'static str, kind: Option<Atom>, bytes: &Arc<Vec<u8>>| {
-            let atom = self.atom(name);
-            data.push((atom, kind.unwrap_or(atom), bytes.clone()));
-        };
-        let mut add_text = |text: &str| {
-            let bytes = Arc::new(text.as_bytes().to_vec());
-            add(target::UTF8_STRING, None, &bytes);
-            add(target::TEXT_PLAIN_UTF8, None, &bytes);
-            add(target::TEXT_PLAIN, None, &bytes);
-            add(target::TEXT, Some(utf8), &bytes);
-            add(target::STRING, None, &Arc::new(encode_latin1(text)));
-        };
-        match &content {
-            ClipboardContent::Text { plain, html } => {
-                add_text(plain);
-                if let Some(html) = html {
-                    add(target::TEXT_HTML, None, &Arc::new(html.as_bytes().to_vec()));
-                }
-            }
-            ClipboardContent::Image { png } => add(target::IMAGE_PNG, None, &Arc::new(png.clone())),
-            ClipboardContent::Files { paths } => {
-                add_text(&String::from_utf8_lossy(&format_paths_as_text(paths)));
-                add(target::URI_LIST, None, &Arc::new(format_uri_list(paths)));
-                add(target::GNOME_COPIED_FILES, None, &Arc::new(format_gnome_copied_files(paths)));
-            }
-        }
-        Owned { content, data }
+    fn build(&self, content: ClipboardContent, private: bool) -> Owned {
+        let data = write_targets(&content, private)
+            .into_iter()
+            .map(|offer| (self.atom(offer.target), self.atom(offer.kind), offer.bytes))
+            .collect();
+        Owned { content, private, data }
     }
 
-    fn write(&mut self, content: ClipboardContent) -> Result<()> {
+    fn write(&mut self, content: ClipboardContent, private: bool) -> Result<()> {
         if content.inline_len() > MAX_INLINE_CLIPBOARD_BYTES {
             bail!("clipboard content is larger than the limit");
         }
-        self.owned = Some(self.build(content));
+        // Content and mark are one answer of one owner: there is no moment without the mark.
+        self.owned = Some(self.build(content, private));
         self.conn().set_selection_owner(self.shared.window, self.clipboard, x11rb::CURRENT_TIME)?;
         let owner = self.conn().get_selection_owner(self.clipboard)?.reply()?.owner;
         if owner != self.shared.window {
@@ -552,7 +516,7 @@ impl Worker {
 
     fn read_once(&mut self) -> Result<(Option<ClipboardContent>, bool)> {
         if let Some(owned) = &self.owned {
-            return Ok((Some(owned.content.clone()), false));
+            return Ok((Some(owned.content.clone()), owned.private));
         }
         if self.conn().get_selection_owner(self.clipboard)?.reply()?.owner == x11rb::NONE {
             return Ok((None, false));

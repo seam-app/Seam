@@ -13,10 +13,15 @@
 //! Environment variables for the ignored long run (`random_stress_long`):
 //! - `SEAM_STRESS_SCRIPTS`: number of scripts to run (default 120)
 //! - `SEAM_STRESS_START_SEED`: first seed (default 1)
-//! - `SEAM_STRESS_SEED`: replay one exact seed (also works on `random_stress_short`)
+//! - `SEAM_STRESS_SEED`: replay one exact seed of the long run (also works on `random_stress_short`)
 //! - `SEAM_STRESS_MINUTES`: if set, keep running new seeds until at least this many minutes pass
 //! - `SEAM_STRESS_FAIL_FAST=1`: stop after the first failing seed (and shrink it)
 //! - `SEAM_STRESS_SHRINK=0`: do not shorten a failing script
+//!
+//! The short suite (`random_stress_short`) plays its own scripts: a profile chosen per seed and
+//! the first 22 actions. `SEAM_STRESS_SEED=107` is therefore not the short suite's seed 107.
+//! - `SEAM_STRESS_SHORT_SEED`: play one seed of the short suite alone
+//! - `SEAM_STRESS_REPEAT`: play each of the short suite's scripts this many times (default 1)
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -36,6 +41,10 @@ use seam_platform::InputBlock;
 const W: f64 = 1440.0;
 const H: f64 = 900.0;
 const EMERGENCY_LIMIT: Duration = Duration::from_millis(200);
+/// How long the final check waits for a relay to deliver, or lose with its connection, what a
+/// stalled control stream held. The longest stall a script makes is 6.4 s; the retransmission
+/// after that one comes 9.3 s after the first sending.
+const STREAM_DELIVERY_LIMIT: Duration = Duration::from_secs(12);
 const LCTRL: u16 = hid::KEY_LEFT_CONTROL;
 const RCTRL: u16 = hid::KEY_RIGHT_CONTROL;
 const LSHIFT: u16 = hid::KEY_LEFT_SHIFT;
@@ -3233,6 +3242,23 @@ impl StressRig {
             }
         }
 
+        // 3b. Wait for what the relays still hold of the control streams. A stream that stood
+        // still does not move the moment its path is open: what was sent into it arrives with
+        // the sender's next retransmission (0.3, 0.9, 2.1, 4.5 s after the first sending), or
+        // not at all when a computer gives the link up first (1.5 peer timeouts without the
+        // stream) and lets go of everything it held for the other one. A release can be in
+        // there: one the hand made, or one Seam made because a computer was locked. A modifier
+        // or a button stays down on the other computer until then, which is the product's rule
+        // (only keys that repeat are let go earlier), so "nothing is left held" is asked after
+        // it. Looking 0.25 s after `Clear` called such a key stuck (short-suite seed 107).
+        if !wait_until(STREAM_DELIVERY_LIMIT, || {
+            self.links.iter().all(|(_, _, link)| !link.stream_in_flight())
+        }) {
+            return Err(format!(
+                "INVARIANT (no hang / stream): a relay still holds control stream data {STREAM_DELIVERY_LIMIT:?} after its link was opened"
+            ));
+        }
+
         // 4. Wait for full mesh reconnection on UDP AND peer availability (bounded -> catches hangs!).
         let reconnect_limit = if self.config.timing == TimingMode::Product {
             Duration::from_secs(20)
@@ -3273,10 +3299,8 @@ impl StressRig {
             ));
         }
 
-        // 5. Wait for focus, grabs, and TCP backoff queues to settle cleanly.
-        // Note: on FaultRelay with TCP backoff (`next_retransmit`: 0.3, 0.9, 2.1, 4.5 s), a link
-        // that rode out a silence without dropping may still have queued TCP frames due up to 4.5s
-        // after `Clear`. Wait until active_host agrees across all hosts and stays quiet.
+        // 5. Wait for focus and grabs to settle: until active_host agrees across all hosts and
+        // stays quiet. (What a stalled stream held has arrived by now: step 3b.)
         let settle_deadline = Instant::now()
             + if self.config.link_mode == LinkMode::FaultRelay {
                 Duration::from_secs(10)
@@ -3877,7 +3901,8 @@ fn env_u64(name: &str) -> Option<u64> {
 /// Short random stress suite in the normal `cargo test` run (target: under ~60 s).
 /// Covers 2 and 3 computers, clean/delayed/bursty links and FaultRelay, mixed OSes,
 /// shortcuts ("By meaning"), jump keys, Stay here, clipboard, monitors, leave/return,
-/// and emergency release. Set `SEAM_STRESS_SEED=<n>` to replay one seed.
+/// and emergency release. Set `SEAM_STRESS_SEED=<n>` to replay one seed of the long run, or
+/// `SEAM_STRESS_SHORT_SEED=<n>` (with `SEAM_STRESS_REPEAT=<times>`) for one of the seeds below.
 #[test]
 fn random_stress_short() {
     if let Some(seed) = env_u64("SEAM_STRESS_SEED") {
@@ -3905,38 +3930,55 @@ fn random_stress_short() {
         (108, ScriptProfile::Clean),
     ];
 
-    let suite_start = Instant::now();
-    let mut total_actions = 0usize;
-    let mut total_handover_races = 0usize;
-
-    for (seed, profile) in plan {
-        let mut script = generate_script(seed, Some(profile));
-        // Keep short suite snappy (~22 actions per seed) so all 8 seeds stay comfortably under 60s.
-        script.actions.truncate(22);
-        total_actions += script.actions.len();
-        let t0 = Instant::now();
-        let outcome = run_script(&script);
-        total_handover_races += outcome.handover_races;
-        if let Err(err) = outcome.result {
-            let (shrunk, shrunk_err) = shrink_script(&script, Duration::from_secs(45));
-            panic!(
-                "{}",
-                format_failure_report(seed, &script, &err, &shrunk, &shrunk_err, &outcome.trace)
-            );
-        }
-        eprintln!(
-            "stress-short | seed={seed} hosts={} {:?} actions={} ok in {:.2}s (handover_races={})",
-            script.config.hosts,
-            script.config.link_mode,
-            script.actions.len(),
-            t0.elapsed().as_secs_f64(),
-            outcome.handover_races
+    let only = env_u64("SEAM_STRESS_SHORT_SEED");
+    let repeat = env_u64("SEAM_STRESS_REPEAT").unwrap_or(1).max(1);
+    if let Some(only) = only {
+        assert!(
+            plan.iter().any(|(seed, _)| *seed == only),
+            "SEAM_STRESS_SHORT_SEED={only} is not a seed of the short suite: {:?}",
+            plan.map(|(seed, _)| seed)
         );
     }
 
+    let suite_start = Instant::now();
+    let mut total_actions = 0usize;
+    let mut total_handover_races = 0usize;
+    let mut played = 0usize;
+
+    for (seed, profile) in plan {
+        if only.is_some_and(|only| only != seed) {
+            continue;
+        }
+        let mut script = generate_script(seed, Some(profile));
+        // Keep short suite snappy (~22 actions per seed) so all 8 seeds stay comfortably under 60s.
+        script.actions.truncate(22);
+        for _ in 0..repeat {
+            played += 1;
+            total_actions += script.actions.len();
+            let t0 = Instant::now();
+            let outcome = run_script(&script);
+            total_handover_races += outcome.handover_races;
+            if let Err(err) = outcome.result {
+                let (shrunk, shrunk_err) = shrink_script(&script, Duration::from_secs(45));
+                panic!(
+                    "{}\nPlay this script alone: SEAM_STRESS_SHORT_SEED={seed}, with SEAM_STRESS_REPEAT=<times> \
+                     (SEAM_STRESS_SEED={seed} is another script).",
+                    format_failure_report(seed, &script, &err, &shrunk, &shrunk_err, &outcome.trace)
+                );
+            }
+            eprintln!(
+                "stress-short | seed={seed} hosts={} {:?} actions={} ok in {:.2}s (handover_races={})",
+                script.config.hosts,
+                script.config.link_mode,
+                script.actions.len(),
+                t0.elapsed().as_secs_f64(),
+                outcome.handover_races
+            );
+        }
+    }
+
     eprintln!(
-        "stress-short | {} scripts, {total_actions} actions, {total_handover_races} handover races skipped, elapsed {:.1}s",
-        plan.len(),
+        "stress-short | {played} scripts, {total_actions} actions, {total_handover_races} handover races skipped, elapsed {:.1}s",
         suite_start.elapsed().as_secs_f64()
     );
 }
@@ -4046,4 +4088,105 @@ fn random_stress_long() {
         reports.len(),
         reports.join("\n")
     );
+}
+
+/// The two computers of short-suite seed 107: a Mac that owns the Space and translates the PC's
+/// shortcuts, and a PC, with a relay between them that can make the control stream stand still.
+#[cfg(test)]
+fn mac_and_pc_over_a_relay(seed: u64) -> ScriptConfig {
+    ScriptConfig {
+        seed,
+        hosts: 2,
+        oses: vec![Os::MacOs, Os::Windows],
+        models: vec![
+            OsPointerModel::MacOs { warp: MacWarp::JumpInNextEvent, filter: MacFilter::Current },
+            OsPointerModel::Windows { stale_sample: true },
+        ],
+        combine_devices: true,
+        modifier_layout: ModifierLayout::None,
+        initial_translation: vec![true, false],
+        timing: TimingMode::Fast,
+        link_mode: LinkMode::FaultRelay,
+    }
+}
+
+/// What short-suite seed 107 came down to (it failed about one run in three with "no stuck
+/// keys": Left Control down on the Mac). The PC holds the Windows key for the Mac, where it is
+/// Control. The control stream stands still, the PC is locked and so lets go of the key: that
+/// release is in the stream. 0.4 s later the stream is open again.
+///
+/// The Mac keeps Control down until the release arrives or it gives the link up, which is the
+/// product's rule for modifiers and buttons (repeating keys go after the held-key guard). In
+/// the test's fast timing that is 0.9 s after the stream stopped. The final check used to look
+/// 0.25 s after opening the link and called the key stuck. This script is that case every time;
+/// the seed needed a 1 ms race to go one way first.
+#[test]
+#[cfg_attr(not(windows), ignore = "the relay needs every 127.x.y.z address, which only Windows gives")]
+fn a_release_in_a_stream_that_stood_still_is_waited_for_and_not_called_a_stuck_key() {
+    const MAC: usize = 0;
+    const PC: usize = 1;
+    let mut rig = StressRig::start(&mac_and_pc_over_a_relay(9_107)).expect("rig");
+    let mac_keys = |rig: &StressRig| -> Vec<(u16, bool)> {
+        rig.hosts[MAC]
+            .mock
+            .injected_since(0)
+            .into_iter()
+            .filter_map(|(_, ev)| match ev {
+                InjectedEvent::Key { usage, down } => Some((usage, down)),
+                _ => None,
+            })
+            .collect()
+    };
+    let script = [
+        Action::KeyEdge { host: PC, usage: LGUI, down: true },
+        Action::Wait { ms: 30 },
+        Action::LinkFault { a: MAC, b: PC, fault: NetFault::TcpStall },
+        Action::HostAvailability { host: PC, change: AvailChange::Lock(true) },
+        Action::Wait { ms: 400 },
+    ];
+    for (idx, action) in script.iter().enumerate() {
+        rig.execute(idx, action).expect("action");
+        if idx == 0 {
+            // "By meaning": the Windows key of a PC keyboard is the Mac's Control.
+            assert!(
+                wait_until(Duration::from_secs(2), || mac_keys(&rig) == [(LCTRL, true)]),
+                "the Mac holds Control for the PC's Windows key: {:02X?}",
+                mac_keys(&rig)
+            );
+        }
+    }
+    // The PC let go when it was locked, and the Mac has not heard of it: the stream stands still.
+    assert!(!rig.hosts[PC].mock.is_grabbed(), "the locked PC keeps its own keyboard");
+    assert_eq!(mac_keys(&rig), [(LCTRL, true)], "the release is still in the stream");
+
+    let opened = Instant::now();
+    let result = rig.verify_final_invariants();
+    let keys = rig.hosts[MAC].mock.injected_since(0);
+    let _ = rig.stop();
+    result.expect("nothing is left held once what was on its way has arrived");
+    let let_go = keys
+        .iter()
+        .find(|(_, ev)| matches!(ev, InjectedEvent::Key { usage: LCTRL, down: false }))
+        .map(|(at, _)| at.saturating_duration_since(opened))
+        .expect("the Mac let go of Control");
+    eprintln!("the Mac let go of Control {let_go:?} after the stream was opened again");
+}
+
+/// Short-suite seed 107 itself, with its race decided the way that failed: the PC has heard of
+/// the Mac's emergency release before its hand presses the next key, so the key goes to the Mac.
+#[test]
+#[cfg_attr(not(windows), ignore = "the relay needs every 127.x.y.z address, which only Windows gives")]
+fn stress_seed_107_passes_when_the_pc_hears_the_emergency_release_first() {
+    let mut script = generate_script(107, Some(ScriptProfile::FastFault));
+    script.actions.truncate(22);
+    let release = script
+        .actions
+        .iter()
+        .position(|a| matches!(a, Action::EmergencyRelease { .. }))
+        .expect("seed 107 has an emergency release");
+    script.actions.insert(release + 1, Action::Wait { ms: 40 });
+    let outcome = run_script(&script);
+    if let Err(err) = outcome.result {
+        panic!("{}", format_failure_report(107, &script, &err, &script, &err, &outcome.trace));
+    }
 }

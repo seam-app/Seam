@@ -72,6 +72,7 @@ use super::raw_input::{
     DesktopSwitchTracker, ParsedRawInput, RawInputTracker, ScrollTimerAction,
     TrackpadScrollSynthesizer,
 };
+use crate::warp::{sample_from_before_move, HAND_HINT_MS};
 use crate::{Capture, CapturedEvent, SyntheticInput, SEAM_MAGIC};
 
 const WM_SEAM_SET_GRAB: u32 = WM_APP + 1;
@@ -389,10 +390,19 @@ struct HookState {
     pre_grab_pt: Option<POINT>,
     last_repark_from: Option<POINT>,
     last_repark_tick: u32,
+    /// The first sample after a park has not been judged yet: only that one can have been
+    /// computed before the park, because Windows waits for the hook between two samples.
+    repark_probe: bool,
     // Park point and tick of the last grab release, for `is_stale_post_release_event`.
     released_park: Option<POINT>,
     released_tick: u32,
     release_noted: bool,
+    /// The entry placement of this release has passed the hook.
+    release_placed: bool,
+    /// The first sample after that placement has not been judged yet.
+    release_probe: bool,
+    /// The hand's last movement (physical pixels) and its tick, for those two samples.
+    last_hand: Option<(i32, i32, u32)>,
     last_clamped_phys: Option<POINT>,
     held_mods: u8,
     passthrough: PassthroughTracker,
@@ -423,14 +433,31 @@ impl HookState {
     fn note_repark(&mut self, from_pt: POINT, now_tick: u32) {
         self.last_repark_from = Some(from_pt);
         self.last_repark_tick = now_tick;
+        self.repark_probe = true;
+    }
+
+    /// What the hand did in its last report, when that was a moment ago; zero from rest.
+    #[inline]
+    fn hand_hint(&self, now_tick: u32) -> (f64, f64) {
+        self.last_hand
+            .filter(|(_, _, at)| now_tick.wrapping_sub(*at) <= HAND_HINT_MS as u32)
+            .map_or((0.0, 0.0), |(dx, dy, _)| (f64::from(dx), f64::from(dy)))
     }
 
     /// Detect and drop an in-flight `WM_MOUSEMOVE` queued right before `SetCursorPos(park_pt)`
     /// whose `pt` still references `old_pt` (e.g. the display edge) rather than `park_pt`.
-    fn is_stale_pre_repark_event(&mut self, pt: POINT, now_tick: u32) -> bool {
+    ///
+    /// `hardware` is false for a move another program injected and for one without motion.
+    /// Such a move is judged by distance alone and changes nothing: the sample the device left
+    /// over can still come after it.
+    fn is_stale_pre_repark_event(&mut self, pt: POINT, now_tick: u32, hardware: bool) -> bool {
         let Some(old_pt) = self.last_repark_from else {
             return false;
         };
+        if !hardware {
+            return now_tick.wrapping_sub(self.last_repark_tick) <= REPARK_SETTLE_MS
+                && sample_from_before_move(as_f64(pt), as_f64(old_pt), as_f64(self.park_pt), None);
+        }
         if now_tick.wrapping_sub(self.last_repark_tick) > REPARK_SETTLE_MS {
             self.last_repark_from = None;
             return false;
@@ -442,20 +469,30 @@ impl HookState {
             self.last_repark_from = None;
             return false;
         }
-        let d_old_x = i64::from(pt.x) - i64::from(old_pt.x);
-        let d_old_y = i64::from(pt.y) - i64::from(old_pt.y);
-        let dist_old2 = d_old_x * d_old_x + d_old_y * d_old_y;
-
-        let d_park_x = i64::from(pt.x) - i64::from(self.park_pt.x);
-        let d_park_y = i64::from(pt.y) - i64::from(self.park_pt.y);
-        let dist_park2 = d_park_x * d_park_x + d_park_y * d_park_y;
-
-        if dist_old2 < dist_park2 && dist_old2 <= 128 * 128 {
-            true
-        } else {
-            self.last_repark_from = None;
-            false
+        // A fast hand's leftover lies far from `old_pt` too. The first sample after the park
+        // is judged with what the hand was doing; later ones by distance alone, as before.
+        let hint = std::mem::take(&mut self.repark_probe).then(|| self.hand_hint(now_tick));
+        let stale = sample_from_before_move(as_f64(pt), as_f64(old_pt), as_f64(self.park_pt), hint);
+        if let (Some((hint_x, hint_y)), true) = (hint, crate::trace_focus_enabled()) {
+            tracing::info!(
+                target: "seam_focus",
+                px = pt.x,
+                py = pt.y,
+                before_px = old_pt.x,
+                before_py = old_pt.y,
+                park_px = self.park_pt.x,
+                park_py = self.park_pt.y,
+                hint_x,
+                hint_y,
+                stale,
+                ms_after_park = now_tick.wrapping_sub(self.last_repark_tick),
+                "windows capture first move after park"
+            );
         }
+        if !stale {
+            self.last_repark_from = None;
+        }
+        stale
     }
 
     /// Remember where the hidden cursor was parked when the grab was released. Runs on the first
@@ -488,11 +525,35 @@ impl HookState {
             let dy = i64::from(a.y) - i64::from(b.y);
             dx * dx + dy * dy
         };
+        // As in `is_stale_pre_repark_event`: the first sample after the placement can be a
+        // fast hand's leftover, far from the park point. Only the first: `anchor` follows the
+        // cursor, so later it is no longer where the cursor was placed.
+        let hint = std::mem::take(&mut self.release_probe).then(|| self.hand_hint(now_tick));
         if dist2(anchor, park) <= 32 * 32 {
             return false;
         }
-        let dist_park2 = dist2(pt, park);
-        dist_park2 < dist2(pt, anchor) && dist_park2 <= 128 * 128
+        let stale = sample_from_before_move(as_f64(pt), as_f64(park), as_f64(anchor), hint);
+        if !stale {
+            // A fresh sample: no later one can be the leftover.
+            self.released_park = None;
+        }
+        if let (Some((hint_x, hint_y)), true) = (hint, crate::trace_focus_enabled()) {
+            tracing::info!(
+                target: "seam_focus",
+                px = pt.x,
+                py = pt.y,
+                park_px = park.x,
+                park_py = park.y,
+                placed_px = anchor.x,
+                placed_py = anchor.y,
+                hint_x,
+                hint_y,
+                stale,
+                ms_after_release = now_tick.wrapping_sub(self.released_tick),
+                "windows capture first move after placement"
+            );
+        }
+        stale
     }
 
     /// Park at the center of the **largest** physical display so very fast flicks have maximum
@@ -532,6 +593,8 @@ impl HookState {
         // from the engine's `WarpLocal` position (or `(0, 0)` if no warp occurs) rather than a
         // stale pre-grab edge or center park point.
         self.release_noted = false;
+        self.release_placed = false;
+        self.release_probe = false;
         self.released_park = None;
         self.last_clamped_phys = None;
         self.grab_active = true;
@@ -640,6 +703,8 @@ impl HookState {
             self.recompute_park_point(self.park_pt);
             self.note_repark(old_park, tick_now());
             self.release_noted = false;
+            self.release_placed = false;
+            self.release_probe = false;
             self.released_park = None;
             self.last_clamped_phys = None;
             self.grab_active = true;
@@ -702,6 +767,20 @@ impl HookState {
         ctrl && alt && shift
     }
 
+    /// Seam placed the cursor at `pt` while this computer holds it. The first placement after
+    /// a release arms the check of the sample that follows it.
+    #[inline]
+    fn note_placement(&mut self, pt: POINT) {
+        self.record_warp_anchor(pt);
+        // A placement made inside a hook call can come before any hook event has noted the
+        // release: the grab is then still recorded as active.
+        let released = self.released_park.is_some() || (self.grab_active && !self.release_noted);
+        if released && !self.release_placed {
+            self.release_placed = true;
+            self.release_probe = true;
+        }
+    }
+
     #[inline]
     fn record_warp_anchor(&mut self, pt: POINT) {
         self.ensure_fresh_displays();
@@ -743,7 +822,7 @@ impl HookState {
         // `set_grab(false)` when `WarpLocal` places the cursor at the return edge).
         if is_seam_magic {
             if !self.is_parked_for_current_grab() {
-                self.record_warp_anchor(pt);
+                self.note_placement(pt);
             }
             return (false, None);
         }
@@ -764,10 +843,11 @@ impl HookState {
         }
 
         if self.is_parked_for_current_grab() {
-            if self.is_stale_pre_repark_event(pt, now_tick) {
+            let origin = cur_os_pt.unwrap_or(self.park_pt);
+            let hardware = !is_injected && (pt.x != origin.x || pt.y != origin.y);
+            if self.is_stale_pre_repark_event(pt, now_tick, hardware) {
                 return (true, None);
             }
-            let origin = cur_os_pt.unwrap_or(self.park_pt);
             let drifted = origin.x != self.park_pt.x || origin.y != self.park_pt.y;
             let raw_dx = pt.x - origin.x;
             let raw_dy = pt.y - origin.y;
@@ -779,6 +859,9 @@ impl HookState {
                 }
                 let need_repark = drifted.then_some(self.park_pt);
                 return (true, need_repark);
+            }
+            if !is_injected {
+                self.last_hand = Some((raw_dx, raw_dy, now_tick));
             }
             let scale = f64::from(self.park_scale);
             let dx = f64::from(raw_dx) / scale;
@@ -831,6 +914,9 @@ impl HookState {
             ),
             None => (0.0, 0.0),
         };
+        if let Some(p) = prev.filter(|p| p.x != pt.x || p.y != pt.y) {
+            self.last_hand = Some((pt.x - p.x, pt.y - p.y, now_tick));
+        }
 
         let ev = CapturedEvent::Move {
             x: lx,
@@ -1082,6 +1168,11 @@ fn arm_recovery_followup_timer(hwnd: Option<HWND>) {
             )
         };
     }
+}
+
+#[inline]
+fn as_f64(pt: POINT) -> (f64, f64) {
+    (f64::from(pt.x), f64::from(pt.y))
 }
 
 /// Re-park the cursor at `pt` while suppressing any synthetic hook re-entry.
@@ -1379,7 +1470,7 @@ unsafe extern "system" fn low_level_mouse_proc(
             // Drain any synchronously recorded warp point before processing this event.
             if let Some(warp_pt) = PENDING_WARP_PHYS.take() {
                 if !state.is_parked_for_current_grab() {
-                    state.record_warp_anchor(warp_pt);
+                    state.note_placement(warp_pt);
                 }
             }
 
@@ -1394,7 +1485,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                 // Drain again in case `sink` triggered a synchronous re-entrant `WarpLocal`.
                 if let Some(warp_pt) = PENDING_WARP_PHYS.take() {
                     if !state.is_parked_for_current_grab() {
-                        state.record_warp_anchor(warp_pt);
+                        state.note_placement(warp_pt);
                     }
                 }
                 need_repark = repark;
@@ -1781,9 +1872,13 @@ fn run_capture_thread(
             pre_grab_pt: None,
             last_repark_from: None,
             last_repark_tick: 0,
+            repark_probe: false,
             released_park: None,
             released_tick: 0,
             release_noted: false,
+            release_placed: false,
+            release_probe: false,
+            last_hand: None,
             last_clamped_phys,
             held_mods: 0,
             passthrough: PassthroughTracker::default(),
@@ -1926,6 +2021,8 @@ fn run_capture_thread(
                             state.recompute_park_point(state.park_pt);
                             state.note_repark(old_park, tick_now());
                             state.release_noted = false;
+                            state.release_placed = false;
+                            state.release_probe = false;
                             state.released_park = None;
                             state.grab_active = true;
                             state.active_grab_gen = current_gen;
@@ -2344,9 +2441,13 @@ mod tests {
             pre_grab_pt: None,
             last_repark_from: None,
             last_repark_tick: 0,
+            repark_probe: false,
             released_park: None,
             released_tick: 0,
             release_noted: false,
+            release_placed: false,
+            release_probe: false,
+            last_hand: None,
             last_clamped_phys: None,
             held_mods: 0,
             passthrough: PassthroughTracker::default(),
@@ -2686,6 +2787,132 @@ mod tests {
         st.last_clamped_phys = Some(edge);
         let late = t0 + REPARK_SETTLE_MS + 1;
         assert_eq!(st.process_mouse_move_ex(stale, None, false, false, late), (false, None));
+    }
+
+    /// A hand that moves 300 pixels per report towards the right edge, and the state the hook
+    /// is in once the crossing report was taken and `enter_grab` parked the cursor.
+    fn parked_after_a_sharp_crossing() -> (HookState, Arc<Mutex<Vec<CapturedEvent>>>, POINT) {
+        let events = Arc::new(Mutex::new(Vec::<CapturedEvent>::new()));
+        let ev_sink = Arc::clone(&events);
+        let taken = Arc::new(AtomicBool::new(false));
+        let engine_takes = Arc::clone(&taken);
+        let (mut st, control) = mk_hook_state_with_sink(Box::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+            engine_takes.load(Ordering::Acquire)
+        }));
+        st.last_clamped_phys = Some(POINT { x: 1019, y: 500 });
+        for (i, x) in [1319, 1619].into_iter().enumerate() {
+            let at = POINT { x, y: 500 };
+            assert_eq!(st.process_mouse_move_ex(at, None, false, false, 984 + 8 * i as u32), (false, None));
+        }
+        // The report that reaches the edge: the engine takes it and asks for the grab.
+        taken.store(true, Ordering::Release);
+        control.desired_grab.store(true, Ordering::Release);
+        control.grab_gen.store(1, Ordering::Release);
+        assert_eq!(
+            st.process_mouse_move_ex(POINT { x: 1919, y: 500 }, None, false, false, 1000),
+            (true, None)
+        );
+        // `enter_grab`: the cursor was still at (1619, 500) and is put at the centre.
+        let before_park = POINT { x: 1619, y: 500 };
+        st.grab_active = true;
+        st.active_grab_gen = 1;
+        st.park_pt = POINT { x: 960, y: 540 };
+        st.last_clamped_phys = None;
+        st.note_repark(before_park, 1000);
+        events.lock().unwrap().clear();
+        (st, events, before_park)
+    }
+
+    /// The fault of 0.8.0 to 0.8.6-beta.2: the hardware sample that Windows computed before the
+    /// park and delivers after it was dropped only when the hand had moved 128 pixels or less
+    /// in it. A sharp move passed, measured from the park point: half a screen too far.
+    #[test]
+    fn a_sharp_move_measured_before_the_park_is_not_forwarded_as_a_leap_of_half_a_screen() {
+        let (mut st, events, before_park) = parked_after_a_sharp_crossing();
+        let park = st.park_pt;
+        let stale = POINT { x: before_park.x + 300, y: before_park.y + 6 };
+        assert_eq!(st.process_mouse_move_ex(stale, Some(park), false, false, 1001), (true, None));
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "forwarded as motion from the park point: {:?}",
+            events.lock().unwrap()
+        );
+        // Every later sample is measured from the park point and is the hand's own.
+        let fresh = POINT { x: park.x + 290, y: park.y + 3 };
+        assert_eq!(st.process_mouse_move_ex(fresh, Some(park), false, false, 1009), (true, None));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![CapturedEvent::Move { x: 960.0, y: 540.0, dx: 290.0, dy: 3.0 }]
+        );
+    }
+
+    #[test]
+    fn a_sharp_move_measured_from_the_park_point_is_forwarded_whole() {
+        // No leftover this time: the first sample after the park is already measured from it.
+        let (mut st, events, _) = parked_after_a_sharp_crossing();
+        let park = st.park_pt;
+        for (i, dx) in [300, 430, 120, -200].into_iter().enumerate() {
+            let at = POINT { x: park.x + dx, y: park.y - 2 };
+            assert_eq!(st.process_mouse_move_ex(at, Some(park), false, false, 1008 + 8 * i as u32), (true, None));
+        }
+        let moved: Vec<f64> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|ev| match ev {
+                CapturedEvent::Move { dx, .. } => *dx,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(moved, vec![300.0, 430.0, 120.0, -200.0]);
+    }
+
+    /// The same fault on the way home: a sample computed from the park point while the grab
+    /// was being released pulled the cursor to the middle of the screen when the hand was fast.
+    #[test]
+    fn a_sharp_move_measured_from_the_park_cannot_pull_the_cursor_to_the_centre_after_a_release() {
+        let events = Arc::new(Mutex::new(Vec::<CapturedEvent>::new()));
+        let ev_sink = Arc::clone(&events);
+        let taken = Arc::new(AtomicBool::new(true));
+        let engine_takes = Arc::clone(&taken);
+        let (mut st, control) = mk_hook_state_with_sink(Box::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+            engine_takes.load(Ordering::Acquire)
+        }));
+        control.desired_grab.store(true, Ordering::Release);
+        control.grab_gen.store(1, Ordering::Release);
+        st.grab_active = true;
+        st.active_grab_gen = 1;
+        st.park_pt = POINT { x: 960, y: 540 };
+        st.last_clamped_phys = None;
+        let park = st.park_pt;
+        // The hand brings the cursor home from the right, 300 pixels per report.
+        for tick in [984, 992] {
+            let at = POINT { x: park.x - 300, y: park.y + 4 };
+            assert_eq!(st.process_mouse_move_ex(at, Some(park), false, false, tick), (true, None));
+        }
+        events.lock().unwrap().clear();
+
+        // The grant releases the grab and the entry warp reaches the hook first.
+        taken.store(false, Ordering::Release);
+        control.desired_grab.store(false, Ordering::Release);
+        control.grab_gen.fetch_add(1, Ordering::AcqRel);
+        let edge = POINT { x: 1919, y: 500 };
+        assert_eq!(st.process_mouse_move_ex(edge, None, true, false, 1000), (false, None));
+
+        let stale = POINT { x: park.x - 300, y: park.y + 4 };
+        assert_eq!(st.process_mouse_move_ex(stale, None, false, false, 1001), (true, None));
+        assert_eq!(st.last_clamped_phys, Some(edge));
+        assert!(events.lock().unwrap().is_empty(), "{:?}", events.lock().unwrap());
+
+        // The hand goes on from the entry point, as fast as before.
+        let next = POINT { x: edge.x - 300, y: edge.y + 4 };
+        assert_eq!(st.process_mouse_move_ex(next, None, false, false, 1009), (false, None));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![CapturedEvent::Move { x: 1619.0, y: 504.0, dx: -300.0, dy: 4.0 }]
+        );
     }
 
     #[test]
@@ -3341,5 +3568,119 @@ mod tests {
             110,
         );
         assert_eq!(tracker.last_device(), PointerDevice::Trackpad);
+    }
+
+    #[test]
+    fn review_release_probe_must_not_stay_armed_after_landing_near_park_and_drop_move_two() {
+        let events = Arc::new(Mutex::new(Vec::<CapturedEvent>::new()));
+        let ev_sink = Arc::clone(&events);
+        let (mut st, control) = mk_hook_state_with_sink(Box::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+            false
+        }));
+        control.desired_grab.store(true, Ordering::Release);
+        control.grab_gen.store(1, Ordering::Release);
+        st.grab_active = true;
+        st.active_grab_gen = 1;
+        st.park_pt = POINT { x: 960, y: 540 };
+        st.last_clamped_phys = None;
+
+        // Release and place the cursor at the park point (e.g. jump key or last position at center).
+        control.desired_grab.store(false, Ordering::Release);
+        control.grab_gen.fetch_add(1, Ordering::AcqRel);
+        let center = POINT { x: 960, y: 540 };
+        assert_eq!(st.process_mouse_move_ex(center, None, true, false, 1000), (false, None));
+
+        // Move 1: user moves +40 px right from center -> passes, anchor becomes (1000, 540).
+        let move1 = POINT { x: 1000, y: 540 };
+        assert_eq!(st.process_mouse_move_ex(move1, None, false, false, 1008), (false, None));
+
+        // Move 2: user slows down and moves +10 px further right to (1010, 540).
+        // Must NOT be dropped as a stale park-origin sample!
+        let move2 = POINT { x: 1010, y: 540 };
+        let (sup2, _) = st.process_mouse_move_ex(move2, None, false, false, 1016);
+        assert!(!sup2, "Move 2 (+10 px further from park) was falsely dropped by lingering release_probe");
+        assert_eq!(events.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn review_foreign_injected_move_at_park_must_not_disarm_repark_probe_before_stale_sample() {
+        let (mut st, events, before_park) = parked_after_a_sharp_crossing();
+        let park = st.park_pt;
+
+        // A foreign software-injected move (e.g. driver/tablet) arrives at park_pt before the
+        // in-flight hardware leftover sample from before the park.
+        let _ = st.process_mouse_move_ex(park, Some(park), false, true, 1001);
+        events.lock().unwrap().clear();
+
+        // Now the real hardware leftover computed from before_park arrives.
+        let stale = POINT { x: before_park.x + 300, y: before_park.y };
+        assert_eq!(st.process_mouse_move_ex(stale, Some(park), false, false, 1002), (true, None));
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "stale pre-park sample leaked after foreign injected event disarmed repark_probe: {:?}",
+            events.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn review2_pending_warp_phys_drain_fails_to_arm_release_probe() {
+        let events = Arc::new(Mutex::new(Vec::<CapturedEvent>::new()));
+        let ev_sink = Arc::clone(&events);
+        let (mut st, control) = mk_hook_state_with_sink(Box::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+            false
+        }));
+        control.desired_grab.store(true, Ordering::Release);
+        control.grab_gen.store(1, Ordering::Release);
+        st.grab_active = true;
+        st.active_grab_gen = 1;
+        st.park_pt = POINT { x: 960, y: 540 };
+        st.last_hand = Some((300, 0, 1000));
+        st.last_clamped_phys = None;
+
+        // Grab released and synchronous re-entrant WarpLocal recorded in PENDING_WARP_PHYS
+        // before WM_SEAM_SET_GRAB / note_release has run (low_level_mouse_proc lines 1461-1481).
+        control.desired_grab.store(false, Ordering::Release);
+        control.grab_gen.fetch_add(1, Ordering::AcqRel);
+        let warp_pt = POINT { x: 0, y: 540 };
+        if !st.is_parked_for_current_grab() {
+            st.note_placement(warp_pt);
+        }
+
+        // Fast-hand stale sample computed from park_pt (300 px > 128 px from park_pt).
+        let stale = POINT { x: 960 + 300, y: 540 };
+        let (sup, _) = st.process_mouse_move_ex(stale, None, false, false, 1002);
+        assert!(
+            sup,
+            "stale fast-hand park-origin sample leaked after PENDING_WARP_PHYS drain; events={:?}",
+            events.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn review2_post_release_genuine_move_toward_park_within_50ms_is_falsely_dropped() {
+        let events = Arc::new(Mutex::new(Vec::<CapturedEvent>::new()));
+        let ev_sink = Arc::clone(&events);
+        let (mut st, control) = mk_hook_state_with_sink(Box::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+            false
+        }));
+        control.desired_grab.store(true, Ordering::Release);
+        control.grab_gen.store(1, Ordering::Release);
+        st.grab_active = true;
+        st.active_grab_gen = 1;
+        st.park_pt = POINT { x: 960, y: 540 };
+        st.last_clamped_phys = None;
+
+        control.desired_grab.store(false, Ordering::Release);
+        control.grab_gen.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(st.process_mouse_move_ex(POINT { x: 800, y: 540 }, None, true, false, 1000), (false, None));
+
+        // Move 1: genuine fresh move (+50 px) toward park_pt -> passes, anchor becomes (850, 540).
+        assert_eq!(st.process_mouse_move_ex(POINT { x: 850, y: 540 }, None, false, false, 1008), (false, None));
+        // Move 2: genuine continuation (+70 px) to (920, 540) within 50 ms of release.
+        let (sup2, _) = st.process_mouse_move_ex(POINT { x: 920, y: 540 }, None, false, false, 1016);
+        assert!(!sup2, "genuine Move 2 toward old park_pt was falsely dropped as stale");
     }
 }

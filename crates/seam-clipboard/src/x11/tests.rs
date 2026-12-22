@@ -316,7 +316,7 @@ fn a_late_notice_about_an_earlier_owner_does_not_empty_seams_clipboard() {
     // The other program takes the clipboard; the notice about it stays unread on Seam's
     // connection while Seam takes the clipboard itself.
     other.write(&ClipboardContent::Text { plain: "earlier".into(), html: None }).unwrap();
-    worker.write(kept.clone()).unwrap();
+    worker.write(kept.clone(), false).unwrap();
     pump(&mut worker);
     assert!(worker.owned.is_some(), "Seam forgot its content on a notice about an earlier owner");
     assert_eq!(worker.read_marked().unwrap().map(|read| read.content), Some(kept.clone()));
@@ -430,4 +430,36 @@ fn the_kde_password_hint_marks_the_content_as_private() {
     }
     seam.write(&ClipboardContent::Text { plain: "plain".into(), html: None }).unwrap();
     assert!(!seam.read_marked().unwrap().unwrap().private);
+}
+
+/// What Seam received as private is offered with KDE's hint: another Seam reads it as private,
+/// and a program that Seam did not write sees the hint and its value. Ordinary content has none.
+#[test]
+fn private_content_is_offered_with_the_kde_hint_and_ordinary_content_without() {
+    let Some(display) = test_display() else { return };
+    let _guard = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let seam = X11Clipboard::new(Some(&display)).unwrap();
+    let other = X11Clipboard::new(Some(&display)).unwrap();
+    let targets = |display: &str| String::from_utf8(xclip(display, &["-o", "-t", "TARGETS"], None)).unwrap();
+    let hint = target::KDE_PASSWORD_HINT;
+
+    let secret = ClipboardContent::Text { plain: "a test password".into(), html: None };
+    seam.write_marked(&secret, true).unwrap();
+    let read = other.read_marked().unwrap().expect("the text is offered as before");
+    assert_eq!(read.content, secret);
+    assert!(read.private);
+    assert!(seam.read_marked().unwrap().unwrap().private, "the owner knows its own mark");
+    assert!(targets(&display).lines().any(|line| line == hint), "{:?}", targets(&display));
+    assert_eq!(xclip(&display, &["-o", "-t", hint], None), b"secret");
+    assert_eq!(String::from_utf8(xclip(&display, &["-o"], None)).unwrap(), "a test password");
+
+    let image = ClipboardContent::Image { png: large_png() };
+    seam.write_marked(&image, true).unwrap();
+    let read = other.read_marked().unwrap().unwrap();
+    assert_eq!(read.content, image);
+    assert!(read.private);
+
+    seam.write(&secret).unwrap();
+    assert!(!other.read_marked().unwrap().unwrap().private);
+    assert!(!targets(&display).lines().any(|line| line == hint), "{:?}", targets(&display));
 }

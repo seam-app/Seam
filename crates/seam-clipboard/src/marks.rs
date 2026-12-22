@@ -1,8 +1,9 @@
 //! The marks by which password managers and other programs ask that a copy is not kept.
 //!
-//! The clipboard history never stores marked content. Whether marked content is *synced* is not
-//! decided here: the sync does not look at marks. The names are compiled and tested on every
-//! system; each backend only looks them up.
+//! The clipboard history never stores marked content. Marked content is synced like any other,
+//! and the computer that receives it writes it with its own system's marks (the `*_write_marks`
+//! below), so that the system's history and clipboard managers there leave it out as well. The
+//! names are compiled and tested on every system; each backend only looks them up.
 
 /// Windows: any of these formats on the clipboard means private, whatever its data is. The first
 /// is documented by Microsoft, the second is the older convention of clipboard viewers.
@@ -17,6 +18,24 @@ pub fn windows_history_allowed(data: Option<&[u8]>) -> bool {
     data.and_then(|data| data.first_chunk::<4>()).is_some_and(|value| u32::from_le_bytes(*value) != 0)
 }
 
+/// Windows: a `DWORD`; zero keeps the content off the cloud clipboard, which copies it to the
+/// person's other devices.
+pub const WINDOWS_CLOUD_FORMAT: &str = "CanUploadToCloudClipboard";
+
+const WINDOWS_PRIVATE_WRITE: [(&str, [u8; 4]); 4] = [
+    (WINDOWS_PRIVATE_FORMATS[0], 1u32.to_le_bytes()),
+    (WINDOWS_PRIVATE_FORMATS[1], 1u32.to_le_bytes()),
+    (WINDOWS_HISTORY_FORMAT, 0u32.to_le_bytes()),
+    (WINDOWS_CLOUD_FORMAT, 0u32.to_le_bytes()),
+];
+
+/// Windows: the formats to set beside content that arrived marked as private, each with its
+/// data. The first two count by being there (Microsoft: "any data"), the other two are a `DWORD`
+/// that says no. Nothing for ordinary content.
+pub fn windows_write_marks(private: bool) -> &'static [(&'static str, [u8; 4])] {
+    if private { &WINDOWS_PRIVATE_WRITE } else { &[] }
+}
+
 /// macOS: the pasteboard types of nspasteboard.org, then the names programs used before those.
 pub const MACOS_PRIVATE_TYPES: [&str; 8] = [
     "org.nspasteboard.ConcealedType",
@@ -28,6 +47,19 @@ pub const MACOS_PRIVATE_TYPES: [&str; 8] = [
     "net.antelle.keeweb",
     "Pasteboard generator type",
 ];
+
+const MACOS_PRIVATE_WRITE: [&str; 1] = [MACOS_PRIVATE_TYPES[0]];
+
+/// macOS: the types to add, with empty data, to content that arrived marked as private. Only
+/// "concealed": the content is a secret. It is neither transient nor made by a program, which is
+/// what the other two types of nspasteboard.org say.
+pub fn macos_write_marks(private: bool) -> &'static [&'static str] {
+    if private { &MACOS_PRIVATE_WRITE } else { &[] }
+}
+
+/// Linux: the value of the KDE hint (`x11_formats::target::KDE_PASSWORD_HINT`) that Seam offers
+/// beside content that arrived marked as private.
+pub const KDE_HINT_SECRET: &[u8] = b"secret";
 
 /// Linux: the KDE hint is offered with the value `secret`. It has no other defined value, so an
 /// unreadable one counts as secret too.
@@ -63,5 +95,42 @@ mod tests {
         }
         assert!(kde_hint_is_secret(None));
         assert!(!kde_hint_is_secret(Some(b"public")));
+    }
+
+    /// What Seam sets on the computer that receives a private copy is what Seam itself, and the
+    /// system, read as private. No clipboard is touched: these are the lists the writers use.
+    #[test]
+    fn the_marks_seam_writes_are_the_marks_seam_reads() {
+        let written = windows_write_marks(true);
+        let names: Vec<&str> = written.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            [
+                "ExcludeClipboardContentFromMonitorProcessing",
+                "Clipboard Viewer Ignore",
+                "CanIncludeInClipboardHistory",
+                "CanUploadToCloudClipboard"
+            ]
+        );
+        for name in WINDOWS_PRIVATE_FORMATS {
+            let data = written.iter().find(|(written, _)| *written == name).map(|(_, data)| data);
+            assert!(data.is_some_and(|data| !data.is_empty()), "{name}: empty data would mean a delayed format");
+        }
+        for name in [WINDOWS_HISTORY_FORMAT, WINDOWS_CLOUD_FORMAT] {
+            let data = written.iter().find(|(written, _)| *written == name).map(|(_, data)| &data[..]);
+            assert_eq!(data, Some(&[0u8, 0, 0, 0][..]), "{name} is a DWORD that says no");
+            assert!(!windows_history_allowed(data));
+        }
+
+        assert_eq!(macos_write_marks(true), ["org.nspasteboard.ConcealedType"]);
+        assert!(macos_write_marks(true).iter().all(|name| MACOS_PRIVATE_TYPES.contains(name)));
+
+        assert!(kde_hint_is_secret(Some(KDE_HINT_SECRET)));
+    }
+
+    #[test]
+    fn ordinary_content_gets_no_mark() {
+        assert!(windows_write_marks(false).is_empty());
+        assert!(macos_write_marks(false).is_empty());
     }
 }

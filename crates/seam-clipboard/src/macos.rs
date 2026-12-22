@@ -33,7 +33,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 struct MacShared {
     write_lock: Mutex<()>,
     last_self_change_count: AtomicIsize,
-    last_self_fp: Mutex<Option<[u8; 32]>>,
+    /// The fingerprint of what Seam wrote last, and whether it wrote it with the private mark.
+    last_self_fp: Mutex<Option<([u8; 32], bool)>>,
     stop: AtomicBool,
     pending: Mutex<Option<(isize, Arc<crate::FilePromise>)>>,
     stop_cv: Condvar,
@@ -183,7 +184,19 @@ fn read_pasteboard_inner() -> Result<Option<ClipboardContent>> {
     })
 }
 
-fn write_pasteboard_inner(content: &ClipboardContent) -> Result<isize> {
+/// Add the private marks to an item before it is written, so content and mark arrive on the
+/// pasteboard in one step. Nothing for ordinary content.
+fn mark_item(item: &NSPasteboardItem, private: bool) -> Result<()> {
+    for name in marks::macos_write_marks(private) {
+        // The type counts by being there; its data is empty by convention.
+        if !item.setString_forType(&NSString::from_str(""), &NSString::from_str(name)) {
+            return Err(anyhow!("NSPasteboardItem setString_forType(private mark) failed"));
+        }
+    }
+    Ok(())
+}
+
+fn write_pasteboard_inner(content: &ClipboardContent, private: bool) -> Result<isize> {
     autoreleasepool(|_| {
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
@@ -191,6 +204,7 @@ fn write_pasteboard_inner(content: &ClipboardContent) -> Result<isize> {
         match content {
             ClipboardContent::Text { plain, html } => {
                 let item = NSPasteboardItem::new();
+                mark_item(&item, private)?;
                 let str_type = unsafe { NSPasteboardTypeString };
                 let ns_plain = NSString::from_str(plain);
                 if !item.setString_forType(&ns_plain, str_type) {
@@ -205,6 +219,21 @@ fn write_pasteboard_inner(content: &ClipboardContent) -> Result<isize> {
                 let array = NSArray::from_retained_slice(&objs);
                 if !pb.writeObjects(&array) {
                     return Err(anyhow!("NSPasteboard writeObjects(text) failed"));
+                }
+            }
+            // A private picture goes as one item, like text, so that it is never on the
+            // pasteboard without its mark. An ordinary one is written as it always was.
+            ClipboardContent::Image { png } if private => {
+                let item = NSPasteboardItem::new();
+                mark_item(&item, private)?;
+                let png_type = unsafe { NSPasteboardTypePNG };
+                if !item.setData_forType(&NSData::with_bytes(png), png_type) {
+                    return Err(anyhow!("NSPasteboardItem setData_forType(png) failed"));
+                }
+                let objs = [ProtocolObject::from_retained(item)];
+                let array = NSArray::from_retained_slice(&objs);
+                if !pb.writeObjects(&array) {
+                    return Err(anyhow!("NSPasteboard writeObjects(private png) failed"));
                 }
             }
             ClipboardContent::Image { png } => {
@@ -222,6 +251,7 @@ fn write_pasteboard_inner(content: &ClipboardContent) -> Result<isize> {
                     let url = NSURL::fileURLWithPath(&ns_path);
                     if let Some(abs_str) = url.absoluteString() {
                         let item = NSPasteboardItem::new();
+                        mark_item(&item, private)?;
                         item.setString_forType(&abs_str, file_url_type);
                         objs.push(ProtocolObject::from_retained(item));
                     }
@@ -245,13 +275,13 @@ impl ClipboardBackend for MacOsClipboard {
         read_pasteboard_marked()
     }
 
-    fn write(&self, content: &ClipboardContent) -> Result<()> {
+    fn write_marked(&self, content: &ClipboardContent, private: bool) -> Result<()> {
         let _lock = self
             .shared
             .write_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let new_count = write_pasteboard_inner(content)?;
+        let new_count = write_pasteboard_inner(content, private)?;
         self.shared
             .last_self_change_count
             .store(new_count, Ordering::Release);
@@ -259,7 +289,7 @@ impl ClipboardBackend for MacOsClipboard {
             .shared
             .last_self_fp
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(quick_content_fingerprint(content));
+            .unwrap_or_else(|e| e.into_inner()) = Some((quick_content_fingerprint(content), private));
         Ok(())
     }
 
@@ -332,10 +362,12 @@ impl ClipboardBackend for MacOsClipboard {
                         if !is_self {
                             let fp_matched = if let Some(expected) = expected_fp {
                                 match read_pasteboard_marked() {
+                                    // The same content with another mark than Seam wrote
+                                    // is a new copy.
                                     Ok(Some(ref current))
-                                        if !current.private
+                                        if current.private == expected.1
                                             && quick_content_fingerprint(&current.content)
-                                                == expected =>
+                                                == expected.0 =>
                                     {
                                         let _wlock = shared
                                             .write_lock

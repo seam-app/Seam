@@ -3353,6 +3353,34 @@ pub(crate) mod tests {
         node_b.shutdown();
     }
 
+    /// The private mark of a clipboard item travels as the name of its transfer. The header is
+    /// the one 0.8.5 writes and reads, byte for byte; only the text of the name differs, and an
+    /// older version shows that text and does nothing else with it.
+    #[test]
+    fn a_marked_transfer_header_is_the_old_header_with_another_name() {
+        let header = |name: &str| BulkTransferHeader {
+            transfer_id: 7,
+            seq: 9,
+            summary_name: name.into(),
+            total_bytes: 5,
+            payload: BulkPayloadHeader::InlineText { plain_len: 5, html_len: 0 },
+        };
+        // As 0.8.5 sends a text: two numbers, the length of the name and the name, the size,
+        // then the kind of payload with its two lengths.
+        let old: &[u8] = &[7, 9, 4, b'T', b'e', b'x', b't', 5, 0, 5, 0];
+        assert_eq!(postcard::to_allocvec(&header("Text")).unwrap(), old);
+        assert_eq!(postcard::from_bytes::<BulkTransferHeader>(old).unwrap(), header("Text"));
+
+        for name in ["Private text", "Copied text", "Private image.png", "Copied image.png"] {
+            let mut marked = vec![7, 9, name.len() as u8];
+            marked.extend_from_slice(name.as_bytes());
+            marked.extend_from_slice(&[5, 0, 5, 0]);
+            assert_eq!(postcard::to_allocvec(&header(name)).unwrap(), marked, "{name}");
+            assert_eq!(postcard::from_bytes::<BulkTransferHeader>(&marked).unwrap(), header(name));
+            assert!(validate_header_caps(&header(name), 1024).is_ok(), "{name} is within every version's limit");
+        }
+    }
+
     #[test]
     fn bulk_rejects_zero_byte_noise_frame_and_fuzz_headers_never_panic() {
         // 1. Fuzz BulkTransferHeader postcard decoder + validate_header_caps.

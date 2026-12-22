@@ -171,7 +171,15 @@ pub trait ClipboardBackend: Send + Sync {
     fn read_marked(&self) -> Result<Option<MarkedContent>>;
 
     /// Write `content` to the clipboard without triggering the `start_watch` callback.
-    fn write(&self, content: &ClipboardContent) -> Result<()>;
+    fn write(&self, content: &ClipboardContent) -> Result<()> {
+        self.write_marked(content, false)
+    }
+
+    /// Write `content`; with `private`, together with this system's own marks that ask the
+    /// system's history and clipboard managers not to keep it (see [`marks`]). A mark that cannot
+    /// be set is an error, and the content is then not left on the clipboard without it.
+    /// [`ClipboardBackend::read_marked`] reports such content as private.
+    fn write_marked(&self, content: &ClipboardContent, private: bool) -> Result<()>;
 
     /// Publish a delayed file representation. A backend error requests eager delivery.
     fn offer_files(&self, _promise: std::sync::Arc<FilePromise>) -> Result<()> {

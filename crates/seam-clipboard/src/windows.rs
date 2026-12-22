@@ -54,10 +54,11 @@ struct SuppressState {
     pending: Mutex<Option<(u32, Arc<crate::FilePromise>)>>,
     write_lock: Mutex<()>,
     last_self_seq: AtomicU32,
-    /// Fast BLAKE3 fingerprint of the content Seam last wrote. Suppresses secondary
-    /// `WM_CLIPBOARDUPDATE` notifications emitted when Windows Clipboard History / Explorer bumps
-    /// the sequence number after Seam's write without changing the actual clipboard payload.
-    last_self_fp: Mutex<Option<[u8; 32]>>,
+    /// Fast BLAKE3 fingerprint of the content Seam last wrote, and whether Seam wrote it with the
+    /// private marks. Suppresses secondary `WM_CLIPBOARDUPDATE` notifications emitted when Windows
+    /// Clipboard History / Explorer bumps the sequence number after Seam's write without changing
+    /// the actual clipboard payload.
+    last_self_fp: Mutex<Option<([u8; 32], bool)>>,
 }
 
 struct WindowUserData {
@@ -216,6 +217,20 @@ fn read_unicode_text() -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+/// Set the private marks on the open, emptied clipboard. They go on before the content, so the
+/// content is never there without them: if one cannot be set, the write ends with the clipboard
+/// still empty. Caller holds an open [`ClipboardGuard`].
+fn set_private_marks(private: bool) -> Result<()> {
+    for (name, data) in marks::windows_write_marks(private) {
+        let format = unsafe { RegisterClipboardFormatW(&HSTRING::from(*name)) };
+        if format == 0 {
+            bail!("RegisterClipboardFormatW failed for a private mark");
+        }
+        set_global_bytes(format, data)?;
+    }
+    Ok(())
+}
+
 /// The content and its mark, read while the clipboard is open, so nobody can change it between.
 fn read_windows_clipboard_marked() -> Result<Option<MarkedContent>> {
     let _guard = ClipboardGuard::open()?;
@@ -301,7 +316,7 @@ impl ClipboardBackend for WindowsClipboard {
         read_windows_clipboard_marked()
     }
 
-    fn write(&self, content: &ClipboardContent) -> Result<()> {
+    fn write_marked(&self, content: &ClipboardContent, private: bool) -> Result<()> {
         let _write_lock = self
             .suppress
             .write_lock
@@ -312,6 +327,7 @@ impl ClipboardBackend for WindowsClipboard {
             let _guard = ClipboardGuard::open()?;
             // SAFETY: Clipboard is open via `ClipboardGuard`.
             unsafe { EmptyClipboard() }.map_err(|e| anyhow!("EmptyClipboard failed: {e}"))?;
+            set_private_marks(private)?;
 
             match content {
                 ClipboardContent::Text { plain, html } => {
@@ -363,7 +379,7 @@ impl ClipboardBackend for WindowsClipboard {
             .suppress
             .last_self_fp
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(quick_content_fingerprint(content));
+            .unwrap_or_else(|e| e.into_inner()) = Some((quick_content_fingerprint(content), private));
         Ok(())
     }
 
@@ -576,9 +592,10 @@ unsafe extern "system" fn clipboard_wnd_proc(
                 if !seq_matched {
                     let fp_matched = if let Some(expected) = expected_fp {
                         match read_windows_clipboard_marked() {
+                            // The same content with another mark than Seam wrote is a new copy.
                             Ok(Some(ref current))
-                                if !current.private
-                                    && quick_content_fingerprint(&current.content) == expected =>
+                                if current.private == expected.1
+                                    && quick_content_fingerprint(&current.content) == expected.0 =>
                             {
                                 let _lock = data
                                     .suppress
@@ -654,6 +671,26 @@ mod tests {
         cb.stop_watch();
     }
 
+    /// The private marks are registered formats. Registering a name only asks the system for
+    /// its number: the clipboard is neither opened nor read nor written.
+    #[test]
+    fn every_private_mark_is_a_format_the_system_registers_and_ordinary_content_has_none() {
+        assert!(marks::windows_write_marks(false).is_empty());
+        let mut seen = std::collections::HashSet::new();
+        for (name, data) in marks::windows_write_marks(true) {
+            let format = unsafe { RegisterClipboardFormatW(&HSTRING::from(*name)) };
+            assert!((0xC000..=0xFFFF).contains(&format), "{name}: {format:#x}");
+            assert!(seen.insert(format), "{name} twice");
+            assert_eq!(data.len(), 4, "{name} is a DWORD");
+            // The reader asks for the same names, so they resolve to the same numbers.
+            assert_eq!(format, unsafe { RegisterClipboardFormatW(&HSTRING::from(*name)) });
+        }
+        assert_eq!(seen.len(), 4);
+        for format in [CF_UNICODETEXT, CF_DIB, CF_HDROP, cf_html_format(), cf_png_format()] {
+            assert!(!seen.contains(&format), "a mark must not replace content");
+        }
+    }
+
     /// Manual test exercising the REAL Windows clipboard (text + HTML + PNG/DIB + CF_HDROP).
     /// Ignored in automated runs so we never overwrite the owner's real clipboard!
     #[test]
@@ -667,7 +704,14 @@ mod tests {
             html: Some("<b>Seam</b> manual test".into()),
         };
         cb.write(&text).unwrap();
-        assert_eq!(cb.read().unwrap(), Some(text));
+        assert_eq!(cb.read().unwrap(), Some(text.clone()));
+        assert!(!cb.read_marked().unwrap().unwrap().private);
+
+        // With the marks: the same content, read back as private.
+        cb.write_marked(&text, true).unwrap();
+        let read = cb.read_marked().unwrap().unwrap();
+        assert_eq!(read.content, text);
+        assert!(read.private);
 
         if let Some(orig) = original {
             let _ = cb.write(&orig);

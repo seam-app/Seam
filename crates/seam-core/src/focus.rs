@@ -478,8 +478,9 @@ pub struct FocusSession {
     // Post-crossing reverse-bounce guard on the focus host.
     entry_guard: Option<EntryEdgeGuard>,
     /// This host's own device has just taken the cursor across this edge and has not reported
-    /// since: when, and how far beyond the edge the crossing move reached.
-    own_crossing: Option<(Edge, u64, f64)>,
+    /// since: when, how far beyond the edge the crossing move reached, and the focus epoch
+    /// the crossing made.
+    own_crossing: Option<(Edge, u64, f64, u64)>,
     reverse_lunge_guard: bool,
     // Who granted this host the cursor, for which epoch and when. See `accepts_handoff_motion`.
     granted_by: Option<(HostId, u64, u64)>,
@@ -1411,6 +1412,7 @@ impl FocusSession {
                     Edge::Left | Edge::Right => rest_dx.abs(),
                     Edge::Top | Edge::Bottom => rest_dy.abs(),
                 },
+                self.focus.epoch,
             ));
             actions.extend(self.carry_handoff_motion(self.local_host, rest_dx, rest_dy));
             self.note_own_motion(now_ms);
@@ -1481,15 +1483,17 @@ impl FocusSession {
     /// [`CROSSING_REVERSE_COOLDOWN_MS`]: if it goes back towards the border by
     /// [`REVERSE_LUNGE_UNITS`] or more and further than the crossing move reached beyond it, it
     /// loses that part. A hand cannot do this: it would have to turn round at full speed
-    /// between two reports. The motion along the border is kept.
+    /// between two reports. The motion along the border is kept. Nothing is cut once the
+    /// focus has changed again since the crossing.
     fn without_reverse_lunge(&mut self, dx: f64, dy: f64, now_ms: u64) -> (f64, f64) {
         if dx == 0.0 && dy == 0.0 {
             return (dx, dy);
         }
-        let Some((edge, at_ms, inward)) = self.own_crossing.take() else {
+        let Some((edge, at_ms, inward, epoch)) = self.own_crossing.take() else {
             return (dx, dy);
         };
         if !self.reverse_lunge_guard
+            || epoch != self.focus.epoch
             || now_ms.saturating_sub(at_ms) > CROSSING_REVERSE_COOLDOWN_MS
         {
             return (dx, dy);
@@ -6017,5 +6021,81 @@ mod tests {
             assert_eq!(rx.on_key(a, key, true, true, b, second), InjectLocal);
             assert_eq!(rx.on_key(a, key, false, true, b, second), InjectLocal);
         }
+    }
+
+    #[test]
+    fn review2_queued_burst_within_in_flight_ms_cuts_genuine_reversal() {
+        let (mac, win) = (h(1), h(2));
+        let layout = Layout::new(
+            1,
+            mac,
+            vec![
+                Placement { host: mac, display_id: 1, gx: 0, gy: 0, w: 1440, h: 900 },
+                Placement { host: win, display_id: 2, gx: 1440, gy: 0, w: 1440, h: 900 },
+            ],
+        );
+        let mut s = FocusSession::new(mac, Os::MacOs);
+        let _ = s.enter_space_as_creator();
+        s.set_last_local_cursor(1, 1410.0, 450.0);
+
+        let (sup, _) = s.on_local_move_at(&layout, Some(1), 1439.0, 450.0, 60.0, 0.0, 1000, |_| true);
+        assert!(sup);
+        assert_eq!(s.active_host(), win);
+
+        // Five genuine reports drained back-to-back within 2 ms of handling time after a stall.
+        let mut last_cum_dx = 0.0;
+        for dx in [20.0, 10.0, -20.0, -60.0] {
+            let (_, acts) = s.on_local_move_at(&layout, Some(1), 720.0, 450.0, dx, 0.0, 1002, |_| true);
+            last_cum_dx = acts.iter().find_map(|a| match a {
+                FocusAction::SendMotion { motion, .. } => Some(motion.cum_dx),
+                _ => None,
+            }).unwrap();
+        }
+        // Fifth report: genuine reversal (-130) must NOT be zeroed.
+        let (_, acts5) = s.on_local_move_at(&layout, Some(1), 720.0, 450.0, -130.0, 0.0, 1002, |_| true);
+        let cum_after = acts5.iter().find_map(|a| match a {
+            FocusAction::SendMotion { motion, .. } => Some(motion.cum_dx),
+            _ => None,
+        });
+        assert_eq!(
+            cum_after,
+            Some(last_cum_dx - 130.0),
+            "genuine queued reversal (-130) was cut by CROSSING_IN_FLIGHT_MS"
+        );
+    }
+
+    #[test]
+    fn review2_stale_own_crossing_survives_focus_change_and_cuts_unrelated_motion() {
+        let (a, b, c) = (h(1), h(2), h(3));
+        let layout = Layout::new(
+            1,
+            a,
+            vec![
+                Placement { host: a, display_id: 1, gx: 0, gy: 0, w: 1440, h: 900 },
+                Placement { host: b, display_id: 2, gx: 1440, gy: 0, w: 1440, h: 900 },
+                Placement { host: c, display_id: 3, gx: 2880, gy: 0, w: 1440, h: 900 },
+            ],
+        );
+        let mut s = FocusSession::new(a, Os::MacOs);
+        let _ = s.enter_space_as_creator();
+        s.set_last_local_cursor(1, 1410.0, 450.0);
+
+        // A crosses Right to B at t=1000.
+        let (sup, _) = s.on_local_move_at(&layout, Some(1), 1439.0, 450.0, 60.0, 0.0, 1000, |_| true);
+        assert!(sup);
+        let epoch_b = s.focus().epoch;
+
+        // B grants focus back to A, then C takes focus (grabbing A without A crossing).
+        let _ = s.on_focus_grant_at(FocusState::new(a, epoch_b + 1), 1, 700.0, 450.0, 1010);
+        let _ = s.on_focus_message(FocusState::new(c, epoch_b + 2), |_| true);
+        assert_eq!(s.active_host(), c);
+
+        // First move on C of -150 is unrelated to the earlier crossing to B and must not be cut.
+        let (_, acts) = s.on_local_move_at(&layout, Some(1), 720.0, 450.0, -150.0, 0.0, 1030, |_| true);
+        let cum_dx = acts.iter().find_map(|act| match act {
+            FocusAction::SendMotion { motion, .. } => Some(motion.cum_dx),
+            _ => None,
+        });
+        assert_eq!(cum_dx, Some(-150.0), "unrelated motion on C was cut by stale own_crossing");
     }
 }

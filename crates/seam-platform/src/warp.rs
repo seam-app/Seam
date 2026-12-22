@@ -26,9 +26,8 @@ pub const PARK_LOCATION_TOLERANCE: f64 = 4.0;
 /// one. A hand that paused for longer starts again from rest.
 pub const HAND_HINT_MS: u64 = 40;
 
-/// How long (milliseconds) after a warp an event that does not look like it carries the warp
-/// displacement still leaves the correction pending. Longer than the 250 ms for which macOS can
-/// hold back local pointer events after a warp.
+/// How long (milliseconds) after a park the focus trace lists every pointer event. Longer than
+/// the 250 ms for which macOS can hold back local pointer events after a warp.
 pub const WARP_SETTLE_MS: u64 = 400;
 
 /// Decide whether the delta `(dx, dy)` carries the warp displacement `jump`, given the delta the
@@ -49,6 +48,41 @@ pub fn split_warp_jump(dx: f64, dy: f64, jump: (f64, f64), hint: (f64, f64)) -> 
     // |e - J - v|^2 < |e - v|^2  <=>  (e - v) . J > |J|^2 / 2
     let along = (dx - hint.0) * jx + (dy - hint.1) * jy;
     (along > (jx * jx + jy * jy) / 2.0).then_some((dx - jx, dy - jy))
+}
+
+/// A sample this close (pixels) to where the cursor was before it was moved counts as measured
+/// from there, whatever the hand did before. The rule of 0.8.0 to 0.8.6-beta.2, kept as it is.
+pub const STALE_SAMPLE_NEAR: f64 = 128.0;
+
+/// Windows: was the pointer sample at `at` measured from `old`, the place the cursor was moved
+/// away from, and not from `new`, where it is now?
+///
+/// Windows computes the position of a hardware move before it calls the low-level hook and
+/// applies it after the hook returns. A sample that was computed while the cursor was still at
+/// `old` and reaches the hook after the cursor was put at `new` (a park, or the placement after
+/// a release) is off by the whole distance between the two. Such a sample has to be recognised
+/// at any speed: until 0.8.6-beta.2 only one within [`STALE_SAMPLE_NEAR`] of `old` was, so a
+/// slow hand's sample was dropped and a fast hand's passed as motion of half a screen.
+///
+/// `hint` is the hand's previous delta (zero from rest) for the one sample that can be such a
+/// leftover, the first after the cursor was moved; `None` for every later one, which is judged
+/// by the old rule alone. With a hint the sample belongs to whichever origin leaves the hand
+/// closer to what it was doing ([`split_warp_jump`]).
+pub fn sample_from_before_move(
+    at: (f64, f64),
+    old: (f64, f64),
+    new: (f64, f64),
+    hint: Option<(f64, f64)>,
+) -> bool {
+    let from_old = (at.0 - old.0, at.1 - old.1);
+    let from_new = (at.0 - new.0, at.1 - new.1);
+    let dist_old = from_old.0.hypot(from_old.1);
+    if dist_old < from_new.0.hypot(from_new.1) && dist_old <= STALE_SAMPLE_NEAR {
+        return true;
+    }
+    hint.is_some_and(|hint| {
+        split_warp_jump(from_new.0, from_new.1, (old.0 - new.0, old.1 - new.1), hint).is_some()
+    })
 }
 
 /// What [`ParkWarpFilter::on_grabbed_move`] made of an event.
@@ -77,7 +111,6 @@ struct PendingWarp {
     /// Sum of the displacements of the warps no event has accounted for yet.
     jump: (f64, f64),
     park: (f64, f64),
-    warped_ms: u64,
 }
 
 /// Tracks park warps and takes their displacement out of the pointer event that carries it.
@@ -100,7 +133,7 @@ impl ParkWarpFilter {
 
     /// The cursor is about to be warped from `from` to `to` (global points). With an unknown
     /// start nothing can be corrected.
-    pub fn note_warp(&mut self, from: Option<(f64, f64)>, to: (f64, f64), now_ms: u64) {
+    pub fn note_warp(&mut self, from: Option<(f64, f64)>, to: (f64, f64), _now_ms: u64) {
         let Some(from) = from.filter(|p| p.0.is_finite() && p.1.is_finite()) else {
             self.pending = None;
             return;
@@ -115,7 +148,6 @@ impl ParkWarpFilter {
         self.pending = Some(PendingWarp {
             jump: (owed.0 + step.0, owed.1 + step.1),
             park: to,
-            warped_ms: now_ms,
         });
     }
 
@@ -142,6 +174,19 @@ impl ParkWarpFilter {
         self.pending.map(|p| p.jump)
     }
 
+    /// Where the cursor was parked by the warp that is still owed, for traces.
+    pub fn pending_park(&self) -> Option<(f64, f64)> {
+        self.pending.map(|p| p.park)
+    }
+
+    /// What the hand is expected to do in an event at `now_ms`: its last delta when that was a
+    /// moment ago, zero from rest.
+    pub fn hand_hint(&self, now_ms: u64) -> (f64, f64) {
+        self.last_hand
+            .filter(|(_, _, at)| now_ms.saturating_sub(*at) <= HAND_HINT_MS)
+            .map_or((0.0, 0.0), |(hx, hy, _)| (hx, hy))
+    }
+
     /// A pointer move seen while grabbed, located at `loc` (global points).
     pub fn on_grabbed_move(&mut self, loc: (f64, f64), dx: f64, dy: f64, now_ms: u64) -> GrabbedMove {
         if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
@@ -158,10 +203,7 @@ impl ParkWarpFilter {
             self.last_hand = Some((dx, dy, now_ms));
             return GrabbedMove::Hand { dx, dy };
         }
-        let hint = self
-            .last_hand
-            .filter(|(_, _, at)| now_ms.saturating_sub(*at) <= HAND_HINT_MS)
-            .map_or((0.0, 0.0), |(hx, hy, _)| (hx, hy));
+        let hint = self.hand_hint(now_ms);
         match split_warp_jump(dx, dy, pending.jump, hint) {
             Some((hand_dx, hand_dy)) => {
                 self.pending = None;
@@ -172,10 +214,12 @@ impl ParkWarpFilter {
                 GrabbedMove::Corrected { dx: hand_dx, dy: hand_dy }
             }
             None => {
-                let small = pending.jump.0.abs() <= MIN_WARP_JUMP && pending.jump.1.abs() <= MIN_WARP_JUMP;
-                if small || now_ms.saturating_sub(pending.warped_ms) > WARP_SETTLE_MS {
-                    self.pending = None;
-                }
+                // The displacement is in the first event made after the warp or in none. An
+                // event located at the park point was made after it, so nothing is owed any
+                // more. Left pending (until 0.8.6-beta.2, for 400 ms and longer), a later
+                // report that turned round sharply was taken for "displacement plus hand" and
+                // went out with the displacement taken off: the cursor leapt the other way.
+                self.pending = None;
                 self.last_hand = Some((dx, dy, now_ms));
                 GrabbedMove::Hand { dx, dy }
             }
@@ -254,20 +298,15 @@ mod tests {
         );
 
         // A system that never adds the displacement: every event is the hand's own, also a
-        // fast reversal, and the correction lapses after the settle time.
+        // sharp reversal, and nothing is owed after the first event at the park point.
         let mut filter = parked((40.0, 0.0));
-        for (i, hand) in [(40.0, 0.0), (35.0, 2.0), (-60.0, 0.0), (-200.0, 5.0)].into_iter().enumerate() {
+        for (i, hand) in [(40.0, 0.0), (35.0, 2.0), (-60.0, 0.0), (-480.0, 5.0)].into_iter().enumerate() {
             assert_eq!(
                 filter.on_grabbed_move(PARK, hand.0, hand.1, 1_008 + 8 * i as u64),
                 GrabbedMove::Hand { dx: hand.0, dy: hand.1 }
             );
+            assert_eq!(filter.pending_jump(), None);
         }
-        assert_eq!(filter.pending_jump(), Some(JUMP));
-        assert!(matches!(
-            filter.on_grabbed_move(PARK, 3.0, 0.0, 1_001 + WARP_SETTLE_MS),
-            GrabbedMove::Hand { .. }
-        ));
-        assert_eq!(filter.pending_jump(), None);
     }
 
     #[test]
@@ -325,5 +364,70 @@ mod tests {
             GrabbedMove::Hand { dx: 2.0, dy: 0.0 }
         );
         assert_eq!(filter.pending_jump(), None);
+    }
+
+    #[test]
+    fn a_sample_measured_from_before_the_cursor_was_moved_is_recognised_at_any_speed() {
+        // Windows, 1920 x 1080: crossing at the right edge, parked at the centre.
+        let (old, new) = ((1919.0, 500.0), (960.0, 540.0));
+        for hand in [(1.0, 0.0), (30.0, 4.0), (120.0, -15.0), (129.0, 0.0), (300.0, 20.0), (430.0, 0.0)] {
+            let stale = (old.0 + hand.0, old.1 + hand.1);
+            let fresh = (new.0 + hand.0, new.1 + hand.1);
+            // The hand keeps doing what it did in the report before.
+            assert!(sample_from_before_move(stale, old, new, Some(hand)), "stale {hand:?}");
+            assert!(!sample_from_before_move(fresh, old, new, Some(hand)), "fresh {hand:?}");
+            // From rest, or with nothing known about the hand.
+            assert!(sample_from_before_move(stale, old, new, Some((0.0, 0.0))), "stale from rest {hand:?}");
+            assert!(!sample_from_before_move(fresh, old, new, Some((0.0, 0.0))), "fresh from rest {hand:?}");
+            // The rule until 0.8.6-beta.2: only a slow hand's leftover was recognised.
+            let slow = hand.0.hypot(hand.1) <= STALE_SAMPLE_NEAR;
+            assert_eq!(sample_from_before_move(stale, old, new, None), slow, "old rule {hand:?}");
+            assert!(!sample_from_before_move(fresh, old, new, None));
+        }
+        // A fast hand that stops with the crossing: the old rule still holds next to the hint.
+        assert!(sample_from_before_move((old.0 + 5.0, old.1), old, new, Some((640.0, 0.0))));
+        // The limit: a hand that slows by more than half the distance in one report, and by
+        // too little for the old rule. Taken for fresh motion, as every such sample was before.
+        assert!(!sample_from_before_move((old.0 + 140.0, old.1), old, new, Some((640.0, 0.0))));
+        // The other limit: a fresh report that grows by more than half the distance.
+        assert!(sample_from_before_move((new.0 + 520.0, new.1), old, new, Some((30.0, 0.0))));
+    }
+
+    #[test]
+    fn review_mac_no_jump_sharp_reversal_within_settle_must_not_be_inverted() {
+        // Mac 1440x900 crosses right edge (1439, 300) -> parked at (720, 450), jump = (-719, 150).
+        // System does NOT add the warp displacement (e.g. trackpad / MacWarp::NoJump),
+        // or the first post-warp event was uncorrected so `pending` stays armed for 400 ms.
+        let mut filter = parked((50.0, 0.0));
+        // Normal motion on Windows right after crossing (no warp jump added):
+        assert_eq!(
+            filter.on_grabbed_move(PARK, 50.0, 0.0, 1_008),
+            GrabbedMove::Hand { dx: 50.0, dy: 0.0 }
+        );
+        // 8 ms later (within WARP_SETTLE_MS = 400 ms), user flicks sharply back left (-340 pt):
+        let got = filter.on_grabbed_move(PARK, -340.0, 0.0, 1_016);
+        assert_eq!(
+            got,
+            GrabbedMove::Hand { dx: -340.0, dy: 0.0 },
+            "genuine sharp reverse flick was inverted into opposite-direction jump: {got:?}"
+        );
+    }
+
+    /// Known limit, kept as a record (review of 2026-12-21). A displacement that came in two
+    /// halves, both in events located at the park point, is not recognised: each half passes
+    /// as the hand's. No measurement shows macOS doing this (the displacement is the
+    /// difference between two cursor positions, so one event holds all of it), and telling a
+    /// half from a sharp turn of the hand would cost real motion. The focus trace lists every
+    /// move of the 400 ms after a park, so one session on hardware settles it.
+    #[test]
+    fn a_displacement_split_over_two_reports_is_not_recognised() {
+        let mut filter = parked((100.0, 0.0));
+        let half = (JUMP.0 / 2.0 + 100.0, JUMP.1 / 2.0);
+        for at in [1_008, 1_016] {
+            assert_eq!(
+                filter.on_grabbed_move(PARK, half.0, half.1, at),
+                GrabbedMove::Hand { dx: half.0, dy: half.1 }
+            );
+        }
     }
 }
