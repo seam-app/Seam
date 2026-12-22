@@ -157,7 +157,7 @@ sudo sh /usr/share/seam/wayland-control.sh enable
 [Releases page](https://github.com/seam-app/Seam/releases), for example:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/seam-app/Seam/main/scripts/install-linux.sh | SEAM_VERSION=0.8.6-beta.2 bash
+curl -fsSL https://raw.githubusercontent.com/seam-app/Seam/main/scripts/install-linux.sh | SEAM_VERSION=0.8.6-beta.3 bash
 ```
 
 **Firewall** with `ufw` (Ubuntu, Linux Mint):
