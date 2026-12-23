@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod bridge;
+mod update_attempt;
 mod updater;
 
 use std::sync::Mutex;
@@ -85,7 +86,10 @@ impl TrayController {
         let desired_stay = (format!("Stay on {host_name}"), staying, staying || others);
         let staying_tooltip = format!("Seam · Staying on {host_name}");
 
+        // An update that did not take waits here while the window is closed (see `starts_hidden`).
+        let update_failed = !upd["failed"].is_null();
         let desired_tooltip = match upd_state {
+            _ if update_failed => "Seam · Update not installed",
             "ready" => "Seam · Restart to update",
             "available" | "downloading" => "Seam · Update available",
             "error" if avail.is_some() => "Seam · Update available",
@@ -93,7 +97,8 @@ impl TrayController {
             _ => "Seam",
         };
 
-        let desired_dot = matches!(upd_state, "available" | "ready")
+        let desired_dot = update_failed
+            || matches!(upd_state, "available" | "ready")
             || (upd_state == "error" && avail.is_some());
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,6 +290,10 @@ fn main() {
     // here, without a window, a tray icon or the single-instance check.
     #[cfg(feature = "real-engine")]
     seam_daemon::run_helper_process_if_asked();
+    // Only with `SEAM_TRACE_FOCUS=1`: the focus trace goes to a file in the configuration
+    // folder. Without the variable this does nothing.
+    #[cfg(feature = "real-engine")]
+    seam_daemon::start_focus_trace_file_if_asked();
     let login = tauri_plugin_autostart::Builder::new()
         .app_name("Seam")
         .arg("--background");
@@ -346,13 +355,16 @@ fn main() {
                 })
                 .build(app)?;
             app.manage(TrayController::new(menu, active, stay, base_icon));
-            if let Err(message) = bridge::attach(app.handle(), startup_effect.show_updated_notice) {
+            if let Err(message) = bridge::attach(app.handle(), &startup_effect) {
                 // A release build has no console, so without this the app would just vanish.
                 show_fatal_error(&message);
                 std::process::exit(1);
             }
-            let start_hidden = startup_effect.start_hidden
-                || std::env::args_os().any(|arg| arg == "--background");
+            let start_hidden = update_attempt::starts_hidden(
+                startup_effect.start_hidden,
+                std::env::args_os().any(|arg| arg == update_attempt::BACKGROUND_ARG),
+                startup_effect.failure.is_some(),
+            );
             if start_hidden {
                 hide_window(app.handle());
             } else {
@@ -412,7 +424,9 @@ fn main() {
             bridge::restart_audio,
             updater::check_update,
             updater::install_update,
-            updater::set_update_channel
+            updater::set_update_channel,
+            updater::dismiss_update_failure,
+            updater::open_update_download_page
         ])
         .build(tauri::generate_context!())
         .expect("could not build Seam")

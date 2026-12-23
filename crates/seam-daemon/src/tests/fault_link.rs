@@ -144,8 +144,7 @@ impl FaultLink {
     /// A relay between the computers listening at `a` and `b`. `net` (1 to 250) must be unique
     /// among the links alive in this process: it picks the relay's own loopback addresses.
     pub fn start(a: SocketAddr, b: SocketAddr, net: u8) -> Self {
-        let face_a = Ipv4Addr::new(127, 77, net, 1);
-        let face_b = Ipv4Addr::new(127, 77, net, 2);
+        let (face_a, face_b) = super::ports::faces(net);
         let now = Instant::now();
         let inner = Arc::new(Inner {
             a,
@@ -227,7 +226,21 @@ impl FaultLink {
         {
             let mut state = self.inner.state.lock().unwrap();
             let [n0, n1, n2, n3] = state.face_a.octets();
-            state.face_a = Ipv4Addr::new(n0, n1, n2, n3 + 2);
+            // The engines already own their ports. Pick a fresh usable face for this port.
+            let port = self.inner.b.port();
+            let mut next = n3;
+            loop {
+                next = next.checked_add(2).expect("fault link exhausted its loopback faces");
+                let face = Ipv4Addr::new(n0, n1, n2, next);
+                match super::ports::probe(face, port) {
+                    Ok(()) => {
+                        state.face_a = face;
+                        break;
+                    }
+                    Err(error) if next == 255 => panic!("cannot bind moved face {face}:{port}: {error}"),
+                    Err(_) => continue,
+                }
+            }
             state.face_a_gen += 1;
             state.reset_gen += 1;
         }
@@ -570,11 +583,11 @@ fn relay(inner: Arc<Inner>, mut from: TcpStream, mut to: TcpStream, a_to_b: bool
 #[test]
 #[cfg_attr(not(windows), ignore = "the relay needs every 127.x.y.z address, which only Windows gives")]
 fn a_stream_that_stood_still_is_in_flight_until_the_retransmission() {
-    let ip = |last: u8| IpAddr::V4(Ipv4Addr::new(127, 78, 250, last));
-    // Computer B listens; computer A only needs a port number of its own for the relay's face.
-    let listener_b = TcpListener::bind((ip(2), 0)).unwrap();
-    let port_a = TcpListener::bind((ip(1), 0)).unwrap();
-    let (a, b) = (port_a.local_addr().unwrap(), listener_b.local_addr().unwrap());
+    let ips = [Ipv4Addr::new(127, 78, 250, 1), Ipv4Addr::new(127, 78, 250, 2)];
+    let ports = super::ports::relay_ports(&ips, &[(0, 1, 250)]);
+    let a = SocketAddr::from((ips[0], ports[0]));
+    let b = SocketAddr::from((ips[1], ports[1]));
+    let listener_b = TcpListener::bind(b).unwrap();
     let link = FaultLink::start(a, b, 250);
     let mut from_a = TcpStream::connect(link.toward_a()).unwrap();
     let (mut at_b, _) = listener_b.accept().unwrap();

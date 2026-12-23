@@ -11,6 +11,9 @@ pub mod link_profile;
 pub(crate) mod link_diagnostics;
 pub mod mock;
 pub(crate) mod overlay_diagnostics;
+pub(crate) mod cursor_return_diagnostics;
+mod focus_trace_file;
+pub use focus_trace_file::start_focus_trace_file_if_asked;
 pub mod password_vault;
 pub mod space;
 pub mod types;
@@ -3276,6 +3279,7 @@ mod tests {
     mod layout_profiles;
     mod linux_identity;
     mod pointer_overlay;
+    mod ports;
     mod random_stress;
     mod reliable_input;
     mod review_fixes;

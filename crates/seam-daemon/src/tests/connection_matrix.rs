@@ -49,10 +49,6 @@ fn next_net() -> u8 {
     NEXT_NET.fetch_add(1, Ordering::Relaxed) % 250 + 1
 }
 
-fn free_port(ip: Ipv4Addr) -> u16 {
-    std::net::TcpListener::bind((ip, 0)).unwrap().local_addr().unwrap().port()
-}
-
 fn pace(at: Instant) {
     loop {
         let left = at.saturating_duration_since(Instant::now());
@@ -89,15 +85,19 @@ impl Rig {
         // side by side can never be handed the same port and end up in each other's Space.
         let own = next_net();
         let ips: Vec<Ipv4Addr> = (0..n).map(|i| Ipv4Addr::new(127, 78, own, i as u8 + 1)).collect();
-        let ports: Vec<u16> = ips.iter().map(|ip| free_port(*ip)).collect();
-        let addr = |i: usize| SocketAddr::new(IpAddr::V4(ips[i]), ports[i]);
-        let mut links = Vec::new();
+        let mut routes = Vec::new();
         for lo in 0..n {
             for hi in lo + 1..n {
                 let (a, b) = if flip { (hi, lo) } else { (lo, hi) };
-                links.push((a, b, FaultLink::start(addr(a), addr(b), next_net())));
+                routes.push((a, b, next_net()));
             }
         }
+        let ports = super::ports::relay_ports(&ips, &routes);
+        let addr = |i: usize| SocketAddr::new(IpAddr::V4(ips[i]), ports[i]);
+        let links = routes
+            .into_iter()
+            .map(|(a, b, net)| (a, b, FaultLink::start(addr(a), addr(b), net)))
+            .collect();
         let hosts: Vec<Host> = (0..n)
             .map(|i| {
                 let id = Uuid::from_u128(9_100 + (n - i) as u128);

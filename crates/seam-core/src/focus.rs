@@ -38,6 +38,12 @@ pub const REVERSE_LUNGE_UNITS: f64 = 120.0;
 /// post-crossing reverse cooldown so deliberate quick returns remain responsive.
 pub const CROSSING_INWARD_CLEAR_PX: f64 = 8.0;
 
+/// For this long after a `FocusGrant`, a report of this host's own device whose motion does not
+/// explain its place is doubted: the entry placement is asynchronous on some systems, and until
+/// it lands reports can still carry the place where the cursor was parked, far from the entry
+/// point. Such a report is known by what follows it: the next one is back at the entry point.
+pub const ENTRY_PLACEMENT_SETTLE_MS: u64 = 50;
+
 /// Maximum number of local triggering/follow-up events buffered while waiting (~1 RTT) for
 /// `FocusGrant` after sending `FocusTake`.
 pub const MAX_PENDING_TAKE_EVENTS: usize = 64;
@@ -390,6 +396,23 @@ struct EntryEdgeGuard {
     entered_at_ms: u64,
     inward_cleared_x: bool,
     inward_cleared_y: bool,
+    /// The last place the guard took as the cursor's: the entry point at first.
+    seen_x: f64,
+    seen_y: f64,
+    /// Early reports whose place their own motion did not explain, as long as each one goes on
+    /// from the one before. They count as long as they last, and not at all once a report
+    /// jumps back.
+    doubted: Option<DoubtedReports>,
+}
+
+/// See [`EntryEdgeGuard::doubted`]: where the last of them was, and what they would clear.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DoubtedReports {
+    display_id: u32,
+    x: f64,
+    y: f64,
+    inward_x: bool,
+    inward_y: bool,
 }
 
 impl EntryEdgeGuard {
@@ -401,13 +424,65 @@ impl EntryEdgeGuard {
             entered_at_ms,
             inward_cleared_x: false,
             inward_cleared_y: false,
+            seen_x: x,
+            seen_y: y,
+            doubted: None,
         }
+    }
+
+    /// A report of this host's own device, located at `(x, y)` after moving by `(dx, dy)`.
+    /// Returns `false` when the guard is over, as [`Self::note_cursor`] does.
+    ///
+    /// A report whose own motion explains its place counts at once, with room for a system
+    /// that speeds the pointer up or joins reports. After [`ENTRY_PLACEMENT_SETTLE_MS`] every
+    /// report counts. An early report far from where the cursor can be is doubted, and so is
+    /// every report that goes on from it: together they count like any others (a hand that
+    /// really is there may return at once), until a report jumps back to where the guard has
+    /// the cursor. Then they showed the place from before the entry placement, and never count.
+    #[allow(clippy::too_many_arguments)]
+    fn note_local_report(&mut self, display_id: u32, x: f64, y: f64, dx: f64, dy: f64, now_ms: u64) -> bool {
+        let reaches = |from: (u32, f64, f64), factor: f64, room: f64| {
+            from.0 == display_id
+                && (x - from.1).abs() <= dx.abs() * factor + room
+                && (y - from.2).abs() <= dy.abs() * factor + room
+        };
+        let settled = now_ms.saturating_sub(self.entered_at_ms) >= ENTRY_PLACEMENT_SETTLE_MS;
+        if let Some(mut doubted) = self.doubted.take() {
+            if reaches((doubted.display_id, doubted.x, doubted.y), 2.0, 48.0) {
+                doubted.x = x;
+                doubted.y = y;
+                doubted.inward_x |= (x - self.x).abs() >= CROSSING_INWARD_CLEAR_PX;
+                doubted.inward_y |= (y - self.y).abs() >= CROSSING_INWARD_CLEAR_PX;
+                if !settled {
+                    self.doubted = Some(doubted);
+                    return true;
+                }
+                // They went on past the time a placement takes: the cursor is there.
+                self.inward_cleared_x |= doubted.inward_x;
+                self.inward_cleared_y |= doubted.inward_y;
+                return self.note_cursor(display_id, x, y);
+            }
+            // Jumped back, or somewhere else: what they showed was not the cursor.
+        }
+        if settled || reaches((self.display_id, self.seen_x, self.seen_y), 1.5, 24.0) {
+            return self.note_cursor(display_id, x, y);
+        }
+        self.doubted = Some(DoubtedReports {
+            display_id,
+            x,
+            y,
+            inward_x: display_id == self.display_id && (x - self.x).abs() >= CROSSING_INWARD_CLEAR_PX,
+            inward_y: display_id == self.display_id && (y - self.y).abs() >= CROSSING_INWARD_CLEAR_PX,
+        });
+        true
     }
 
     fn note_cursor(&mut self, display_id: u32, x: f64, y: f64) -> bool {
         if display_id != self.display_id {
             return false;
         }
+        self.seen_x = x;
+        self.seen_y = y;
         if (x - self.x).abs() >= CROSSING_INWARD_CLEAR_PX {
             self.inward_cleared_x = true;
         }
@@ -427,12 +502,16 @@ impl EntryEdgeGuard {
             return false;
         }
         const SEAM_MATCH_TOLERANCE_PX: f64 = 2.0;
+        // Doubted reports that are still going on count: the report at the seam came from them.
+        let doubted = self.doubted.filter(|d| d.display_id == self.display_id);
         match edge {
             Edge::Left | Edge::Right => {
-                !self.inward_cleared_x && (x - self.x).abs() <= SEAM_MATCH_TOLERANCE_PX
+                !(self.inward_cleared_x || doubted.is_some_and(|d| d.inward_x))
+                    && (x - self.x).abs() <= SEAM_MATCH_TOLERANCE_PX
             }
             Edge::Top | Edge::Bottom => {
-                !self.inward_cleared_y && (y - self.y).abs() <= SEAM_MATCH_TOLERANCE_PX
+                !(self.inward_cleared_y || doubted.is_some_and(|d| d.inward_y))
+                    && (y - self.y).abs() <= SEAM_MATCH_TOLERANCE_PX
             }
         }
     }
@@ -1203,6 +1282,8 @@ impl FocusSession {
         if x.is_finite() && y.is_finite() {
             self.last_local_cursor = (display_id, x, y);
             if let Some(ref mut guard) = self.entry_guard {
+                // A place the caller knows: nothing about it is in doubt.
+                guard.doubted = None;
                 if !guard.note_cursor(display_id, x, y) {
                     self.entry_guard = None;
                 }
@@ -1358,7 +1439,16 @@ impl FocusSession {
                 return (false, Vec::new());
             };
             let previous = self.last_local_cursor;
-            self.set_last_local_cursor(display_id, local_x, local_y);
+            if local_x.is_finite() && local_y.is_finite() {
+                // Where the report says the cursor is, it is. What the guard makes of it is
+                // the guard's own matter.
+                self.last_local_cursor = (display_id, local_x, local_y);
+                if let Some(ref mut guard) = self.entry_guard {
+                    if !guard.note_local_report(display_id, local_x, local_y, dx, dy, now_ms) {
+                        self.entry_guard = None;
+                    }
+                }
+            }
             let Some((edge, target)) = check_local_exit_with_edge(
                 layout,
                 self.local_host,
@@ -4710,6 +4800,148 @@ mod tests {
         );
         assert_eq!(sb.active_host(), a);
         assert!(!ret_expired.is_empty());
+    }
+
+    #[test]
+    fn review_pre_placement_park_report_must_not_disarm_entry_edge_guard() {
+        // Windows (A, left) -> Mac (B, right): Mac enters at left edge (0.0, 400.0) at t = 1000.
+        // Before macOS WindowServer applies the asynchronous `place_entry` event (<= 30 ms),
+        // the capture tap delivers a local move still located at the old park point (720.0, 450.0).
+        // That stale pre-placement location must NOT mark `inward_cleared_x = true` and disarm
+        // the 150 ms reverse-bounce guard once `place_entry` lands at x = 0.0.
+        let a = h(1);
+        let b = h(2);
+        let layout = Layout::new(
+            1,
+            a,
+            vec![
+                Placement { host: a, display_id: 1, gx: 0, gy: 0, w: 1920, h: 1080 },
+                Placement { host: b, display_id: 2, gx: 1920, gy: 0, w: 1440, h: 900 },
+            ],
+        );
+
+        let mut sb = FocusSession::new(b, Os::MacOs);
+        let _ = sb.on_focus_grant_at(FocusState { host: b, epoch: 5, driver: b }, 2, 0.0, 400.0, 1000);
+        assert!(sb.is_focus());
+
+        // 1. Pre-placement trackpad report still located at the Mac park center (720, 450).
+        let (sup_pre, acts_pre) =
+            sb.on_local_move_at(&layout, Some(2), 720.0, 450.0, 15.0, 0.0, 1005, |p| p == a);
+        assert!(!sup_pre);
+        assert!(acts_pre.is_empty());
+
+        // 2. Placement lands at (0.0, 400.0); 25 ms later a tiny negative jitter arrives at x = 0.
+        //    Within CROSSING_REVERSE_COOLDOWN_MS (150 ms) this should still be suppressed by
+        //    EntryEdgeGuard, not bounce focus back to A in 30 ms.
+        let (sup_bounce, acts_bounce) =
+            sb.on_local_move_at(&layout, Some(2), 0.0, 400.0, -2.0, 0.0, 1030, |p| p == a);
+        assert!(
+            !sup_bounce && acts_bounce.is_empty() && sb.is_focus(),
+            "stale pre-placement park report disarmed EntryEdgeGuard and bounced focus back to A in 30 ms"
+        );
+    }
+
+    /// The other side of the rule above: what worked before it still works the same way.
+    #[test]
+    fn entry_guard_still_clears_for_a_real_quick_return_and_for_a_placement_that_never_lands() {
+        let a = h(1);
+        let b = h(2);
+        let layout = Layout::new(
+            1,
+            a,
+            vec![
+                Placement { host: a, display_id: 1, gx: 0, gy: 0, w: 1920, h: 1080 },
+                Placement { host: b, display_id: 2, gx: 1920, gy: 0, w: 1440, h: 900 },
+            ],
+        );
+        let entered = || {
+            let mut sb = FocusSession::new(b, Os::MacOs);
+            let _ = sb.on_focus_grant_at(FocusState { host: b, epoch: 5, driver: b }, 2, 0.0, 400.0, 1000);
+            sb
+        };
+
+        // A hand that goes inward and straight back out, all within the settle time: each
+        // report is where its own motion put the cursor, so the guard clears as it always did.
+        let mut quick = entered();
+        let (sup, acts) = quick.on_local_move_at(&layout, Some(2), 40.0, 400.0, 40.0, 0.0, 1008, |p| p == a);
+        assert!(!sup && acts.is_empty());
+        let (sup, acts) = quick.on_local_move_at(&layout, Some(2), 0.0, 400.0, -60.0, 0.0, 1016, |p| p == a);
+        assert!(sup && !acts.is_empty() && !quick.is_focus(), "a real quick return must cross at once");
+
+        // The first report after the placement is already far inside: one large report.
+        let mut flick = entered();
+        let _ = flick.on_local_move_at(&layout, Some(2), 300.0, 400.0, 300.0, 0.0, 1008, |p| p == a);
+        let (sup, _) = flick.on_local_move_at(&layout, Some(2), 0.0, 400.0, -400.0, 0.0, 1016, |p| p == a);
+        assert!(sup && !flick.is_focus());
+
+        // A report at the park point after the settle time: the placement never landed and the
+        // cursor is really there. It counts, as before.
+        let mut never = entered();
+        let at = 1000 + ENTRY_PLACEMENT_SETTLE_MS;
+        let _ = never.on_local_move_at(&layout, Some(2), 720.0, 450.0, 15.0, 0.0, at, |p| p == a);
+        assert_eq!(never.last_local_cursor(), (2, 720.0, 450.0));
+        let (sup, _) = never.on_local_move_at(&layout, Some(2), 0.0, 400.0, -2.0, 0.0, at + 8, |p| p == a);
+        assert!(sup && !never.is_focus(), "the guard was cleared by a cursor that is really far inside");
+
+        // Several reports from before the placement, each going on from the one before (the
+        // cursor moves freely from the park point), and then the placement: none of them counts.
+        let mut stale = entered();
+        let _ = stale.on_local_move_at(&layout, Some(2), 720.0, 450.0, 15.0, 0.0, 1004, |p| p == a);
+        let _ = stale.on_local_move_at(&layout, Some(2), 735.0, 450.0, 15.0, 0.0, 1012, |p| p == a);
+        let (sup, acts) = stale.on_local_move_at(&layout, Some(2), 0.0, 400.0, -2.0, 0.0, 1030, |p| p == a);
+        assert!(!sup && acts.is_empty() && stale.is_focus(), "reports from before the placement disarmed the guard");
+        // The same after the settle time, when the hand rested in between.
+        let mut rested = entered();
+        let _ = rested.on_local_move_at(&layout, Some(2), 720.0, 450.0, 15.0, 0.0, 1004, |p| p == a);
+        let (sup, _) = rested.on_local_move_at(&layout, Some(2), 0.0, 400.0, -2.0, 0.0, 1100, |p| p == a);
+        assert!(!sup && rested.is_focus());
+
+        // A report far inside that its delta does not explain (reports were joined or missed),
+        // and a return from there: the return goes on from it, so nothing holds it back.
+        let mut joined = entered();
+        let _ = joined.on_local_move_at(&layout, Some(2), 200.0, 400.0, 10.0, 0.0, 1008, |p| p == a);
+        let _ = joined.on_local_move_at(&layout, Some(2), 150.0, 400.0, -50.0, 0.0, 1016, |p| p == a);
+        let (sup, _) = joined.on_local_move_at(&layout, Some(2), 0.0, 400.0, -150.0, 0.0, 1024, |p| p == a);
+        assert!(sup && !joined.is_focus(), "a real return after joined reports was held back");
+
+        // An early report at the park point is still where the session has the cursor, and
+        // what the injector reports afterwards counts at once.
+        let mut placed = entered();
+        let _ = placed.on_local_move_at(&layout, Some(2), 720.0, 450.0, 15.0, 0.0, 1005, |p| p == a);
+        assert_eq!(placed.last_local_cursor(), (2, 720.0, 450.0));
+        placed.set_last_local_cursor(2, 30.0, 400.0);
+        let (sup, _) = placed.on_local_move_at(&layout, Some(2), 0.0, 400.0, -40.0, 0.0, 1020, |p| p == a);
+        assert!(sup && !placed.is_focus());
+    }
+
+    #[test]
+    fn review_accelerated_or_coalesced_inward_move_within_50ms_must_not_block_quick_return() {
+        // Within ENTRY_PLACEMENT_SETTLE_MS (50 ms), pointer acceleration or X11 query_pointer
+        // coalescing can yield a cursor position further inward than |dx| + 8 px (e.g. x = 25
+        // with dx = 10). Once predates_placement rejects that first report, seen_x stays at 0,
+        // so every further inward report (x = 45, dx = 20) also fails for the whole 50 ms and
+        // a deliberate quick return to x = 0 is held back for up to 150 ms.
+        let a = h(1);
+        let b = h(2);
+        let layout = Layout::new(
+            1,
+            a,
+            vec![
+                Placement { host: a, display_id: 1, gx: 0, gy: 0, w: 1920, h: 1080 },
+                Placement { host: b, display_id: 2, gx: 1920, gy: 0, w: 1440, h: 900 },
+            ],
+        );
+        let mut sb = FocusSession::new(b, Os::MacOs);
+        let _ = sb.on_focus_grant_at(FocusState { host: b, epoch: 5, driver: b }, 2, 0.0, 400.0, 1000);
+
+        let _ = sb.on_local_move_at(&layout, Some(2), 25.0, 400.0, 10.0, 0.0, 1008, |p| p == a);
+        let _ = sb.on_local_move_at(&layout, Some(2), 45.0, 400.0, 20.0, 0.0, 1016, |p| p == a);
+        let _ = sb.on_local_move_at(&layout, Some(2), 38.0, 400.0, -7.0, 0.0, 1030, |p| p == a);
+        let (sup, acts) = sb.on_local_move_at(&layout, Some(2), 0.0, 400.0, -38.0, 0.0, 1055, |p| p == a);
+        assert!(
+            sup && !acts.is_empty() && !sb.is_focus(),
+            "legitimate quick return after accelerated/coalesced inward move must not be held back"
+        );
     }
 
     #[test]

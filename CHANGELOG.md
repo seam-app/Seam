@@ -10,6 +10,19 @@ notice in the app show, so it must be readable in fifteen seconds:
 - No Markdown beyond the bullets (no bold, code or links): the app shows this text as it is.
 - Everything else, with every number and caveat, goes under `### Details` in the same section.
 
+## 0.8.6-beta.4 (2026-12-23, protocol 8)
+- Better: an attempt to stop the pointer freezing at the border when it comes back to a Mac on a sharp move. Not proven yet.
+- Fixed: the pointer could bounce straight back over the border it had just crossed.
+- Fixed: when Windows refuses an update, Seam stays open and says why, instead of closing without a word.
+- New: if an update did not install, Seam says so at the next start and offers a way out.
+
+These changes were tested by machine only, not yet on real computers. Please report if the pointer still freezes.
+Works with 0.8.0 and newer. Every computer should update to get all the fixes.
+
+### Details
+Only what is new since 0.8.6-beta.3. The full list for 0.8.6, with details, is further down.
+- On a Mac, Seam keeps a small file, cursor-return.tsv, in its settings folder: one row of numbers for each time the pointer comes home. It holds no positions, names or text, stays on the computer, and helps to find the cause if the pointer still freezes.
+
 ## 0.8.6-beta.3 (2026-12-22, protocol 8)
 - Fixed: a sharp move from a Windows computer's mouse could throw the pointer half a screen too far on the other computer.
 - Fixed: on a Mac, a sharp move to another computer and straight back could send the pointer the wrong way.
@@ -36,6 +49,10 @@ Works with 0.8.0 to 0.8.5; computers can update one at a time. Each fix and Stay
 
 ### Details
 The summary above groups these, as they were written when each was added:
+- Attempt, unmeasured: on a Mac, the pointer could stand still at the border when it came back from another computer on a sharp move. The cause is not proven. Seam now clears the quarter second in which macOS may ignore the hand after a pointer warp, and if the pointer still does not follow the hand right after it comes home, Seam moves it itself for up to two seconds.
+- Fixed (simulated): the pointer could bounce straight back over the border it had just crossed.
+- Fixed: on a Windows computer where Smart App Control (or other security software) refuses the Seam installer, an update made Seam disappear without a word and the old version came back. Seam now asks Windows first. If Windows refuses, Seam stays open and working, and says that Windows did not allow the installer and why. Seam does not go around the refusal: until Seam's installer is signed, such a computer stays on its version. Not yet tested on a real computer.
+- Better: when an update closes Seam and the old version is still there afterwards, Seam says so at the next start and offers to try again or to open the download page. Each update attempt is written to update-log.tsv in the settings folder (versions and error numbers only). Not yet tested on a real computer.
 - Fixed: turning off "Allow new computers" and removing a computer now take effect on the network at once. Before, they waited for the settings file to be saved: a computer could still join in that moment, and if the file could not be saved, joining stayed open or the removed computer stayed in while the app showed otherwise. If turning joining on cannot be saved, it stays off and the app says so.
 - New: "By meaning" in Settings → Input. Shortcuts from a Mac keyboard do on a PC what they do on the Mac, and the other way round (copy, paste, switching apps, moving by words). Off unless you choose it; set it on the computer you control.
 - New: Seam for Linux (64-bit Intel and AMD) as an AppImage, a .deb and an .rpm. Experimental: so far it was tested by machine only, never on a real Linux desktop. It is built for X11 sessions; in a Wayland session the other computers can control it, and it does not control them yet.

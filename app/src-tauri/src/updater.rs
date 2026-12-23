@@ -15,6 +15,9 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
 use crate::bridge::Reply;
+use crate::update_attempt::{
+    self, AttemptOutcome, BlockCode, ExeKind, FailureReason, LogRow, UpdateFailure,
+};
 
 /// Manifest of the newest released version. GitHub's "latest" never points at a pre-release, so
 /// this URL only ever announces stable versions. It is also the endpoint in `tauri.conf.json`.
@@ -180,6 +183,16 @@ pub struct UpdateSnapshot {
     /// to get it. See `installs_its_own_updates`.
     #[serde(default)]
     pub manual: bool,
+    /// An update that was started and did not take: Seam closed for it (or could not start the
+    /// installer) and the old version runs again. `null` at every other time. Set once, at the
+    /// start after the attempt; it stays until the person dismisses it or starts an update again.
+    #[serde(default)]
+    pub failed: Option<UpdateFailure>,
+    /// With `state` = `"error"` after an install that Windows refused before Seam closed: what
+    /// kind of refusal it was. `null` for every other error and in every other state. Seam is
+    /// still running and unchanged when this is set.
+    #[serde(default)]
+    pub blocked: Option<BlockCode>,
 }
 
 /// What `begin_download` answers on a copy that does not install updates itself.
@@ -204,15 +217,24 @@ pub fn installs_its_own_updates(linux: bool, appimage: bool) -> bool {
 pub struct RestartMarker {
     pub from_version: String,
     pub hidden: bool,
+    /// The version being installed. Markers of 0.8.6-beta.3 and older do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_version: Option<String>,
+    /// Set when the installer could not be started and Seam restarted itself to say so: a
+    /// fixed word or an error number, never a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_error: Option<String>,
 }
 
 /// Result of consuming any pending post-update restart marker on startup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StartupUpdateEffect {
     /// True if the previous process was hidden in the tray when the update restarted it.
     pub start_hidden: bool,
-    /// True if the running version differs from the version that initiated the update.
+    /// True if a newer version runs than the one that initiated the update.
     pub show_updated_notice: bool,
+    /// The update that was started and is not the running version.
+    pub failure: Option<UpdateFailure>,
 }
 
 /// Writes the one-shot restart marker to `config_dir/update-restart.json`.
@@ -225,8 +247,17 @@ pub fn write_restart_marker(config_dir: &Path, marker: &RestartMarker) {
     }
 }
 
-/// Reads and deletes any one-shot restart marker from `config_dir/update-restart.json`.
-pub fn consume_restart_marker(config_dir: &Path, current_version: &str) -> StartupUpdateEffect {
+/// Reads and deletes any one-shot restart marker from `config_dir/update-restart.json`, judges
+/// the update it belongs to and writes the result to the update log.
+///
+/// The marker is written right before Seam closes for an update and at no other time, so an
+/// ordinary start, a crash and a version installed by hand find none and say nothing. Because it
+/// is deleted here, a failed update is reported at one start only.
+pub fn consume_restart_marker(
+    config_dir: &Path,
+    current_version: &str,
+    exe: ExeKind,
+) -> StartupUpdateEffect {
     let path = config_dir.join(UPDATE_RESTART_MARKER_FILE);
     let Ok(bytes) = std::fs::read(&path) else {
         return StartupUpdateEffect::default();
@@ -235,9 +266,54 @@ pub fn consume_restart_marker(config_dir: &Path, current_version: &str) -> Start
     let Ok(marker) = serde_json::from_slice::<RestartMarker>(&bytes) else {
         return StartupUpdateEffect::default();
     };
+    let outcome = update_attempt::judge_attempt(
+        &marker.from_version,
+        marker.to_version.as_deref(),
+        marker.launch_error.is_some(),
+        current_version,
+    );
+    let event = match &outcome {
+        AttemptOutcome::Applied => "applied",
+        AttemptOutcome::Failed { reason: FailureReason::NotApplied, .. } => "not-applied",
+        // The row for a failed launch was written when it happened.
+        AttemptOutcome::Failed { reason: FailureReason::LaunchFailed, .. } => "",
+        AttemptOutcome::Quiet => "",
+    };
+    if !event.is_empty() {
+        update_attempt::append_log(
+            config_dir,
+            &LogRow {
+                event,
+                from: &marker.from_version,
+                to: marker.to_version.as_deref().unwrap_or(""),
+                running: current_version,
+                exe,
+                elevated: None,
+                detail: "",
+            },
+        );
+    }
+    let failure = match &outcome {
+        AttemptOutcome::Failed { to, reason } => {
+            eprintln!(
+                "Update to {to} did not take: Seam {} is still running ({}, {reason:?}).",
+                current_version.trim(),
+                exe.as_str()
+            );
+            Some(UpdateFailure {
+                to: to.clone(),
+                reason: *reason,
+                code: marker.launch_error.as_deref().map(BlockCode::from_detail),
+                exe: exe.as_str().to_string(),
+                download_url: update_attempt::download_page(to),
+            })
+        }
+        _ => None,
+    };
     StartupUpdateEffect {
         start_hidden: marker.hidden,
-        show_updated_notice: marker.from_version.trim() != current_version.trim(),
+        show_updated_notice: outcome == AttemptOutcome::Applied,
+        failure,
     }
 }
 
@@ -382,6 +458,8 @@ pub struct UpdateMachine {
     message: Option<String>,
     updated_notice: bool,
     manual: bool,
+    failed: Option<UpdateFailure>,
+    blocked: Option<BlockCode>,
 }
 
 impl UpdateMachine {
@@ -399,7 +477,18 @@ impl UpdateMachine {
             message: None,
             updated_notice: false,
             manual: false,
+            failed: None,
+            blocked: None,
         }
+    }
+
+    /// The update that was started before this start and did not take, or `None`.
+    pub fn set_failure(&mut self, failure: Option<UpdateFailure>) {
+        self.failed = failure;
+    }
+
+    pub fn failure(&self) -> Option<&UpdateFailure> {
+        self.failed.as_ref()
     }
 
     /// For a copy that does not install updates itself (see `installs_its_own_updates`).
@@ -471,6 +560,8 @@ impl UpdateMachine {
             message: v["message"].as_str().map(ToString::to_string),
             updated_notice: false,
             manual: v["manual"].as_bool().unwrap_or(false),
+            failed: serde_json::from_value(v["failed"].clone()).ok().flatten(),
+            blocked: serde_json::from_value(v["blocked"].clone()).ok().flatten(),
         }
     }
 
@@ -563,6 +654,43 @@ impl UpdateMachine {
                 self.progress_override = None;
                 self.message = None;
             }
+            // The start after an update that closed Seam and left the old version running.
+            "failed" | "launch-failed" => {
+                let to = next_mock_patch_version(&self.current);
+                self.configured = true;
+                self.state = UpdateState::Idle;
+                self.available = None;
+                self.notes = None;
+                self.progress_override = None;
+                self.message = None;
+                let launch = !preset.trim().eq_ignore_ascii_case("failed");
+                self.failed = Some(UpdateFailure {
+                    download_url: update_attempt::download_page(&to),
+                    to,
+                    reason: if launch {
+                        FailureReason::LaunchFailed
+                    } else {
+                        FailureReason::NotApplied
+                    },
+                    code: launch.then_some(BlockCode::Other),
+                    exe: ExeKind::Default.as_str().to_string(),
+                });
+            }
+            // Windows refused the installer before Seam closed: Seam is still running.
+            "blocked" | "blocked-policy" => {
+                let code = if preset.trim().eq_ignore_ascii_case("blocked") {
+                    BlockCode::SmartAppControl
+                } else {
+                    BlockCode::Policy
+                };
+                self.configured = true;
+                self.state = UpdateState::Error;
+                self.available = Some(next_mock_patch_version(&self.current));
+                self.notes = None;
+                self.progress_override = None;
+                self.message = Some(code.message().into());
+                self.blocked = Some(code);
+            }
             "unconfigured" => {
                 self.configured = false;
                 self.state = UpdateState::Idle;
@@ -618,6 +746,8 @@ impl UpdateMachine {
             },
             interrupts: compute_interrupts(base_snapshot),
             manual: self.manual,
+            failed: self.failed.clone(),
+            blocked: self.blocked.filter(|_| self.state == UpdateState::Error),
         }
     }
 
@@ -677,6 +807,7 @@ impl UpdateMachine {
 
     #[cfg(any(test, feature = "real-engine"))]
     pub fn finish_check_error(&mut self, manual: bool, message: String) {
+        self.blocked = None;
         if manual {
             self.state = UpdateState::Error;
             self.message = Some(message);
@@ -712,6 +843,9 @@ impl UpdateMachine {
         self.total_bytes = None;
         self.progress_override = None;
         self.message = None;
+        // A new attempt: what is said from here on is about this one.
+        self.failed = None;
+        self.blocked = None;
         Ok(())
     }
 
@@ -743,6 +877,15 @@ impl UpdateMachine {
         self.total_bytes = None;
         self.progress_override = None;
         self.message = Some(message);
+        self.blocked = None;
+    }
+
+    /// Windows refused to run the installer while Seam was still open. The update stays on
+    /// offer; the error says what kind of refusal it was.
+    #[cfg(any(test, feature = "real-engine"))]
+    pub fn fail_install_blocked(&mut self, code: BlockCode) {
+        self.fail_install(code.message().into());
+        self.blocked = Some(code);
     }
 
     #[cfg(any(test, all(feature = "mock-engine", not(feature = "real-engine"))))]
@@ -766,6 +909,11 @@ struct ControllerInner {
     pending: Option<tauri_plugin_updater::Update>,
     #[cfg(feature = "real-engine")]
     installing: bool,
+    /// Windows: the hook that runs right before the installer is started has begun. From then
+    /// on the engine is stopped and the tray icon is gone, so a failure cannot simply be shown
+    /// in this process any more.
+    #[cfg(feature = "real-engine")]
+    handoff_started: bool,
 }
 
 /// Tauri-managed updater controller coordinating checks, downloads, and safe installs.
@@ -775,7 +923,7 @@ pub struct UpdateController {
 
 impl UpdateController {
     #[cfg(feature = "real-engine")]
-    pub fn new(app: &AppHandle, show_updated_notice: bool, channel: UpdateChannel) -> Self {
+    pub fn new(app: &AppHandle, startup: &StartupUpdateEffect, channel: UpdateChannel) -> Self {
         let current = app.package_info().version.to_string();
         let configured = configured_pubkey_from_config(app).is_some_and(|k| is_pubkey_configured(&k));
         // An AppImage is started with the path of its own file in `APPIMAGE`.
@@ -784,12 +932,14 @@ impl UpdateController {
         let mut machine = UpdateMachine::new(current, configured)
             .with_channel(channel)
             .with_manual_install(!own_updates);
-        machine.set_updated_notice(show_updated_notice);
+        machine.set_updated_notice(startup.show_updated_notice);
+        machine.set_failure(startup.failure.clone());
         Self {
             inner: Mutex::new(ControllerInner {
                 machine,
                 pending: None,
                 installing: false,
+                handoff_started: false,
             }),
         }
     }
@@ -821,6 +971,24 @@ impl UpdateController {
             .unwrap_or_else(|e| e.into_inner())
             .machine
             .has_updated_notice()
+    }
+
+    /// Forgets the update that did not take. Returns `false` when there was none.
+    pub fn dismiss_failure(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let had = inner.machine.failure().is_some();
+        inner.machine.set_failure(None);
+        had
+    }
+
+    /// The page to install the failed update from by hand, or the page of the newest release.
+    pub fn download_page(&self) -> String {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match (inner.machine.failure(), inner.machine.available.as_deref()) {
+            (Some(failure), _) => failure.download_url.clone(),
+            (None, Some(version)) => update_attempt::download_page(version),
+            (None, None) => update_attempt::download_page(&inner.machine.current),
+        }
     }
 
     pub fn dismiss_updated_notice(&self) {
@@ -870,15 +1038,59 @@ pub fn consume_startup_effect(app: &AppHandle) -> StartupUpdateEffect {
         return StartupUpdateEffect::default();
     }
     let current = app.package_info().version.to_string();
-    consume_restart_marker(&dir, &current)
+    consume_restart_marker(&dir, &current, update_attempt::current_exe_kind())
 }
 
+/// The version being installed and whether Seam runs as administrator, for the marker and the
+/// update log.
 #[cfg(feature = "real-engine")]
-fn save_restart_marker_for_app(app: &AppHandle) {
+fn attempt_facts(app: &AppHandle) -> (Option<String>, Option<bool>) {
+    let to = app
+        .state::<UpdateController>()
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .machine
+        .available
+        .clone();
+    let elevated = app
+        .try_state::<crate::bridge::Bridge>()
+        .and_then(|bridge| bridge.snapshot().ok())
+        .and_then(|snapshot| snapshot["permissions"]["elevated"].as_bool());
+    (to, elevated)
+}
+
+/// Writes one row about the update in progress to the update log.
+#[cfg(feature = "real-engine")]
+fn log_attempt(app: &AppHandle, event: &str, to: Option<&str>, elevated: Option<bool>, detail: &str) {
     let dir = config_dir_for_marker();
     if dir.as_os_str().is_empty() {
         return;
     }
+    let current = app.package_info().version.to_string();
+    update_attempt::append_log(
+        &dir,
+        &LogRow {
+            event,
+            from: &current,
+            to: to.unwrap_or(""),
+            running: &current,
+            exe: update_attempt::current_exe_kind(),
+            elevated,
+            detail,
+        },
+    );
+}
+
+/// Saves the restart marker and a row of the update log: `start` right before Seam closes for an
+/// update, or `launch-failed` (with `launch_error`) when the installer could not be started.
+#[cfg(feature = "real-engine")]
+fn save_restart_marker_for_app(app: &AppHandle, launch_error: Option<&str>) {
+    let dir = config_dir_for_marker();
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let (to, elevated) = attempt_facts(app);
     let hidden = app
         .get_webview_window("main")
         .and_then(|w| w.is_visible().ok())
@@ -886,9 +1098,29 @@ fn save_restart_marker_for_app(app: &AppHandle) {
         .unwrap_or(false);
     let marker = RestartMarker {
         from_version: app.package_info().version.to_string(),
-        hidden,
+        // A failed launch comes back with its window open: there is something to read.
+        hidden: hidden && launch_error.is_none(),
+        to_version: to.clone(),
+        launch_error: launch_error.map(ToString::to_string),
     };
     write_restart_marker(&dir, &marker);
+    match launch_error {
+        None => log_attempt(app, "start", to.as_deref(), elevated, ""),
+        Some(detail) => log_attempt(app, "launch-failed", to.as_deref(), elevated, detail),
+    }
+}
+
+/// A short word for the update log about why an install step failed: an error number or a kind,
+/// never the text of the error (which may hold a path).
+#[cfg(feature = "real-engine")]
+fn error_detail(err: &tauri_plugin_updater::Error) -> String {
+    match err {
+        tauri_plugin_updater::Error::Io(io) => match io.raw_os_error() {
+            Some(code) => format!("os-error-{code}"),
+            None => format!("io-{:?}", io.kind()),
+        },
+        _ => "other".into(),
+    }
 }
 
 /// Reads the updater `pubkey` string from Tauri's parsed plugin config, if present.
@@ -977,10 +1209,18 @@ fn build_updater(
         .configure_client(|client| client.https_only(true));
     #[cfg(windows)]
     let builder = {
+        // This hook serves the plugin's own start of the installer, which is used only for an
+        // update that is not a plain program file (see `install_on_windows`).
         let app_for_exit = app.clone();
         builder.on_before_exit(move || {
-            // Persist visibility + prior version before exiting into NSIS.
-            save_restart_marker_for_app(&app_for_exit);
+            app_for_exit
+                .state::<UpdateController>()
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handoff_started = true;
+            // Persist visibility, both versions and the log row before exiting into NSIS.
+            save_restart_marker_for_app(&app_for_exit, None);
             // Always stop the engine cleanly (return cursor, release held keys, unmute speakers,
             // cancel transfers, flush config) before handing off to the NSIS installer and exiting.
             crate::shutdown_engine(&app_for_exit);
@@ -1181,31 +1421,65 @@ pub async fn run_install(app: &AppHandle) -> Reply<()> {
     crate::bridge::emit_snapshot(app);
 
     // Run installation off the async worker pool.
-    // - Windows: `update.install()` extracts the verified NSIS setup.exe, runs our `on_before_exit`
-    //   hook (which writes the restart marker, shuts down the engine cleanly, and releases
-    //   tray/single-instance locks), spawns the passive NSIS updater (`/P /UPDATE /R`), and exits.
+    // - Windows: `install_on_windows` first asks Windows whether it will run the verified
+    //   installer. Only then does it write the restart marker, stop the engine and start the
+    //   passive NSIS updater (`/P /UPDATE /R`), and it exits once the installer is seen running.
     // - macOS: `update.install()` atomically swaps `/Applications/Seam.app` and returns `Ok(())`;
     //   only after it succeeds do we save the restart marker, shut down the engine, and call
     //   `app.restart()`.
-    let install_join = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await;
-    let install_result = match install_join {
-        Ok(res) => res,
-        Err(e) => {
-            let msg = format!("Update installer task failed: {e}");
-            finish_install_error(app, msg.clone());
-            return Err(msg);
-        }
+    #[cfg(windows)]
+    let install_join = {
+        let app_for_install = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            install_on_windows(&app_for_install, &update, &bytes)
+        })
+        .await
+    };
+    #[cfg(not(windows))]
+    let install_join = tauri::async_runtime::spawn_blocking(move || {
+        update.install(&bytes).map_err(|err| InstallFailure::from_plugin(&err))
+    })
+    .await;
+    let failure = match install_join {
+        Ok(Ok(())) => None,
+        Ok(Err(failure)) => Some(failure),
+        Err(e) => Some(InstallFailure {
+            message: format!("Update installer task failed: {e}"),
+            detail: "task-failed".into(),
+            blocked: None,
+        }),
     };
 
-    if let Err(err) = install_result {
-        let msg = describe_updater_error(&err);
-        finish_install_error(app, msg.clone());
+    if let Some(InstallFailure { message: msg, detail, blocked }) = failure {
+        let handoff_started = app
+            .state::<UpdateController>()
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handoff_started;
+        if handoff_started {
+            // Windows: the engine is already stopped and the tray icon removed, and then the
+            // installer could not be let run (or the shutdown itself failed). This process
+            // can no longer work as Seam, and closing it would be the silent failure this code
+            // exists to end. Start Seam again; the marker makes the new process say what
+            // happened and offer the way out.
+            save_restart_marker_for_app(app, Some(&detail));
+            restart_after_failed_handoff(app);
+        }
+        let (to, elevated) = attempt_facts(app);
+        let event = if blocked.is_some() { "blocked" } else { "install-failed" };
+        log_attempt(app, event, to.as_deref(), elevated, &detail);
+        eprintln!("Update not installed ({event}, {detail}); Seam keeps running.");
+        match blocked {
+            Some(code) => finish_install_blocked(app, code),
+            None => finish_install_error(app, msg.clone()),
+        }
         return Err(msg);
     }
 
     #[cfg(not(windows))]
     {
-        save_restart_marker_for_app(app);
+        save_restart_marker_for_app(app, None);
         let app_for_shutdown = app.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
             crate::shutdown_engine(&app_for_shutdown);
@@ -1216,6 +1490,173 @@ pub async fn run_install(app: &AppHandle) -> Reply<()> {
 
     #[cfg(windows)]
     Ok(())
+}
+
+/// Why an install step ended without the update being handed to the installer.
+#[cfg(feature = "real-engine")]
+struct InstallFailure {
+    /// For the person, until the UI has its own text for `blocked`.
+    message: String,
+    /// For the update log: an error number or a fixed word.
+    detail: String,
+    /// Set when Windows refused to run the installer while Seam was still open.
+    blocked: Option<BlockCode>,
+}
+
+#[cfg(feature = "real-engine")]
+impl InstallFailure {
+    fn from_plugin(err: &tauri_plugin_updater::Error) -> Self {
+        Self {
+            message: describe_updater_error(err),
+            detail: error_detail(err),
+            blocked: None,
+        }
+    }
+}
+
+/// ERROR_ELEVATION_REQUIRED: the installer asks for administrator rights, which a plain process
+/// start cannot give. Ours never does (`installMode: currentUser`); if one ever does, the
+/// plugin's own start handles it.
+#[cfg(all(windows, feature = "real-engine"))]
+const ERROR_ELEVATION_REQUIRED: i32 = 740;
+
+/// Whether Smart App Control enforces on this computer: 1 on, 0 off, 2 evaluation. Read only,
+/// and only after Windows has refused the installer, to name the refusal correctly.
+#[cfg(all(windows, feature = "real-engine"))]
+fn smart_app_control_state() -> Option<u32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let reg = PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join("System32")
+        .join("reg.exe");
+    let output = std::process::Command::new(reg)
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy",
+            "/v",
+            "VerifiedAndReputablePolicyState",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    update_attempt::parse_smart_app_control_state(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Starts Seam again after an update that could not be handed to the installer once the engine
+/// was stopped, and ends this process. The marker written before makes the new process say
+/// what happened.
+///
+/// Not `AppHandle::restart`: away from the main thread that only posts an exit request and
+/// sleeps for ever, and it passes `--background` on, which would hide the window with the
+/// message. `cleanup_before_exit` drops the single-instance lock (its mutex handle is closed),
+/// so the new process does not take this one for a running Seam and quit.
+#[cfg(feature = "real-engine")]
+fn restart_after_failed_handoff(app: &AppHandle) -> ! {
+    app.cleanup_before_exit();
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .args(update_attempt::restart_args(std::env::args_os().skip(1)))
+            .spawn();
+    }
+    // If Seam could not be started, the marker stays for the next start by hand.
+    std::process::exit(1);
+}
+
+/// Installs a downloaded, signature-checked update on Windows. Returns only when the update was
+/// not handed over; after the installer is let run the process exits.
+///
+/// The plugin's own `install()` runs our shutdown hook first, starts the installer and exits
+/// without looking back. When Windows refuses the installer (Smart App Control refuses every
+/// unsigned program it has no good reputation for), the engine is then already stopped, the
+/// tray icon gone and the window hidden: Seam looks closed, nothing is said, and the old version
+/// is what opens next.
+///
+/// Here the installer is created suspended first, with its real arguments. A refusal arrives
+/// from that creation while Seam is whole. After a yes Seam shuts down exactly as before, lets
+/// that same process run and exits at once: the installer's check for a running Seam acts
+/// immediately, so Seam must not live beside it. An installer that dies later is found at the
+/// next start (`notApplied`).
+#[cfg(all(windows, feature = "real-engine"))]
+fn install_on_windows(
+    app: &AppHandle,
+    update: &tauri_plugin_updater::Update,
+    bytes: &[u8],
+) -> Result<(), InstallFailure> {
+    use update_attempt::SuspendedProcess;
+
+    // Anything that is not a plain program file (a zipped installer, an MSI) keeps the plugin's
+    // path, hook included.
+    if !bytes.starts_with(b"MZ") {
+        return update.install(bytes).map_err(|err| InstallFailure::from_plugin(&err));
+    }
+
+    update_attempt::remove_old_installers(&std::env::temp_dir());
+    let staged = update_attempt::stage_installer(&std::env::temp_dir(), &update.version, bytes)
+        .map_err(|err| InstallFailure {
+            message: "Could not save the update installer. Seam was not changed and keeps working.".into(),
+            detail: update_attempt::os_error_detail(&err),
+            blocked: None,
+        })?;
+
+    let own_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let parameters = update_attempt::installer_parameters(&own_args);
+
+    // Seam is fully running here: engine, tray and window. A refusal changes nothing.
+    let installer = match SuspendedProcess::create(&staged.path, &parameters) {
+        Ok(installer) => installer,
+        Err(err) => {
+            staged.discard();
+            if err.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED) {
+                return update.install(bytes).map_err(|err| InstallFailure::from_plugin(&err));
+            }
+            let code = BlockCode::from_os_error(err.raw_os_error())
+                .with_smart_app_control(smart_app_control_state());
+            return Err(InstallFailure {
+                message: code.message().into(),
+                detail: update_attempt::os_error_detail(&err),
+                blocked: Some(code),
+            });
+        }
+    };
+
+    // Windows has accepted it. From here Seam closes for the update, as it always did: marker
+    // and log first, then the engine through its normal shutdown (cursor back, keys released).
+    // If any of this panics, `installer` is dropped, which ends the suspended process, and
+    // `run_install` starts Seam again.
+    app.state::<UpdateController>()
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .handoff_started = true;
+    save_restart_marker_for_app(app, None);
+    crate::shutdown_engine(app);
+    app.cleanup_before_exit();
+
+    match installer.resume() {
+        // The installer runs. It closes whatever is left of Seam, replaces the program and
+        // starts it again; leave at once, as the plugin does.
+        Ok(_installer) => std::process::exit(0),
+        // It could not be let run and has been ended. The engine is stopped, so this process
+        // cannot go on as Seam: start Seam again and let it say what happened.
+        Err(err) => {
+            save_restart_marker_for_app(app, Some(&update_attempt::os_error_detail(&err)));
+            restart_after_failed_handoff(app)
+        }
+    }
+}
+
+#[cfg(feature = "real-engine")]
+fn finish_install_blocked(app: &AppHandle, code: BlockCode) {
+    let ctrl = app.state::<UpdateController>();
+    let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+    inner.installing = false;
+    inner.machine.fail_install_blocked(code);
+    drop(inner);
+    crate::bridge::emit_snapshot(app);
 }
 
 #[cfg(feature = "real-engine")]
@@ -1392,6 +1833,52 @@ pub async fn set_update_channel(channel: String, app: AppHandle) -> Reply<()> {
     }
     crate::bridge::emit_snapshot(&app);
     Ok(())
+}
+
+/// Forgets the update that did not take (`snapshot.update.failed` becomes `null`).
+#[tauri::command]
+pub fn dismiss_update_failure(app: AppHandle) -> Reply<()> {
+    if app.state::<UpdateController>().dismiss_failure() {
+        crate::bridge::emit_snapshot(&app);
+    }
+    Ok(())
+}
+
+/// Opens the page with the installer of the failed update (or of the newest release) in the
+/// person's browser. The address is built by `update_attempt::download_page` and nothing else.
+#[tauri::command]
+pub fn open_update_download_page(app: AppHandle) -> Reply<String> {
+    let url = app.state::<UpdateController>().download_page();
+    // The mock app starts nothing outside itself: it answers with the address only.
+    #[cfg(feature = "real-engine")]
+    {
+        #[cfg(windows)]
+        let mut command = {
+            // The system's own copy by its full path, never one found by searching.
+            let system = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let mut c = std::process::Command::new(system.join("System32").join("rundll32.exe"));
+            c.args(["url.dll,FileProtocolHandler", &url]);
+            c
+        };
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut c = std::process::Command::new("/usr/bin/open");
+            c.arg(&url);
+            c
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut command = {
+            let mut c = std::process::Command::new("xdg-open");
+            c.arg(&url);
+            c
+        };
+        command
+            .spawn()
+            .map_err(|_| format!("Could not open the browser. The page is {url}"))?;
+    }
+    Ok(url)
 }
 
 #[cfg(test)]
@@ -1788,7 +2275,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         assert_eq!(
-            consume_restart_marker(&dir, "0.8.1"),
+            consume_restart_marker(&dir, "0.8.1", ExeKind::Default),
             StartupUpdateEffect::default()
         );
 
@@ -1797,19 +2284,22 @@ mod tests {
             &RestartMarker {
                 from_version: "0.8.0".into(),
                 hidden: true,
+                to_version: None,
+                launch_error: None,
             },
         );
-        let effect = consume_restart_marker(&dir, "0.8.1");
+        let effect = consume_restart_marker(&dir, "0.8.1", ExeKind::Default);
         assert_eq!(
             effect,
             StartupUpdateEffect {
                 start_hidden: true,
                 show_updated_notice: true,
+                failure: None,
             }
         );
         // Consumed once; second read returns default.
         assert_eq!(
-            consume_restart_marker(&dir, "0.8.1"),
+            consume_restart_marker(&dir, "0.8.1", ExeKind::Default),
             StartupUpdateEffect::default()
         );
 
@@ -1819,15 +2309,217 @@ mod tests {
             &RestartMarker {
                 from_version: "0.8.1".into(),
                 hidden: true,
+                to_version: None,
+                launch_error: None,
             },
         );
         assert_eq!(
-            consume_restart_marker(&dir, "0.8.1"),
+            consume_restart_marker(&dir, "0.8.1", ExeKind::Default),
             StartupUpdateEffect {
                 start_hidden: true,
                 show_updated_notice: false,
+                failure: None,
             }
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn marker_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("seam-updater-marker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn update_log(dir: &Path) -> Vec<Vec<String>> {
+        std::fs::read_to_string(dir.join(update_attempt::LOG_FILE))
+            .unwrap_or_default()
+            .lines()
+            .skip(1)
+            .map(|line| line.split('\t').map(ToString::to_string).collect())
+            .collect()
+    }
+
+    #[test]
+    fn an_update_that_closed_seam_and_left_the_old_version_is_reported_once() {
+        let dir = marker_dir();
+        // The reported fault: 0.8.6-beta.2 found beta.3, downloaded it, closed for the installer,
+        // and the next start was beta.2 again with nothing said.
+        write_restart_marker(
+            &dir,
+            &RestartMarker {
+                from_version: "0.8.6-beta.2".into(),
+                hidden: false,
+                to_version: Some("0.8.6-beta.3".into()),
+                launch_error: None,
+            },
+        );
+        let effect = consume_restart_marker(&dir, "0.8.6-beta.2", ExeKind::Default);
+        assert!(!effect.show_updated_notice);
+        assert_eq!(
+            effect.failure,
+            Some(UpdateFailure {
+                to: "0.8.6-beta.3".into(),
+                reason: FailureReason::NotApplied,
+                code: None,
+                exe: "default".into(),
+                download_url: "https://github.com/seam-app/Seam/releases/tag/v0.8.6-beta.3".into(),
+            })
+        );
+        // The evidence for next time is in the log.
+        let rows = update_log(&dir);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1..6], ["not-applied", "0.8.6-beta.2", "0.8.6-beta.3", "0.8.6-beta.2", "default"]);
+
+        // Once per failed attempt: the next start, an ordinary one, says nothing.
+        assert_eq!(
+            consume_restart_marker(&dir, "0.8.6-beta.2", ExeKind::Default),
+            StartupUpdateEffect::default()
+        );
+        assert_eq!(update_log(&dir).len(), 1);
+
+        // It reaches the UI and goes away when a new attempt starts.
+        let base = json!({ "space": null });
+        let mut m = UpdateMachine::new("0.8.6-beta.2", true).with_channel(UpdateChannel::Beta);
+        assert_eq!(m.snapshot(&base).failed, None);
+        m.set_failure(effect.failure.clone());
+        let snap = serde_json::to_value(m.snapshot(&base)).unwrap();
+        assert_eq!(
+            snap["failed"],
+            json!({
+                "to": "0.8.6-beta.3",
+                "reason": "notApplied",
+                "code": null,
+                "exe": "default",
+                "downloadUrl": "https://github.com/seam-app/Seam/releases/tag/v0.8.6-beta.3",
+            })
+        );
+        // Looking for the update again keeps it on the screen; installing again replaces it.
+        assert_eq!(m.begin_check(true), Ok(true));
+        m.finish_check_available("0.8.6-beta.3".into(), None).unwrap();
+        assert!(m.snapshot(&base).failed.is_some());
+        m.begin_download().unwrap();
+        assert_eq!(m.snapshot(&base).failed, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_installer_windows_refuses_leaves_seam_open_with_its_own_reason() {
+        let base = json!({ "space": null });
+        let mut m = UpdateMachine::new("0.8.6-beta.2", true).with_channel(UpdateChannel::Beta);
+        assert_eq!(m.begin_check(true), Ok(true));
+        m.finish_check_available("0.8.6-beta.3".into(), None).unwrap();
+        m.begin_download().unwrap();
+        m.record_download_progress(10, Some(10));
+        m.mark_ready();
+
+        // Smart App Control answers the start of the unsigned installer with error 4551.
+        let code = BlockCode::from_os_error(Some(4551)).with_smart_app_control(Some(1));
+        m.fail_install_blocked(code);
+        let snap = serde_json::to_value(m.snapshot(&base)).unwrap();
+        assert_eq!(snap["state"], "error");
+        assert_eq!(snap["blocked"], "smartAppControl");
+        // The update is still on offer and nothing claims that Seam closed for it.
+        assert_eq!(snap["available"], "0.8.6-beta.3");
+        assert_eq!(snap["failed"], json!(null));
+        assert!(snap["message"].as_str().unwrap().contains("Smart App Control"));
+
+        // Any other install error has no such code, and a new attempt clears it.
+        m.fail_install("Download failed".into());
+        assert_eq!(m.snapshot(&base).blocked, None);
+        m.fail_install_blocked(code);
+        m.begin_download().unwrap();
+        assert_eq!(m.snapshot(&base).blocked, None);
+        // A check that finds nothing newer leaves no stale code behind either.
+        m.fail_install_blocked(code);
+        m.finish_check_up_to_date();
+        assert_eq!(m.snapshot(&base).blocked, None);
+    }
+
+    #[test]
+    fn an_installer_that_could_not_be_started_comes_back_visible_with_its_reason() {
+        let dir = marker_dir();
+        write_restart_marker(
+            &dir,
+            &RestartMarker {
+                from_version: "0.8.6".into(),
+                hidden: false,
+                to_version: Some("0.8.7".into()),
+                launch_error: Some("os-error-5".into()),
+            },
+        );
+        let effect = consume_restart_marker(&dir, "0.8.6", ExeKind::Custom);
+        assert!(!effect.start_hidden);
+        assert!(!effect.show_updated_notice);
+        let failure = effect.failure.expect("the failed launch");
+        assert_eq!(failure.reason, FailureReason::LaunchFailed);
+        assert_eq!(failure.code, Some(BlockCode::AccessDenied));
+        assert_eq!(failure.to, "0.8.7");
+        assert_eq!(failure.exe, "custom");
+        assert_eq!(failure.download_url, "https://github.com/seam-app/Seam/releases/latest");
+        // Its log row was written when it happened; the start adds none.
+        assert!(update_log(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_false_alarm_after_a_good_update_an_old_marker_or_a_version_put_back_by_hand() {
+        let dir = marker_dir();
+        let marker = |from: &str, to: Option<&str>| RestartMarker {
+            from_version: from.into(),
+            hidden: true,
+            to_version: to.map(Into::into),
+            launch_error: None,
+        };
+        let quiet_but_hidden = StartupUpdateEffect {
+            start_hidden: true,
+            show_updated_notice: false,
+            failure: None,
+        };
+
+        // An update that worked: the "Updated" notice, no failure, and a log row.
+        write_restart_marker(&dir, &marker("0.8.6-beta.2", Some("0.8.6-beta.3")));
+        assert_eq!(
+            consume_restart_marker(&dir, "0.8.6-beta.3", ExeKind::Default),
+            StartupUpdateEffect { show_updated_notice: true, ..quiet_but_hidden.clone() }
+        );
+        assert_eq!(update_log(&dir).last().unwrap()[1], "applied");
+
+        // A marker as 0.8.6-beta.3 and older write it, read by this version: no target, so it
+        // cannot be called a failure. Exactly the bytes the old code wrote.
+        std::fs::write(
+            dir.join(UPDATE_RESTART_MARKER_FILE),
+            br#"{"fromVersion":"0.8.6-beta.3","hidden":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            consume_restart_marker(&dir, "0.8.6-beta.3", ExeKind::Default),
+            quiet_but_hidden
+        );
+        // And the old code reads a new marker: unknown fields are ignored by it as well.
+        let new = serde_json::to_value(marker("0.8.6", Some("0.8.7"))).unwrap();
+        assert_eq!(new, json!({ "fromVersion": "0.8.6", "hidden": true, "toVersion": "0.8.7" }));
+
+        // An older version installed by hand after a failed attempt: neither notice nor alarm.
+        write_restart_marker(&dir, &marker("0.8.6-beta.2", Some("0.8.6-beta.3")));
+        assert_eq!(consume_restart_marker(&dir, "0.8.5", ExeKind::Default), quiet_but_hidden);
+
+        // A damaged marker says nothing and is removed.
+        std::fs::write(dir.join(UPDATE_RESTART_MARKER_FILE), b"{ not json").unwrap();
+        assert_eq!(
+            consume_restart_marker(&dir, "0.8.6", ExeKind::Default),
+            StartupUpdateEffect::default()
+        );
+        assert!(!dir.join(UPDATE_RESTART_MARKER_FILE).exists());
+
+        // An ordinary start and a start after a crash: no marker, nothing said, nothing logged.
+        let rows = update_log(&dir).len();
+        assert_eq!(
+            consume_restart_marker(&dir, "0.8.6", ExeKind::Default),
+            StartupUpdateEffect::default()
+        );
+        assert_eq!(update_log(&dir).len(), rows);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2106,6 +2798,10 @@ mod tests {
             ("check-error", UpdateState::Error),
             ("updated", UpdateState::Idle),
             ("beta-build", UpdateState::Idle),
+            ("failed", UpdateState::Idle),
+            ("launch-failed", UpdateState::Idle),
+            ("blocked", UpdateState::Error),
+            ("blocked-policy", UpdateState::Error),
             ("unconfigured", UpdateState::Idle),
         ] {
             m.apply_mock_preset(preset);
@@ -2123,8 +2819,23 @@ mod tests {
             if preset == "beta-build" {
                 assert!(snap.prerelease);
             }
+            if preset == "failed" || preset == "launch-failed" {
+                let failed = snap.failed.as_ref().expect("the failed update");
+                let reason = if preset == "failed" {
+                    FailureReason::NotApplied
+                } else {
+                    FailureReason::LaunchFailed
+                };
+                assert_eq!(failed.reason, reason);
+                assert!(is_update_for_channel(UpdateChannel::Stable, &snap.current, &failed.to).unwrap());
+            }
+            if preset == "blocked" {
+                assert_eq!(snap.blocked, Some(BlockCode::SmartAppControl));
+                assert!(snap.available.is_some() && snap.message.is_some());
+            }
             if preset == "unconfigured" {
                 assert!(!snap.configured);
+                assert_eq!(snap.blocked, None, "the code belongs to the error state only");
             }
         }
     }

@@ -34,6 +34,8 @@ pub use cue::CueSurface;
 
 pub mod warp;
 
+pub mod standstill;
+
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod remainder;
 
@@ -169,6 +171,18 @@ pub enum CapturedEvent {
     /// Leave to the focus host and release everything held there. The sink's return
     /// value is ignored for this event.
     EmergencyRelease,
+    /// A report of this computer's own device that the system did not move the cursor for, while
+    /// this computer holds its own cursor (see [`standstill`]). The engine moves the cursor by
+    /// `(dx, dy)` through the injector ([`Inject::carry_local_move`]) and takes where it ends up
+    /// as the place of a local move, border check included. `drag`: the button the hand holds;
+    /// always `None` since the repair ends at a held button (2026-12-23).
+    /// `from`: where the move starts, in the coordinates of [`CapturedEvent::Move`], when the
+    /// backend knows it better than a reading of the cursor would (the report that came just
+    /// before may not have taken effect yet).
+    ///
+    /// The sink returns `true` when it took the move. Then the backend keeps the report from
+    /// the system, so that nothing applies it twice.
+    CarryMove { dx: f64, dy: f64, drag: Option<Button>, from: Option<(f64, f64)> },
 }
 
 /// Outer edge of a display that blocked a relative move.
@@ -280,6 +294,14 @@ pub trait Capture: Send + Sync {
     /// Stop the capture hooks, release any active grab, and join/terminate the capture thread.
     fn stop(&mut self);
 
+    /// Hand over the rows of `cursor-return.tsv` finished since the last call: one per release
+    /// of a grab, saying what the pointer's reports did right after it (see
+    /// [`standstill::ReturnRow`]). Polled off the input path about once a second. Backends that
+    /// do not watch their releases return nothing.
+    fn take_cursor_return_rows(&self) -> Vec<standstill::ReturnRow> {
+        Vec::new()
+    }
+
     /// Returns `true` if global input capture hooks/taps are currently running and healthy.
     ///
     /// Implementations must refuse `set_grab(true)` (as a no-op) whenever `is_active()` is `false`.
@@ -390,6 +412,20 @@ pub trait Inject: Send + Sync {
         self.move_rel(dx, dy);
         let (display_id, x, y) = self.cursor_pos();
         MoveOutcome { display_id, x, y, blocked: None }
+    }
+
+    /// Move the cursor for a report of this computer's own device
+    /// ([`CapturedEvent::CarryMove`]). As [`Inject::move_rel_checked`], except that a button the
+    /// hand itself holds (`drag`) makes the move a drag of that button, the modifier keys the
+    /// hand holds stay on the event, and the move starts at `from` when that is given.
+    fn carry_local_move(
+        &self,
+        dx: f64,
+        dy: f64,
+        _drag: Option<Button>,
+        _from: Option<(f64, f64)>,
+    ) -> MoveOutcome {
+        self.move_rel_checked(dx, dy)
     }
 
     /// Inject a keyboard press (`down = true`) or release (`down = false`) for USB HID

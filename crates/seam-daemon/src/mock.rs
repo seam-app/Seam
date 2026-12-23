@@ -8,6 +8,7 @@ use seam_audio::mock::{MockAudioBackend, MockAudioHandle};
 use seam_clipboard::MockClipboard;
 #[cfg(feature = "input-bench")]
 use seam_net::input_trace::{self, Stage};
+use seam_platform::standstill::{self, ReturnRow, ReturnWatch, StandstillRepair, Step, WatchEnd};
 use seam_platform::warp::ParkWarpFilter;
 use seam_platform::{
     BlockedEdge, Capture, CapturedEvent, DisplayPosition, Displays, Inject, MoveOutcome,
@@ -82,6 +83,24 @@ pub enum MacFilter {
 
 const MAC_SUPPRESSION: Duration = Duration::from_millis(250);
 
+/// An ASSUMPTION about macOS, not a measurement: what makes the cursor stand still at the border
+/// when it comes home (reported on real computers on 2026-12-22, cause not proven). After a
+/// release the cursor does not move for reports of the hand: they arrive with the hand's delta
+/// and all carry the place where the cursor is. Moves of the injector do move it. The normal
+/// model has none of this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacStandstill {
+    /// Until the hand's reports pause for [`MAC_GESTURE_PAUSE`], as the owner describes it
+    /// ("I have to stop moving altogether"). Associating mouse and cursor again does not help.
+    UntilPause,
+    /// Until 250 ms after the park warp, as if clearing the suppression interval had no
+    /// effect. Associating mouse and cursor again ends it (Wine reports this for some versions).
+    Interval,
+}
+
+/// The pause of the hand that ends [`MacStandstill::UntilPause`].
+const MAC_GESTURE_PAUSE: Duration = Duration::from_millis(50);
+
 /// A park warp: when it happened, from where and to where (global points).
 #[derive(Clone, Copy)]
 struct Warp {
@@ -113,6 +132,25 @@ struct OsPointer {
     /// point, now visible.
     resting_at_park: bool,
     driven_from_park: u64,
+    /// macOS: the assumed fault, if this computer has it.
+    standstill: Option<MacStandstill>,
+    /// macOS: the cursor does not move for the hand's reports right now.
+    standing: bool,
+    /// macOS: mouse and cursor were associated again since the last release.
+    reassociated: bool,
+    /// When the hand's last report came.
+    last_hid: Option<Instant>,
+    /// macOS: the code the backend runs against a standing cursor.
+    repair: StandstillRepair,
+    /// Tests: `false` leaves the standing cursor alone, to prove that the bench catches it.
+    repair_on: bool,
+    /// How often the repair did anything at all.
+    repair_steps: u64,
+    /// macOS, tests: the hand holds a mouse button, so its reports are drags.
+    button_held: bool,
+    /// macOS: the row of `cursor-return.tsv` for the last release, and the finished rows.
+    watch: ReturnWatch,
+    rows: Vec<ReturnRow>,
 }
 
 impl OsPointer {
@@ -161,15 +199,60 @@ impl OsPointer {
         *cursor = park;
         self.parked = Some(park);
         self.resting_at_park = false;
+        self.standing = false;
+        self.repair.end(standstill::End::NewGrab);
+        self.finish_watch(WatchEnd::NewGrab, now);
     }
 
-    fn release(&mut self) {
+    fn finish_watch(&mut self, how: WatchEnd, now: Instant) {
+        let now_ms = self.now_ms(now);
+        self.rows.extend(self.watch.finish(how, now_ms, &self.repair));
+    }
+
+    fn release(&mut self, now: Instant) {
         if self.parked.take().is_some() {
             self.resting_at_park = true;
             self.owed_jump = (0.0, 0.0);
             self.held_until = None;
             self.stale_next = false;
+            if matches!(self.model, OsPointerModel::MacOs { .. }) {
+                self.standing = self.standstill.is_some();
+                self.reassociated = false;
+                // The repair of the release before must not speak for this one.
+                self.repair = StandstillRepair::new();
+                if self.repair_on {
+                    self.repair.arm(self.now_ms(now));
+                }
+                let unix_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                let since_warp = self
+                    .last_warp
+                    .map(|warp| now.saturating_duration_since(warp.at).as_millis() as u64);
+                self.watch.open(self.now_ms(now), unix_ms, since_warp, None);
+                if self.button_held {
+                    // As the tap: a release in the middle of a drag leads to no repair.
+                    self.repair.on_button();
+                    self.watch.on_button();
+                }
+            }
         }
+    }
+
+    /// macOS: whether the cursor still stands for a report of the hand that comes at `now`,
+    /// `gap` after the one before it.
+    fn still_standing(&mut self, now: Instant, gap: Option<Duration>) -> bool {
+        if self.standing {
+            self.standing = match self.standstill {
+                Some(MacStandstill::UntilPause) => gap.is_none_or(|gap| gap < MAC_GESTURE_PAUSE),
+                Some(MacStandstill::Interval) => {
+                    !self.reassociated
+                        && self.last_warp.is_some_and(|warp| now < warp.at + MAC_SUPPRESSION)
+                }
+                None => false,
+            };
+        }
+        self.standing
     }
 
     /// The 0.8.3 rule. `None` drops the event.
@@ -298,7 +381,47 @@ impl MockHandle {
             swallowed: (0.0, 0.0),
             resting_at_park: false,
             driven_from_park: 0,
+            standstill: None,
+            standing: false,
+            reassociated: false,
+            last_hid: None,
+            repair: StandstillRepair::new(),
+            repair_on: true,
+            repair_steps: 0,
+            button_held: false,
+            watch: ReturnWatch::new(),
+            rows: Vec::new(),
         });
+    }
+
+    /// Tests: give the simulated macOS the assumed fault [`MacStandstill`], or take it away.
+    pub fn set_mac_standstill(&self, standstill: Option<MacStandstill>) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.standstill = standstill;
+            os.standing = false;
+        }
+    }
+
+    /// Tests: the hand at the simulated macOS holds a mouse button from now on (or lets go).
+    /// Only what the standstill repair makes of it is simulated: no button event is sent.
+    pub fn set_mac_button_held(&self, held: bool) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.button_held = held;
+        }
+    }
+
+    /// How often the simulated macOS backend's standstill repair did anything: associated
+    /// again, carried a report or made up for standing ones.
+    pub fn standstill_repair_steps(&self) -> u64 {
+        self.inner.os.lock().expect("mock os").as_ref().map_or(0, |os| os.repair_steps)
+    }
+
+    /// Tests: `false` runs the simulated macOS backend without its standstill repair.
+    pub fn set_standstill_repair(&self, on: bool) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.repair_on = on;
+            os.repair = StandstillRepair::new();
+        }
     }
 
     /// Tests: the simulated Windows hook recognises a sample left over from before a park as
@@ -318,6 +441,9 @@ impl MockHandle {
         let displays = self.inner.displays.lock().expect("mock displays").clone();
         let mut windows_move = None;
         let mut while_parked = false;
+        // macOS, standstill repair: a move for the injector, in place of the report (`true`)
+        // or after it.
+        let mut carry = None;
         let event = {
             let mut guard = self.inner.os.lock().expect("mock os");
             let Some(os) = guard.as_mut() else {
@@ -327,6 +453,7 @@ impl MockHandle {
             };
             let now = Instant::now();
             let now_ms = os.now_ms(now);
+            let gap = os.last_hid.replace(now).map(|last| now.saturating_duration_since(last));
             match (os.model, os.parked) {
                 (OsPointerModel::MacOs { filter, .. }, Some(park)) => {
                     if os.held_until.is_some_and(|until| now < until) {
@@ -350,14 +477,54 @@ impl MockHandle {
                     CapturedEvent::Move { x: loc.0, y: loc.1, dx, dy }
                 }
                 (OsPointerModel::MacOs { .. }, None) => {
+                    let standing = os.still_standing(now, gap);
                     let mut cur = self.inner.cursor.lock().expect("mock cursor");
-                    let out = step_in_displays(&displays, cur.0, cur.1, cur.2, dx, dy);
-                    if std::mem::take(&mut os.resting_at_park) {
-                        os.driven_from_park += 1;
+                    if !standing {
+                        let out = step_in_displays(&displays, cur.0, cur.1, cur.2, dx, dy);
+                        if std::mem::take(&mut os.resting_at_park) {
+                            os.driven_from_park += 1;
+                        }
+                        *cur = (out.display_id, out.x, out.y);
                     }
-                    *cur = (out.display_id, out.x, out.y);
                     os.filter.note_hand(dx, dy, now_ms);
                     let at = global_point(&displays, *cur);
+                    if os.watch.is_open() {
+                        // What the backend's event tap does with a report while it holds its
+                        // own cursor.
+                        let rects: Vec<standstill::Rect> = displays
+                            .iter()
+                            .map(|d| standstill::Rect {
+                                x: f64::from(d.local_x),
+                                y: f64::from(d.local_y),
+                                w: f64::from(d.width),
+                                h: f64::from(d.height),
+                            })
+                            .collect();
+                        if os.button_held {
+                            // A drag report: the tap ends the repair and asks it nothing.
+                            os.repair.on_button();
+                            os.watch.on_button();
+                        }
+                        os.watch.on_hand_report(at, dx, dy, &rects, now_ms);
+                        let step = if os.button_held {
+                            Step::Pass
+                        } else {
+                            os.repair.on_hand_report(at, dx, dy, &rects, now_ms)
+                        };
+                        os.repair_steps += u64::from(step != Step::Pass);
+                        match step {
+                            Step::Pass => {}
+                            Step::Reassociate => {
+                                os.reassociated = true;
+                                os.watch.note_recognition(true, true);
+                            }
+                            Step::Carry { dx, dy } => carry = Some((dx, dy, true)),
+                            Step::CatchUp { dx, dy } => carry = Some((dx, dy, false)),
+                        }
+                        if os.watch.is_due(now_ms, os.repair.is_armed()) {
+                            os.finish_watch(WatchEnd::Time, now);
+                        }
+                    }
                     CapturedEvent::Move { x: at.0, y: at.1, dx, dy }
                 }
                 (OsPointerModel::Windows { .. }, Some(park)) => {
@@ -395,7 +562,19 @@ impl MockHandle {
                 }
             }
         };
+        if let Some((dx, dy, true)) = carry {
+            if self.emit(CapturedEvent::CarryMove { dx, dy, drag: None, from: None }) {
+                // The injector moves the cursor: the report itself goes no further.
+                return true;
+            }
+            if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+                os.repair.end(standstill::End::Refused);
+            }
+        }
         let suppressed = self.emit(event);
+        if let (Some((dx, dy, false)), CapturedEvent::Move { x, y, .. }) = (carry, event) {
+            self.emit(CapturedEvent::CarryMove { dx, dy, drag: None, from: Some((x, y)) });
+        }
         if while_parked && !suppressed {
             // The grab ended while this report was on its way through the hook: the engine
             // left it to the system, which moves the cursor from wherever it is by now.
@@ -765,13 +944,22 @@ impl Capture for MockCapture {
                     let mut cur = self.inner.cursor.lock().expect("mock cursor");
                     os.park(&displays, &mut cur, Instant::now());
                 } else {
-                    os.release();
+                    os.release(Instant::now());
                 }
             }
         }
         let _guard = self.inner.grab_lock.lock().expect("mock grab lock");
         self.inner.grabbed.store(grab, Ordering::Release);
         self.inner.grab_cv.notify_all();
+    }
+
+    fn take_cursor_return_rows(&self) -> Vec<ReturnRow> {
+        self.inner
+            .os
+            .lock()
+            .expect("mock os")
+            .as_mut()
+            .map_or_else(Vec::new, |os| std::mem::take(&mut os.rows))
     }
 
     fn stop(&mut self) {
@@ -794,12 +982,24 @@ impl MockInject {
     /// An absolute placement: the cursor no longer rests where the park left it. Relative
     /// motion applied to a cursor that still rests there means the user is driving a cursor
     /// that reappeared at the park point.
-    fn cursor_moved(&self, placed: bool) {
-        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+    /// Move the cursor as the injector does. The simulated system is held meanwhile: the event
+    /// tap sees the injector's own pointer event go by, located where it put the cursor, before
+    /// any report of the hand that is located there (an assumption about the real event stream).
+    fn move_cursor<T>(&self, placed: bool, apply: impl FnOnce(&[DisplayInfo], &mut (u32, f64, f64)) -> T) -> T {
+        let displays = self.inner.displays.lock().expect("mock displays").clone();
+        let mut os = self.inner.os.lock().expect("mock os");
+        let mut cur = self.inner.cursor.lock().expect("mock cursor");
+        let out = apply(&displays, &mut cur);
+        if let Some(os) = os.as_mut() {
             if std::mem::take(&mut os.resting_at_park) && !placed {
                 os.driven_from_park += 1;
             }
+            let at = global_point(&displays, *cur);
+            os.repair.on_own_move(at);
+            let now_ms = os.now_ms(Instant::now());
+            os.watch.on_own_move(at, now_ms);
         }
+        out
     }
 
     fn record(&self, ev: InjectedEvent) {
@@ -1025,14 +1225,32 @@ impl Inject for MockInject {
         }
         #[cfg(feature = "input-bench")]
         input_trace::mark(Stage::Inject, dx as u64);
-        let displays = self.inner.displays.lock().expect("mock displays").clone();
-        let outcome = {
-            let mut cur = self.inner.cursor.lock().expect("mock cursor");
-            let out = step_in_displays(&displays, cur.0, cur.1, cur.2, dx, dy);
+        let outcome = self.move_cursor(false, |displays, cur| {
+            let out = step_in_displays(displays, cur.0, cur.1, cur.2, dx, dy);
             *cur = (out.display_id, out.x, out.y);
             out
-        };
-        self.cursor_moved(false);
+        });
+        self.record(InjectedEvent::MoveRel { dx, dy });
+        outcome
+    }
+
+    fn carry_local_move(&self, dx: f64, dy: f64, _drag: Option<Button>, from: Option<(f64, f64)>) -> MoveOutcome {
+        let outcome = self.move_cursor(false, |displays, cur| {
+            if let Some(at) = from.and_then(|(gx, gy)| {
+                displays
+                    .iter()
+                    .find(|d| {
+                        let (x, y) = (gx - f64::from(d.local_x), gy - f64::from(d.local_y));
+                        x >= 0.0 && y >= 0.0 && x < f64::from(d.width) && y < f64::from(d.height)
+                    })
+                    .map(|d| (d.id, gx - f64::from(d.local_x), gy - f64::from(d.local_y)))
+            }) {
+                *cur = at;
+            }
+            let out = step_in_displays(displays, cur.0, cur.1, cur.2, dx, dy);
+            *cur = (out.display_id, out.x, out.y);
+            out
+        });
         self.record(InjectedEvent::MoveRel { dx, dy });
         outcome
     }
@@ -1045,11 +1263,7 @@ impl Inject for MockInject {
     }
 
     fn move_abs(&self, display_id: u32, x: f64, y: f64) {
-        {
-            let mut cur = self.inner.cursor.lock().expect("mock cursor");
-            *cur = (display_id, x, y);
-        }
-        self.cursor_moved(true);
+        self.move_cursor(true, |_, cur| *cur = (display_id, x, y));
         self.record(InjectedEvent::MoveAbs { display_id, x, y });
     }
 

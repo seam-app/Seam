@@ -192,11 +192,13 @@ impl TwoEngineRig {
     }
 
     fn cross_a_to_b(&self) {
-        // Move inward first so any post-crossing reverse cooldown on A's right edge clears.
+        // Move inward first so any post-crossing reverse cooldown on A's right edge clears. The
+        // delta covers the way from the entry point: right after a grant a report counts as
+        // "moved inward" only if its own motion explains its place.
         let _ = self.mock_a.emit(CapturedEvent::Move {
             x: 1800.0,
             y: 400.0,
-            dx: -20.0,
+            dx: -600.0,
             dy: 0.0,
         });
         assert!(self.mock_a.emit(CapturedEvent::Move {
@@ -217,7 +219,7 @@ impl TwoEngineRig {
         let _ = self.mock_b.emit(CapturedEvent::Move {
             x: 100.0,
             y: 400.0,
-            dx: 20.0,
+            dx: 600.0,
             dy: 0.0,
         });
         self.mock_b.set_cursor_pos(2, 2.0, 400.0);
@@ -837,7 +839,7 @@ fn three_engines_one_copy_delivers_once_per_peer_without_echo_or_repush() {
         let _ = mock_a.emit(CapturedEvent::Move {
             x: 500.0,
             y: 400.0,
-            dx: -20.0,
+            dx: -600.0,
             dy: 0.0,
         });
         assert!(mock_a.emit(CapturedEvent::Move {
@@ -856,7 +858,7 @@ fn three_engines_one_copy_delivers_once_per_peer_without_echo_or_repush() {
         let _ = mock_b.emit(CapturedEvent::Move {
             x: 500.0,
             y: 400.0,
-            dx: 20.0,
+            dx: 600.0,
             dy: 0.0,
         });
         mock_b.set_cursor_pos(2, 998.0, 400.0);
@@ -876,7 +878,7 @@ fn three_engines_one_copy_delivers_once_per_peer_without_echo_or_repush() {
         let _ = mock_c.emit(CapturedEvent::Move {
             x: 500.0,
             y: 400.0,
-            dx: 20.0,
+            dx: 600.0,
             dy: 0.0,
         });
         mock_c.set_cursor_pos(3, 2.0, 400.0);
@@ -896,7 +898,7 @@ fn three_engines_one_copy_delivers_once_per_peer_without_echo_or_repush() {
         let _ = mock_b.emit(CapturedEvent::Move {
             x: 500.0,
             y: 400.0,
-            dx: -20.0,
+            dx: -600.0,
             dy: 0.0,
         });
         mock_b.set_cursor_pos(2, 2.0, 400.0);

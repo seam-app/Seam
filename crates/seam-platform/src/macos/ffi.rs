@@ -9,6 +9,8 @@
 //!   `CGDisplayHideCursor` works while Seam is not the frontmost application.
 //! - Dynamic `dlsym` lookup of `CoreDisplay_DisplayCreateInfoDictionary`: retrieves human-readable
 //!   display product names from any thread (without touching main-thread-only AppKit `NSScreen`).
+//! - Dynamic `dlsym` lookup of the deprecated `CGSetLocalEventsSuppressionInterval`: the only
+//!   known control for the quarter second in which macOS ignores the mouse after a cursor warp.
 //! - Process-wide long-lived grab cursor hiding, parking, drift/watchdog re-assertion, and
 //!   panic + `libc::atexit` restoration guards.
 
@@ -238,6 +240,67 @@ pub fn enable_background_cursor_control() {
 }
 
 // ---------------------------------------------------------------------------
+// Process-wide local events suppression interval
+// ---------------------------------------------------------------------------
+
+/// `CGError CGSetLocalEventsSuppressionInterval(CFTimeInterval seconds)`.
+type SetSuppressionIntervalFn = unsafe extern "C" fn(f64) -> c_int;
+
+static SET_SUPPRESSION_INTERVAL_FN: OnceLock<Option<SetSuppressionIntervalFn>> = OnceLock::new();
+/// Whether the last [`clear_local_events_suppression`] reached the system, for the focus trace.
+static SUPPRESSION_CLEARED: AtomicBool = AtomicBool::new(false);
+
+/// Ask macOS not to ignore this computer's own mouse and trackpad after a cursor warp made by
+/// this process.
+///
+/// After `CGWarpMouseCursorPosition` the system keeps the mouse apart from the cursor for the
+/// "local events suppression interval", 0.25 s by default: reports still arrive with their
+/// deltas, but the cursor does not move and every report is located at the same point. While
+/// the cursor is parked that changes nothing. It shows when the cursor comes home within that
+/// time: it stands at the entry point while the hand keeps moving. Seam warps at every park, and
+/// again whenever the parked cursor is found away from its place.
+///
+/// Associating mouse and cursor again ends it on some versions of macOS and not on others;
+/// there the interval has to be zero when the warp is made (Wine's `setCursorPosition:` does
+/// both; Input Leap sets it when the cursor leaves and when it returns, "to avoid a hesitating
+/// cursor when transitioning to the primary screen"). The interval that counts for a warp is the
+/// process-wide one set by this deprecated call. The interval of a `CGEventSource` (tried in
+/// 0.8.3, on a temporary source) belongs to events posted with that source.
+///
+/// Resolved at run time, so a system without the symbol loses nothing but this call.
+/// Type-checked only: what it changes on a Mac has not been measured.
+pub fn clear_local_events_suppression() {
+    static WARNED_MISSING: Once = Once::new();
+    let set_interval = *SET_SUPPRESSION_INTERVAL_FN.get_or_init(|| {
+        // SAFETY: the name is a static NUL-terminated C string.
+        let sym = unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT, c"CGSetLocalEventsSuppressionInterval".as_ptr())
+        };
+        // SAFETY: the symbol exported by CoreGraphics has the C signature
+        // `CGError CGSetLocalEventsSuppressionInterval(CFTimeInterval)`.
+        (!sym.is_null())
+            .then(|| unsafe { std::mem::transmute::<*mut c_void, SetSuppressionIntervalFn>(sym) })
+    });
+    let Some(set_interval) = set_interval else {
+        WARNED_MISSING.call_once(|| {
+            tracing::warn!(
+                "Could not resolve CGSetLocalEventsSuppressionInterval; the cursor may stand still for a moment when it returns to this Mac"
+            );
+        });
+        return;
+    };
+    // SAFETY: a plain C call that takes a number of seconds.
+    let err = unsafe { set_interval(0.0) };
+    SUPPRESSION_CLEARED.store(err == 0, Ordering::Release);
+}
+
+/// Whether macOS accepted the last request to end the suppression interval.
+#[inline]
+pub fn local_events_suppression_cleared() -> bool {
+    SUPPRESSION_CLEARED.load(Ordering::Acquire)
+}
+
+// ---------------------------------------------------------------------------
 // Dynamic CoreDisplay product name lookup (thread-safe off-main-thread fallback)
 // ---------------------------------------------------------------------------
 
@@ -381,6 +444,9 @@ static PARK_WARP: std::sync::Mutex<ParkWarpFilter> = std::sync::Mutex::new(ParkW
 static LAST_WARP_MS: AtomicU64 = AtomicU64::new(0);
 /// When the last grab ended, for [`ms_since_ungrab`]. Zero before the first one.
 static LAST_UNGRAB_MS: AtomicU64 = AtomicU64::new(0);
+/// How long before the last grab ended the cursor was last warped, for
+/// [`ms_from_warp_to_ungrab`]. `u64::MAX` when unknown.
+static WARP_TO_UNGRAB_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Monotonic process baseline + last drift re-assertion timestamp (ms) for tap-callback throttling.
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_DRIFT_REASSERT_MS: AtomicU64 = AtomicU64::new(0);
@@ -443,12 +509,16 @@ fn park_and_dissociate(park_pt: Option<(f64, f64)>) {
         PARK_PAUSE_LAST_MOVE_MS.store(warp_ms, Ordering::Relaxed);
         PARK_PAUSE_MAX_GAP_MS.store(0, Ordering::Relaxed);
         PARK_PAUSE_WATCH_OPEN.store(true, Ordering::Release);
+        // The warp must not leave the mouse apart from the cursor for a quarter second: the
+        // cursor may come home sooner than that.
+        clear_local_events_suppression();
         let warp_err = CGWarpMouseCursorPosition(CGPoint::new(px, py));
         if warp_err != CGError::Success {
             tracing::debug!(?warp_err, px, py, "CGWarpMouseCursorPosition failed");
         }
-        // Re-affirm dissociation (also clears CGWarp's local-event suppression timer without ever
-        // transiently passing `true` while grabbed).
+        // Re-affirm dissociation, never passing `true` while grabbed. Whether this also ends
+        // the warp's suppression interval was never measured; see
+        // `clear_local_events_suppression`.
         let _ = CGAssociateMouseAndMouseCursorPosition(false);
 
         // Adopt the actual post-warp coordinate if WindowServer rounded/clamped it slightly so the
@@ -564,6 +634,14 @@ pub fn ms_since_ungrab(within_ms: u64) -> Option<u64> {
     (at != 0 && since < within_ms).then_some(since)
 }
 
+/// How long before the last grab ended the hidden cursor was last warped (milliseconds), for the
+/// focus trace. Under 250 the release fell inside the suppression interval of that warp.
+#[inline]
+pub fn ms_from_warp_to_ungrab() -> Option<u64> {
+    let ms = WARP_TO_UNGRAB_MS.load(Ordering::Acquire);
+    (ms != u64::MAX).then_some(ms)
+}
+
 /// The clock [`filter_grabbed_move`] reads, for stamping the hand's last movement.
 #[inline]
 pub fn capture_clock_ms() -> u64 {
@@ -610,6 +688,8 @@ pub fn set_grab_os(grab: bool, park_pt: Option<(f64, f64)>) -> bool {
         }
         false
     } else {
+        // Before mouse and cursor are associated again. See the function's comment.
+        clear_local_events_suppression();
         force_ungrab_os()
     }
 }
@@ -758,6 +838,29 @@ pub fn is_grab_active() -> bool {
     GLOBAL_GRAB_ACTIVE.load(Ordering::Acquire)
 }
 
+/// The standstill repair's first step (see `crate::standstill`): associate mouse and cursor
+/// once more, some reports after a release that left the cursor standing. Idempotent. Never
+/// while a grab is active, and never waiting: `false` when a grab or a release is under way.
+pub fn reassociate_after_release() -> bool {
+    let Ok(_guard) = CURSOR_EFFECT.try_lock() else {
+        return false;
+    };
+    if is_grab_active() {
+        return false;
+    }
+    clear_local_events_suppression();
+    let _ = CGAssociateMouseAndMouseCursorPosition(true);
+    true
+}
+
+/// Whether the system shows a cursor. Hidden right after a release of ours, another program
+/// hides it: a game or a drawing program that holds the cursor itself.
+pub fn cursor_is_visible() -> bool {
+    #[allow(deprecated)]
+    let visible = objc2_core_graphics::CGCursorIsVisible();
+    visible
+}
+
 /// Unconditionally release any active OS cursor grab (idempotent, lock-free, safe from
 /// panic/exit/tap thread).
 ///
@@ -768,8 +871,11 @@ pub fn force_ungrab_os() -> bool {
         .is_ok()
     {
         PARK_VALID.store(false, Ordering::Release);
-        LAST_WARP_MS.store(0, Ordering::Release);
-        LAST_UNGRAB_MS.store(monotonic_ms(), Ordering::Release);
+        let now_ms = monotonic_ms();
+        let last_warp = LAST_WARP_MS.swap(0, Ordering::AcqRel);
+        let since_warp = if last_warp == 0 { u64::MAX } else { now_ms.saturating_sub(last_warp) };
+        WARP_TO_UNGRAB_MS.store(since_warp, Ordering::Release);
+        LAST_UNGRAB_MS.store(now_ms, Ordering::Release);
         drain_ungrab_os();
         return true;
     }

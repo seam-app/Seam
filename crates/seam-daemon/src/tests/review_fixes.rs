@@ -123,9 +123,7 @@ fn failed_network_start_is_visible_and_leaves_no_saved_space() {
     let dir = temp_config_dir("rev07");
     let id = Uuid::from_u128(807);
     let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let probe = std::net::TcpListener::bind((localhost, 0)).unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
+    let port = super::ports::free_port(Ipv4Addr::LOCALHOST, &[]);
     let opts = || {
         let mut opts = loopback_start_opts(id, "Solo");
         opts.bind_addr = Some(SocketAddr::new(localhost, port));

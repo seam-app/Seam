@@ -65,7 +65,7 @@ use seam_proto::Button;
 use super::displays::active_display_rects;
 use super::ffi;
 use super::logic::{
-    decode_mac_scroll, park_display_center, EmergencyBypass, FlagsDecoder,
+    cursor_stood_still, decode_mac_scroll, park_display_center, EmergencyBypass, FlagsDecoder,
     LocalPassThroughTracker, PassThroughDecision, CG_FLAG_MASK_ALPHA_SHIFT,
     CG_FLAG_MASK_ALTERNATE, CG_FLAG_MASK_COMMAND, CG_FLAG_MASK_CONTROL, CG_FLAG_MASK_NUMERIC_PAD,
     CG_FLAG_MASK_SHIFT, CG_MOMENTUM_PHASE_BEGIN, CG_MOMENTUM_PHASE_CONTINUE, CG_MOMENTUM_PHASE_END,
@@ -73,6 +73,7 @@ use super::logic::{
     CG_SCROLL_PHASE_CANCELLED, CG_SCROLL_PHASE_CHANGED, CG_SCROLL_PHASE_ENDED,
     CG_SCROLL_PHASE_MAY_BEGIN,
 };
+use crate::standstill::{self, ReturnRow, ReturnWatch, StandstillRepair, Step, WatchEnd};
 use crate::{Capture, CapturedEvent, SEAM_MAGIC};
 
 // Compile-time checks that the portable constants in `macos::logic` match Apple's SDK values.
@@ -136,6 +137,9 @@ struct SharedControl {
     grab_epoch: AtomicU64,
     /// Set if the tap callback caught a panic; prevents re-grabbing the cursor while degraded.
     degraded: AtomicBool,
+    /// The `grab_epoch` of the last `set_grab(false)` that released a grab of our own, for the
+    /// standstill repair. Zero: none, or a grab or an emergency release came after it.
+    repair_release: AtomicU64,
 }
 
 impl SharedControl {
@@ -145,6 +149,7 @@ impl SharedControl {
             grab_requested: AtomicBool::new(false),
             grab_epoch: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
+            repair_release: AtomicU64::new(0),
         }
     }
 
@@ -196,6 +201,13 @@ impl Drop for MacCapture {
     }
 }
 
+/// Most finished rows of `cursor-return.tsv` kept until the engine takes them.
+const MAX_RETURN_ROWS: usize = 64;
+
+/// Rows the tap has finished. The tap only ever tries the lock, and drops a row when it is
+/// taken or the list is full.
+static RETURN_ROWS: Mutex<Vec<ReturnRow>> = Mutex::new(Vec::new());
+
 /// Capture-thread-exclusive callback context (never accessed concurrently -> zero locks).
 struct TapContext {
     sink: Box<dyn FnMut(CapturedEvent) -> bool + Send>,
@@ -209,6 +221,17 @@ struct TapContext {
     /// The hand's last delta while this Mac held its own cursor, and when it was seen. It tells
     /// the park warp's displacement apart from the hand's motion in the event after a crossing.
     last_hand: Option<(f64, f64, u64)>,
+    /// Focus trace only: where the previous report after a release was located, how long after
+    /// the release it came, and which release that was (`grab_epoch`).
+    traced_release_report: Option<(f64, f64, u64, u64)>,
+    /// A cursor that stands still after a release while the hand moves (`crate::standstill`).
+    repair: StandstillRepair,
+    /// The release `repair` was last armed for: a value of `SharedControl::repair_release`.
+    repair_release: u64,
+    /// The displays at that release.
+    repair_displays: Vec<standstill::Rect>,
+    /// The row of `cursor-return.tsv` for that release, while its watch is open.
+    watch: ReturnWatch,
 }
 
 impl TapContext {
@@ -238,7 +261,204 @@ impl TapContext {
         if let Some(ref timer) = self.watchdog_timer {
             timer.set_next_fire_date(DISTANT_FUTURE_FIRE_DATE);
         }
+        self.stop_repair_for_emergency();
         ffi::set_grab_os(false, None);
+    }
+
+    /// The emergency chord: end the standstill repair and its watch at once, whether a grab
+    /// was active or not, and do not arm again for the release that is under way.
+    fn stop_repair_for_emergency(&mut self) {
+        self.control.repair_release.store(0, Ordering::Release);
+        self.repair_release = 0;
+        self.end_repair(standstill::End::EmergencyRelease);
+        self.finish_watch(WatchEnd::EmergencyRelease);
+    }
+
+    /// Follow what `MacCapture::set_grab` did since the last pointer event: a release of a grab
+    /// of our own arms the standstill repair, a new grab ends it. One load when nothing changed.
+    #[inline]
+    fn sync_repair(&mut self) {
+        let release = self.control.repair_release.load(Ordering::Acquire);
+        if release == self.repair_release {
+            return;
+        }
+        self.repair_release = release;
+        self.end_repair(standstill::End::NewGrab);
+        self.finish_watch(WatchEnd::NewGrab);
+        if release == 0 {
+            return;
+        }
+        let Some(ms_after_release) = ffi::ms_since_ungrab(standstill::ARM_MS) else {
+            return;
+        };
+        let released_at = ffi::capture_clock_ms().saturating_sub(ms_after_release);
+        self.repair.arm(released_at);
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.watch.open(
+            released_at,
+            unix_ms.saturating_sub(ms_after_release),
+            ffi::ms_from_warp_to_ungrab(),
+            Some(ffi::local_events_suppression_cleared()),
+        );
+        self.repair_displays.clear();
+        self.repair_displays.extend(
+            active_display_rects()
+                .iter()
+                .map(|d| standstill::Rect { x: d.x, y: d.y, w: d.w, h: d.h }),
+        );
+        if any_mouse_button_held() {
+            // Released in the middle of a drag: the cursor may be pinned by a program.
+            self.button_ends_repair();
+        }
+    }
+
+    /// A mouse button is held: it went down, or a report of the hand is a drag. The repair is
+    /// over until the next release, and the row counts nothing as standing from here on.
+    #[inline]
+    fn button_ends_repair(&mut self) {
+        if self.repair.is_armed() || self.watch.is_open() {
+            self.repair.on_button();
+            self.watch.on_button();
+            self.trace_repair_end();
+        }
+    }
+
+    /// Close the row of the last release and leave it for the engine, without waiting.
+    fn finish_watch(&mut self, how: WatchEnd) {
+        if !self.watch.is_open() {
+            return;
+        }
+        let Some(row) = self.watch.finish(how, ffi::capture_clock_ms(), &self.repair) else {
+            return;
+        };
+        if let Ok(mut rows) = RETURN_ROWS.try_lock() {
+            if rows.len() < MAX_RETURN_ROWS {
+                rows.push(row);
+            }
+        }
+    }
+
+    fn end_repair(&mut self, why: standstill::End) {
+        self.repair.end(why);
+        self.trace_repair_end();
+    }
+
+    fn trace_repair_end(&mut self) {
+        if let Some(why) = self.repair.take_end() {
+            if crate::trace_focus_enabled() {
+                // `followed` with `carried` 0 and no "recognised" line before it: the cursor
+                // never stood still after this release.
+                tracing::info!(
+                    target: "seam_focus",
+                    grab_epoch = self.repair_release,
+                    why = why.as_str(),
+                    carried = self.repair.carried(),
+                    "macos standstill repair ended"
+                );
+            }
+        }
+    }
+
+    /// A pointer event of our own went by: the entry placement, or a move of the injector.
+    #[inline]
+    fn note_own_pointer_event(&mut self, event_type: CGEventType, event: &CGEvent) {
+        if !matches!(
+            event_type,
+            CGEventType::MouseMoved
+                | CGEventType::LeftMouseDragged
+                | CGEventType::RightMouseDragged
+                | CGEventType::OtherMouseDragged
+        ) {
+            return;
+        }
+        self.sync_repair();
+        if self.repair.is_armed() || self.watch.is_open() {
+            let loc = CGEvent::location(Some(event));
+            self.repair.on_own_move((loc.x, loc.y));
+            self.watch.on_own_move((loc.x, loc.y), ffi::capture_clock_ms());
+        }
+    }
+
+    /// One report of the hand while this Mac holds its own cursor and the repair is armed.
+    /// Returns what is left for the caller to do: [`Step::Carry`], [`Step::CatchUp`] or nothing.
+    fn repair_step(&mut self, loc: (f64, f64), dx: f64, dy: f64) -> Step {
+        let step = self.repair.on_hand_report(loc, dx, dy, &self.repair_displays, ffi::capture_clock_ms());
+        let step = match step {
+            Step::Reassociate => {
+                // A hidden cursor so soon after our release is another program's: a game or a
+                // drawing program that holds the cursor itself. Leave it alone for good.
+                let cursor_visible = ffi::cursor_is_visible();
+                let reassociated = cursor_visible && ffi::reassociate_after_release();
+                self.watch.note_recognition(cursor_visible, reassociated);
+                if crate::trace_focus_enabled() {
+                    // The hand moved and the last reports all had this one location.
+                    tracing::info!(
+                        target: "seam_focus",
+                        grab_epoch = self.repair_release,
+                        loc_x = loc.0,
+                        loc_y = loc.1,
+                        dx,
+                        dy,
+                        ms_after_release = ffi::ms_since_ungrab(u64::MAX),
+                        cursor_visible,
+                        reassociated,
+                        "macos standstill recognised"
+                    );
+                }
+                if !reassociated {
+                    self.repair.end(standstill::End::Refused);
+                }
+                Step::Pass
+            }
+            Step::Carry { .. } | Step::CatchUp { .. } if !ffi::cursor_is_visible() => {
+                // Hidden since the standstill was recognised: another program holds the cursor
+                // now. Asked before every move of ours, which only happens while the fault
+                // lasts; a healthy return never gets here. After `CatchUp` the repair is over
+                // already and this only drops the move.
+                self.watch.note_hidden_cursor();
+                self.repair.end(standstill::End::Refused);
+                if crate::trace_focus_enabled() {
+                    tracing::info!(
+                        target: "seam_focus",
+                        grab_epoch = self.repair_release,
+                        "macos standstill repair found the cursor hidden"
+                    );
+                }
+                Step::Pass
+            }
+            other => other,
+        };
+        self.trace_repair_end();
+        step
+    }
+
+    /// Hand a move to the engine that the injector makes for the hand. `true`: taken.
+    /// Never for a drag: a held button ends the repair before any step comes out of it.
+    ///
+    /// `catch_up`: the system moved the cursor for the report at this place, and the move goes
+    /// on from there. The injector must not read the cursor for it: the report is still in
+    /// the tap and may not have taken effect.
+    fn carry(&mut self, dx: f64, dy: f64, catch_up: Option<(f64, f64)>) -> bool {
+        let taken = (self.sink)(CapturedEvent::CarryMove { dx, dy, drag: None, from: catch_up });
+        let catch_up = catch_up.is_some();
+        if crate::trace_focus_enabled() {
+            // `catch_up`: the system moves the cursor again; this is what stood before it.
+            tracing::info!(
+                target: "seam_focus",
+                grab_epoch = self.repair_release,
+                dx,
+                dy,
+                catch_up,
+                taken,
+                "macos standstill carry"
+            );
+        }
+        if !taken {
+            self.end_repair(standstill::End::Refused);
+        }
+        taken
     }
 
     #[inline]
@@ -248,8 +468,10 @@ impl TapContext {
     }
 }
 
-/// How long after a release the focus trace lists this computer's own pointer reports.
-const RELEASE_TRACE_MS: u64 = 300;
+/// How long after a release the focus trace lists this computer's own pointer reports. Long
+/// enough to show the end of a cursor that stands still while the hand moves: the suppression
+/// interval of macOS is 250 ms.
+const RELEASE_TRACE_MS: u64 = 1000;
 
 const fn event_mask_bit(ty: CGEventType) -> CGEventMask {
     1u64 << (ty.0 as u64)
@@ -291,6 +513,8 @@ impl Capture for MacCapture {
         // Ensure panic and process-exit cursor restore guards are installed up front, and never
         // start with stale grab state.
         ffi::install_grab_restore_guards();
+        // Room for every row the tap may add, so that the tap never has to make any.
+        RETURN_ROWS.lock().unwrap_or_else(|e| e.into_inner()).reserve(MAX_RETURN_ROWS);
         self.control.active.store(false, Ordering::Release);
         self.control.grab_requested.store(false, Ordering::Release);
         self.control.degraded.store(false, Ordering::Release);
@@ -341,6 +565,11 @@ impl Capture for MacCapture {
                     emergency_bypass: EmergencyBypass::new(),
                     degraded: false,
                     last_hand: None,
+                    traced_release_report: None,
+                    repair: StandstillRepair::new(),
+                    repair_release: 0,
+                    repair_displays: Vec::new(),
+                    watch: ReturnWatch::new(),
                 });
 
                 let ctx_ptr: *mut TapContext = &mut *ctx;
@@ -534,6 +763,7 @@ impl Capture for MacCapture {
             }
 
             self.control.grab_requested.store(true, Ordering::Release);
+            self.control.repair_release.store(0, Ordering::Release);
             let grab_epoch = self.control.grab_epoch.fetch_add(1, Ordering::AcqRel) + 1;
 
             let park_pt = current_park_point();
@@ -562,18 +792,28 @@ impl Capture for MacCapture {
         // degraded.
         self.control.grab_requested.store(false, Ordering::Release);
         let grab_epoch = self.control.grab_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let released = ffi::set_grab_os(false, None);
         if crate::trace_focus_enabled() {
+            // `ms_after_park_warp` under 250: the release fell inside the time in which macOS
+            // keeps the mouse apart from the cursor after a warp, unless that was cleared.
             tracing::info!(
                 target: "seam_focus",
                 grab = false,
                 grab_epoch,
+                released,
+                ms_after_park_warp = released.then(ffi::ms_from_warp_to_ungrab).flatten(),
+                suppression_cleared = ffi::local_events_suppression_cleared(),
                 "macos capture set_grab"
             );
         }
-        ffi::set_grab_os(false, None);
 
         // Disarm the capture thread's grab watchdog timer if running.
         if let Ok(guard) = self.running.lock() {
+            // Only a release of a grab of our own arms the standstill repair. Under the lock
+            // a grab writes it under, and not when a grab was asked for meanwhile.
+            if released && !self.control.grab_requested.load(Ordering::Acquire) {
+                self.control.repair_release.store(grab_epoch, Ordering::Release);
+            }
             if let Some(ref running) = *guard {
                 if let Some(ref timer) = running.watchdog_timer {
                     timer.0.set_next_fire_date(DISTANT_FUTURE_FIRE_DATE);
@@ -581,6 +821,14 @@ impl Capture for MacCapture {
                 }
             }
         }
+    }
+
+    fn take_cursor_return_rows(&self) -> Vec<ReturnRow> {
+        let mut rows = RETURN_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        rows.drain(..).collect()
     }
 
     fn stop(&mut self) {
@@ -769,6 +1017,18 @@ unsafe extern "C-unwind" fn event_tap_callback(
     }
 }
 
+/// Whether a mouse button is down, on this Mac's own devices or in its session (asked once per
+/// release). A button that went down while the devices were grabbed is known to the first only.
+fn any_mouse_button_held() -> bool {
+    [CGEventSourceStateID::HIDSystemState, CGEventSourceStateID::CombinedSessionState]
+        .into_iter()
+        .any(|state| {
+            [CGMouseButton::Left, CGMouseButton::Right, CGMouseButton::Center, CGMouseButton(3), CGMouseButton(4)]
+                .into_iter()
+                .any(|button| CGEventSource::button_state(state, button))
+        })
+}
+
 fn handle_tap_event(
     ctx: &mut TapContext,
     event_type: CGEventType,
@@ -803,11 +1063,13 @@ fn handle_tap_event(
     if CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData)
         == i64::from(SEAM_MAGIC)
     {
+        ctx.note_own_pointer_event(event_type, event);
         return event_ptr;
     }
     let src_pid =
         CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUnixProcessID);
     if src_pid != 0 && src_pid == i64::from(std::process::id()) {
+        ctx.note_own_pointer_event(event_type, event);
         return event_ptr;
     }
 
@@ -819,6 +1081,10 @@ fn handle_tap_event(
             CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode) as u16;
         let flags_bits = CGEvent::flags(Some(event)).bits();
         if ctx.flags_decoder.is_emergency_hotkey(keycode, flags_bits) {
+            // Whatever else the chord does: from this key on Seam moves no cursor on its own.
+            // The repair runs while this Mac is NOT grabbed, so this cannot wait for the
+            // check below.
+            ctx.stop_repair_for_emergency();
             let was_grabbed =
                 ctx.control.grab_requested.load(Ordering::Acquire) || ffi::is_grab_active();
             if was_grabbed {
@@ -850,6 +1116,7 @@ fn handle_tap_event(
             let loc = CGEvent::location(Some(event));
             let dx = CGEvent::double_value_field(Some(event), CGEventField::MouseEventDeltaX);
             let dy = CGEvent::double_value_field(Some(event), CGEventField::MouseEventDeltaY);
+            let mut repair = Step::Pass;
             let (dx, dy) = if grabbed {
                 // The event after the park warp carries the warp's displacement on top of the
                 // hand's motion. Only the hand's part may reach the other computer.
@@ -868,6 +1135,10 @@ fn handle_tap_event(
                     }
                 }
                 ffi::check_and_reassert_grab_drift(loc.x, loc.y, current_park_point);
+                if ctx.watch.is_open() {
+                    // A new grab: the row of the release before it is complete.
+                    ctx.sync_repair();
+                }
                 hand
             } else {
                 ctx.last_hand = Some((dx, dy, ffi::capture_clock_ms()));
@@ -875,6 +1146,16 @@ fn handle_tap_event(
                     // The reports of the first moments after the cursor came home: where the
                     // system has the cursor, and what the report says the hand did.
                     if let Some(ms_after_release) = ffi::ms_since_ungrab(RELEASE_TRACE_MS) {
+                        // The report before this one, if it belongs to the same release: two
+                        // releases can be less than the trace window apart.
+                        let release = ctx.control.grab_epoch.load(Ordering::Acquire);
+                        let previous = ctx
+                            .traced_release_report
+                            .filter(|(_, _, _, of)| *of == release);
+                        ctx.traced_release_report =
+                            Some((loc.x, loc.y, ms_after_release, release));
+                        // `stood_still`: the hand moved and the cursor did not follow. `gap_ms`
+                        // near 250 while the hand kept moving: the reports were held back.
                         tracing::info!(
                             target: "seam_focus",
                             loc_x = loc.x,
@@ -882,12 +1163,42 @@ fn handle_tap_event(
                             dx,
                             dy,
                             ms_after_release,
+                            gap_ms = previous.map(|(_, _, at, _)| ms_after_release.saturating_sub(at)),
+                            stood_still = previous.map(|(px, py, _, _)| {
+                                cursor_stood_still((px, py), (loc.x, loc.y), dx, dy)
+                            }),
                             "macos capture move after release"
                         );
+                    } else {
+                        ctx.traced_release_report = None;
+                    }
+                }
+                ctx.sync_repair();
+                if ctx.watch.is_open() {
+                    let now_ms = ffi::capture_clock_ms();
+                    let drag = event_type != CGEventType::MouseMoved;
+                    if drag {
+                        // A button is held. The program under the cursor may pin it for the
+                        // drag: such a report is never a standstill of ours.
+                        ctx.button_ends_repair();
+                    }
+                    ctx.watch.on_hand_report((loc.x, loc.y), dx, dy, &ctx.repair_displays, now_ms);
+                    if !drag && ctx.repair.is_armed() {
+                        repair = ctx.repair_step((loc.x, loc.y), dx, dy);
+                    }
+                    if ctx.watch.is_due(now_ms, ctx.repair.is_armed()) {
+                        ctx.finish_watch(WatchEnd::Time);
                     }
                 }
                 (dx, dy)
             };
+            if let Step::Carry { dx, dy } = repair {
+                // The system does not move the cursor for this report. The injector does, and
+                // the report itself goes no further, so that nothing applies it twice.
+                if ctx.carry(dx, dy, None) {
+                    return if ctx.should_suppress(true) { ptr::null_mut() } else { event_ptr };
+                }
+            }
             let sink_suppress = (ctx.sink)(CapturedEvent::Move {
                 x: loc.x,
                 y: loc.y,
@@ -897,6 +1208,10 @@ fn handle_tap_event(
             let suppress = ctx.should_suppress(sink_suppress);
             if !suppress && (dx != 0.0 || dy != 0.0) {
                 ffi::note_local_pointer_move();
+            }
+            if let Step::CatchUp { dx, dy } = repair {
+                // After the report, and from the place the report itself names.
+                ctx.carry(dx, dy, Some((loc.x, loc.y)));
             }
             suppress
         }
@@ -1034,6 +1349,11 @@ fn handle_tap_event(
 
 #[inline]
 fn dispatch_button(ctx: &mut TapContext, button: Button, down: bool, grabbed: bool) -> bool {
+    if down {
+        // From this press on the cursor may be pinned by the program under it.
+        ctx.sync_repair();
+        ctx.button_ends_repair();
+    }
     match ctx.local_held.decide_button(button, down, grabbed) {
         PassThroughDecision::PassThroughReleaseLocally => {
             let suppressed = (ctx.sink)(CapturedEvent::Button { button, down });

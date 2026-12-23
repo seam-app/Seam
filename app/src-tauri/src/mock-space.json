@@ -253,6 +253,7 @@
     "state": "available",
     "progress": null,
     "message": null,
+    "failed": null,
     "interrupts": {
       "cursor": true,
       "audio": true,

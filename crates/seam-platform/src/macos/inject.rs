@@ -126,6 +126,17 @@ impl HeldButtons {
         self.click_counts[Self::index(b)].max(1)
     }
 
+    /// As [`Self::move_event_spec`], for a move made in place of a report of this computer's
+    /// own device while the hand holds `drag`. A button held from another computer comes first.
+    fn carried_move_event_spec(&self, drag: Option<Button>) -> (CGEventType, CGMouseButton, Option<i64>) {
+        match drag {
+            Some(button) if self.bits == 0 => {
+                Self { bits: 1u8 << Self::index(button), click_counts: [0; 5] }.move_event_spec()
+            }
+            _ => self.move_event_spec(),
+        }
+    }
+
     /// Choose the appropriate move/drag event type and button number for the currently held buttons.
     fn move_event_spec(&self) -> (CGEventType, CGMouseButton, Option<i64>) {
         if (self.bits & (1 << 0)) != 0 {
@@ -622,24 +633,38 @@ fn stamp_and_post(ev: &CGEvent) {
     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(ev));
 }
 
-impl Inject for MacInject {
-    fn move_rel(&self, dx: f64, dy: f64) {
-        let _ = self.move_rel_checked(dx, dy);
-    }
-
-    fn move_rel_checked(&self, dx: f64, dy: f64) -> MoveOutcome {
+impl MacInject {
+    /// A relative move. `carried`: it stands in for a report of this Mac's own device
+    /// ([`Inject::carry_local_move`]), with the button the hand holds and, when known, the
+    /// place it starts from (global points).
+    fn move_rel_as(
+        &self,
+        dx: f64,
+        dy: f64,
+        carried: Option<(Option<Button>, Option<(f64, f64)>)>,
+    ) -> MoveOutcome {
         ffi::ensure_current_thread_user_interactive_qos();
 
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         st.ensure_displays(false);
         let (cur_id, cur_x, cur_y) = st.ensure_cursor();
+        let (cur_id, cur_x, cur_y) = match carried {
+            Some((_, Some((gx, gy)))) => global_to_display_local(gx, gy, &st.displays, cur_id),
+            _ => (cur_id, cur_x, cur_y),
+        };
         let outcome = step_logical_cursor_checked(&st.displays, cur_id, cur_x, cur_y, dx, dy);
         st.cursor = Some((outcome.display_id, outcome.x, outcome.y));
         let (new_gx, new_gy) =
             display_local_to_global(&st.displays, outcome.display_id, outcome.x, outcome.y);
 
-        let (ev_type, cg_btn, other_btn_num) = st.held_buttons.move_event_spec();
-        let flags = CGEventFlags::from_bits_retain(st.modifiers.cg_flags_bits(false));
+        let (ev_type, cg_btn, other_btn_num) =
+            st.held_buttons.carried_move_event_spec(carried.and_then(|(drag, _)| drag));
+        let mut flags = CGEventFlags::from_bits_retain(st.modifiers.cg_flags_bits(false));
+        if carried.is_some() {
+            // The move stands in for a report of this Mac's own device: the modifier keys the
+            // hand holds here belong on it, as they were on the report.
+            flags |= CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
+        }
         if let Some(ev) = CGEvent::new_mouse_event(
             st.source_ref(),
             ev_type,
@@ -662,6 +687,26 @@ impl Inject for MacInject {
         }
 
         outcome
+    }
+}
+
+impl Inject for MacInject {
+    fn move_rel(&self, dx: f64, dy: f64) {
+        let _ = self.move_rel_checked(dx, dy);
+    }
+
+    fn move_rel_checked(&self, dx: f64, dy: f64) -> MoveOutcome {
+        self.move_rel_as(dx, dy, None)
+    }
+
+    fn carry_local_move(
+        &self,
+        dx: f64,
+        dy: f64,
+        drag: Option<Button>,
+        from: Option<(f64, f64)>,
+    ) -> MoveOutcome {
+        self.move_rel_as(dx, dy, Some((drag, from)))
     }
 
     fn move_abs(&self, display_id: u32, x: f64, y: f64) {

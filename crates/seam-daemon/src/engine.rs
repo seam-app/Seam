@@ -647,6 +647,15 @@ enum InjectJob {
         y: f64,
     },
     LocalReplays(Vec<PendingLocalEvent>),
+    /// Move this computer's own cursor for a report of its own device that the system did not
+    /// move it for (`CapturedEvent::CarryMove`), while focus is still at `epoch`.
+    LocalCarry {
+        dx: f64,
+        dy: f64,
+        drag: Option<seam_proto::Button>,
+        from: Option<(f64, f64)>,
+        epoch: u64,
+    },
     ReleaseAllLocal {
         ack: flume::Sender<()>,
     },
@@ -897,6 +906,16 @@ fn flush_overlay_log(shared: &SharedEngine) {
         .flush(shared.inject.take_pointer_overlay_events());
 }
 
+/// Move the rows the capture backend finished to `cursor-return.tsv`. Never waits for the
+/// capture lock: the rows are still there at the next round.
+fn flush_return_log(shared: &SharedEngine) {
+    let rows = match shared.capture.try_read() {
+        Ok(capture) => capture.take_cursor_return_rows(),
+        Err(_) => return,
+    };
+    shared.return_log.flush(rows);
+}
+
 fn set_capture_grab(shared: &SharedEngine, grab: bool) {
     let _serial = shared.grab_effect.lock().expect("grab lock");
     let Ok(capture) = shared.capture.try_read() else { return; };
@@ -1025,6 +1044,7 @@ struct SharedEngine {
     audio: Arc<AudioManager>,
     link_log: crate::link_diagnostics::LinkLog,
     overlay_log: crate::overlay_diagnostics::OverlayLog,
+    return_log: crate::cursor_return_diagnostics::ReturnLog,
     state: Mutex<EngineState>,
     hot: Mutex<HotState>,
     /// One owner's change to who may join or stay at a time (joining on or off, a removal, a
@@ -1349,6 +1369,7 @@ impl Engine {
             audio,
             link_log,
             overlay_log,
+            return_log: crate::cursor_return_diagnostics::ReturnLog::new(persister.config_dir.clone()),
             state: Mutex::new(EngineState {
                 config,
                 config_gen: 0,
@@ -2984,6 +3005,7 @@ impl Engine {
         // `shutting_down` is set, so this always disarms the pointer overlay.
         sync_pointer_overlay(&self.shared);
         flush_overlay_log(&self.shared);
+        flush_return_log(&self.shared);
 
         // 3. Shut down primary networking FIRST so remote peers immediately observe TCP FIN and
         //    converge focus without waiting on clipboard/bulk cleanup or disk flushes.
@@ -3029,6 +3051,7 @@ impl Engine {
         self.shared.clipboard.shutdown();
         self.shared.link_log.shutdown();
         self.shared.overlay_log.shutdown();
+        self.shared.return_log.shutdown();
 
         // 4. Signal `seam-inject` to release all locally-held remote inputs and exit synchronously.
         seam_platform::set_high_timer_resolution(false);
@@ -3525,6 +3548,23 @@ fn make_capture_sink(
                 CapturedEvent::EmergencyRelease => {
                     ("emergency", false, hot.session.on_emergency_release())
                 }
+                CapturedEvent::CarryMove { dx, dy, drag, from } => {
+                    // Taken only when the injector will get it: otherwise the report stays the
+                    // system's. The move itself and the border check run on the inject thread.
+                    let taken = hot.session.local_pointer()
+                        && shared.accessibility_granted.load(Ordering::Acquire)
+                        && shared
+                            .inject_tx
+                            .try_send(InjectJob::LocalCarry {
+                                dx,
+                                dy,
+                                drag,
+                                from,
+                                epoch: hot.session.focus().epoch,
+                            })
+                            .is_ok();
+                    ("carry", taken, Vec::new())
+                }
             };
 
             if prev_grabbed && suppress {
@@ -3641,6 +3681,7 @@ async fn permission_and_safety_loop(
         sync_pointer_overlay(&shared);
         jump_stay::sync(&shared);
         flush_overlay_log(&shared);
+        flush_return_log(&shared);
         if shared.capture_active.load(Ordering::Acquire) {
             let cap_healthy = shared
                 .capture
@@ -3929,8 +3970,62 @@ fn run_inject_job(
             apply_local_warp(shared, focus, display_id, x, y);
         }
         InjectJob::LocalReplays(events) => replay_local(shared, events, true),
+        InjectJob::LocalCarry { dx, dy, drag, from, epoch } => {
+            carry_local(shared, dx, dy, drag, from, epoch);
+        }
     }
     true
+}
+
+/// Move this computer's own cursor by a report of its own device, for a system that does not
+/// (`seam_platform::standstill`). Where the injector puts the cursor is where the session has
+/// it, and the border check runs there as for any local move: a carried cursor leaves as usual.
+/// Never while this computer's devices are grabbed, and never for a focus that has moved on.
+fn carry_local(
+    shared: &Arc<SharedEngine>,
+    dx: f64,
+    dy: f64,
+    drag: Option<seam_proto::Button>,
+    from: Option<(f64, f64)>,
+    epoch: u64,
+) {
+    let holds_own_cursor = |hot: &HotState| {
+        !hot.shutting_down
+            && !hot.input.blocked()
+            && hot.session.local_pointer()
+            && hot.session.focus().epoch == epoch
+    };
+    if !can_inject_local(shared) || !holds_own_cursor(&shared.hot.lock().expect("hot lock")) {
+        return;
+    }
+    let at = timed_inject(&shared.inject_latency, "carry_move", || {
+        shared.inject.carry_local_move(dx, dy, drag, from)
+    });
+    let effects = {
+        let now_ms = shared.monotonic_ms();
+        let mut hot_guard = shared.hot.lock().expect("hot lock");
+        let hot = &mut *hot_guard;
+        if !holds_own_cursor(hot) {
+            return;
+        }
+        let prev_focus = hot.session.focus();
+        let prev_grabbed = hot.session.is_grabbed();
+        let (_, actions) = hot.session.on_local_move_at(
+            &hot.effective_layout,
+            Some(at.display_id),
+            at.x,
+            at.y,
+            dx,
+            dy,
+            now_ms,
+            |p| hot.peer_routes.contains_key(&p),
+        );
+        if actions.is_empty() {
+            return;
+        }
+        resolve_focus_actions_traced(hot, "crossing_local", prev_focus, prev_grabbed, "carried move", actions)
+    };
+    effects.execute_on_inject_thread(shared);
 }
 
 /// Wait for the next job, but not past `due`, when held motion has to be released.

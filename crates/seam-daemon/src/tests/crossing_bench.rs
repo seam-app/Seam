@@ -29,7 +29,7 @@
 
 use super::*;
 use crate::engine::test_link::LinkShape;
-use crate::mock::{MacFilter, MacWarp, MockHandle, OsPointerModel};
+use crate::mock::{MacFilter, MacStandstill, MacWarp, MockHandle, OsPointerModel};
 use seam_proto::Button;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1505,6 +1505,205 @@ fn macos_that_holds_events_back_after_the_warp_still_crosses() {
     rig.run(Set::Core, &[0], &HANDS, Ways::Both, &mut failures);
     rig.run(Set::Core, &[1], &HANDS, Ways::Away, &mut failures);
     rig.stop();
+    report(failures);
+}
+
+/// A sharp move to the other computer and back that keeps moving after the border, as in the
+/// report of 2026-12-22.
+fn sharp_and_keeps_moving() -> Gesture {
+    let across = |dx: f64, ms: u64| Stroke { dx, dy: 0.0, ms };
+    gesture(
+        "sharp there and back, and on",
+        300.5,
+        450.5,
+        vec![across(600.0, 24), across(-60.0, 16), across(-1100.0, 200), Pause(250), across(-100.0, 16)],
+    )
+}
+
+/// The same move, and then away to the other computer again without a pause: the cursor is
+/// still being carried when it reaches the border.
+fn sharp_and_away_again() -> Gesture {
+    let across = |dx: f64, ms: u64| Stroke { dx, dy: 0.0, ms };
+    gesture(
+        "sharp there and back, and away again",
+        300.5,
+        450.5,
+        vec![across(600.0, 24), across(-60.0, 16), across(-700.0, 120), across(900.0, 160)],
+    )
+}
+
+/// Play `gesture` with every hand, the Mac driving. Returns the failures that repeat.
+fn play_from_the_mac(rig: &Rig, gesture: &Gesture) -> Vec<String> {
+    let mut failures = Vec::new();
+    for hand in HANDS {
+        let Err(what) = rig.play(0, hand, gesture, 0, 1) else { continue };
+        rig.reset();
+        if let Err(again) = rig.play(0, hand, gesture, 0, 1) {
+            failures.push(format!("{hand:?}: {what}; again: {again}"));
+        }
+        rig.reset();
+    }
+    failures
+}
+
+/// The fault reported on 2026-12-22, simulated under an ASSUMPTION about macOS that nothing has
+/// proven (`MacStandstill`): the cursor comes home to the Mac on a sharp move and stands at the
+/// border while the hand moves on, until the hand pauses. Without the standstill repair the
+/// bench reports the lost travel with every hand. With it the cursor is carried by the hand's
+/// own reports and ends where the hand put it.
+#[test]
+fn a_mac_cursor_that_stands_until_the_hand_pauses_is_carried_home() {
+    let rig = Rig::start(&[MAC, WIN], true, Link::Clean);
+    let mac = &rig.hosts[0].mock;
+    mac.set_mac_standstill(Some(MacStandstill::UntilPause));
+    let sharp = sharp_and_keeps_moving();
+
+    mac.set_standstill_repair(false);
+    let stuck = play_from_the_mac(&rig, &sharp);
+    assert_eq!(stuck.len(), HANDS.len(), "without the repair every hand loses travel: {stuck:?}");
+    assert!(stuck.iter().all(|what| what.contains("travel lost")), "{stuck:?}");
+
+    mac.set_standstill_repair(true);
+    let steps = mac.standstill_repair_steps();
+    let failures = play_from_the_mac(&rig, &sharp);
+    assert!(mac.standstill_repair_steps() > steps, "the repair never acted");
+    // A carried cursor leaves over the border as any other.
+    let mut failures = failures;
+    failures.extend(play_from_the_mac(&rig, &sharp_and_away_again()));
+    rig.stop();
+    report(failures);
+}
+
+/// A cursor that stands while a mouse button is held may be pinned by the program under it (a
+/// knob, a 3D orbit): the repair must leave it alone, with both assumed faults, and the row of
+/// that way home says why. Simulated: only the repair hears of the button.
+#[test]
+fn the_standstill_repair_never_acts_while_a_mouse_button_is_held() {
+    for standstill in [MacStandstill::UntilPause, MacStandstill::Interval] {
+        let rig = Rig::start(&[MAC, WIN], true, Link::Clean);
+        let mac = &rig.hosts[0].mock;
+        mac.set_mac_standstill(Some(standstill));
+        mac.set_standstill_repair(true);
+        mac.set_mac_button_held(true);
+        // The travel is lost, as without the repair: that is the price, and not checked here.
+        let _ = play_from_the_mac(&rig, &sharp_and_keeps_moving());
+        let steps = mac.standstill_repair_steps();
+        rig.stop();
+        assert_eq!(steps, 0, "{standstill:?}: the repair moved a cursor during a drag");
+    }
+    let row = row_of_the_way_home(Some(MacStandstill::UntilPause), true, true);
+    assert_eq!((row["recognised"].as_str(), row["carried"].as_str()), ("0", "0"), "{row:?}");
+    assert_eq!((row["repair_end"].as_str(), row["stood"].as_str()), ("button", "0"), "{row:?}");
+}
+
+/// The same fault as the suppression interval of the park warp would make it, again an
+/// ASSUMPTION: the cursor stands until 250 ms after the warp, and associating mouse and cursor
+/// again ends it. The repair's first step cures it and makes up for the reports that stood.
+#[test]
+fn a_mac_cursor_that_stands_for_the_warp_interval_is_freed_by_associating_again() {
+    let rig = Rig::start(&[MAC, WIN], true, Link::Clean);
+    let mac = &rig.hosts[0].mock;
+    mac.set_mac_standstill(Some(MacStandstill::Interval));
+    let sharp = sharp_and_keeps_moving();
+
+    mac.set_standstill_repair(false);
+    let stuck = play_from_the_mac(&rig, &sharp);
+    assert_eq!(stuck.len(), HANDS.len(), "without the repair every hand loses travel: {stuck:?}");
+
+    mac.set_standstill_repair(true);
+    let failures = play_from_the_mac(&rig, &sharp);
+    rig.stop();
+    report(failures);
+}
+
+/// Play the sharp move with a trackpad on a fresh pair of computers and return the row that
+/// `cursor-return.tsv` on the Mac has for the cursor's way home, by column name.
+fn row_of_the_way_home(
+    standstill: Option<MacStandstill>,
+    repair: bool,
+    button_held: bool,
+) -> std::collections::HashMap<String, String> {
+    use crate::cursor_return_diagnostics::{header, FILE_NAME};
+    let rig = Rig::start(&[MAC, WIN], true, Link::Clean);
+    let mac = &rig.hosts[0].mock;
+    mac.set_mac_standstill(standstill);
+    mac.set_standstill_repair(repair);
+    mac.set_mac_button_held(button_held);
+    // Whether the cursor ends where the hand put it is what the tests above check.
+    let _ = rig.play(0, Hand::Trackpad, &sharp_and_keeps_moving(), 0, 1);
+    // The watch is closed by the first report after its second is over.
+    std::thread::sleep(Duration::from_millis(1100));
+    mac.hid(0.0, 0.0);
+    let path = rig.hosts[0].dir.join(FILE_NAME);
+    let mut content = String::new();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            content = std::fs::read_to_string(&path).unwrap_or_default();
+            content.lines().last().is_some_and(|line| line.ends_with("\ttime\t") || line.contains("\ttime\t"))
+        }),
+        "no row for the way home in {content:?}"
+    );
+    rig.stop();
+    let mut lines = content.lines();
+    let names = lines.next().unwrap();
+    assert_eq!(names, header().trim_end());
+    let last = lines.last().unwrap();
+    assert!(
+        last.split('\t').all(|c| !c.is_empty()
+            && c.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'_' || b == b'-')),
+        "a row holds numbers and fixed words only: {last:?}"
+    );
+    eprintln!("cursor-return row, {standstill:?}, repair {repair}:\n{names}\n{last}");
+    names.split('\t').map(str::to_string).zip(last.split('\t').map(str::to_string)).collect()
+}
+
+/// What the owner's Mac will write, simulated: the row of a healthy way home, of the assumed
+/// fault left alone, of the fault carried and of the fault cured by associating again differ
+/// in ways that cannot be mistaken for each other.
+#[test]
+fn the_row_of_the_way_home_tells_the_healthy_mac_from_each_assumed_fault() {
+    let number = |row: &std::collections::HashMap<String, String>, name: &str| -> u64 {
+        row[name].parse().unwrap_or_else(|_| panic!("{name} = {:?}", row[name]))
+    };
+
+    let healthy = row_of_the_way_home(None, true, false);
+    assert_eq!(number(&healthy, "stood"), 0, "{healthy:?}");
+    assert_eq!((healthy["recognised"].as_str(), healthy["repair_end"].as_str()), ("0", "followed"));
+    assert_eq!(healthy["gap_before_follow_ms"], "-");
+
+    // The fault with the repair off: many reports stood, until the hand paused.
+    let left_alone = row_of_the_way_home(Some(MacStandstill::UntilPause), false, false);
+    assert!(number(&left_alone, "longest_run") >= 10, "{left_alone:?}");
+    assert!(number(&left_alone, "gap_before_follow_ms") >= 200, "{left_alone:?}");
+    assert_eq!((left_alone["recognised"].as_str(), left_alone["carried"].as_str()), ("0", "0"));
+    assert_eq!(left_alone["repair_end"], "-");
+
+    // The same fault with the repair: recognised and carried, until the hand paused.
+    let carried = row_of_the_way_home(Some(MacStandstill::UntilPause), true, false);
+    assert_eq!((carried["recognised"].as_str(), carried["reassociated"].as_str()), ("1", "1"));
+    assert!(number(&carried, "carried") >= 10, "{carried:?}");
+    assert!(number(&carried, "gap_before_follow_ms") >= 200, "{carried:?}");
+    assert_eq!(carried["repair_end"], "followed");
+
+    // The interval: recognised, cured by associating, nothing carried, no pause needed.
+    let cured = row_of_the_way_home(Some(MacStandstill::Interval), true, false);
+    assert_eq!((cured["recognised"].as_str(), cured["carried"].as_str()), ("1", "0"));
+    assert!(number(&cured, "longest_run") <= 4, "{cured:?}");
+    assert!(number(&cured, "gap_before_follow_ms") < 50, "{cured:?}");
+    assert_eq!(cured["repair_end"], "followed");
+}
+
+/// A Mac without the assumed fault: the repair is armed at every release and never does
+/// anything, with every gesture of the core set and with the sharp move above.
+#[test]
+fn the_standstill_repair_does_nothing_on_a_mac_whose_cursor_follows() {
+    let mut failures = Vec::new();
+    let rig = Rig::start(&[MAC, WIN], true, Link::Clean);
+    rig.run(Set::Core, &[0, 1], &HANDS, Ways::Both, &mut failures);
+    failures.extend(play_from_the_mac(&rig, &sharp_and_keeps_moving()));
+    let steps = rig.hosts[0].mock.standstill_repair_steps();
+    rig.stop();
+    assert_eq!(steps, 0, "the repair acted on a cursor that was not standing");
     report(failures);
 }
 

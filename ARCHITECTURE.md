@@ -122,6 +122,19 @@ elsewhere were made before the warp and leave the displacement owed, and once on
 owed any more. Behind it the focus session has one more check
 (`FocusSession::without_reverse_lunge`): the first report after this computer's own device took the cursor across a border may not go
 back towards that border by 120 units or more and further than the crossing move reached beyond it. A focus change in between ends the check.
+macOS also keeps the mouse apart from the cursor for a quarter second after a warp, which would hold a cursor that comes home in that
+time at its entry point: `ffi::clear_local_events_suppression` sets the process-wide interval to zero before every park warp and
+before a release (type-checked only).
+For one second after such a release the tap also runs `standstill::StandstillRepair` (pure logic in `seam-platform/src/standstill.rs`,
+shared with the bench's simulated macOS): hand reports that keep one location while their deltas point into a display are a
+standing cursor. It associates mouse and cursor again and, if that does not help, sends `CapturedEvent::CarryMove` in place of
+each such report. A held mouse button (down at the release, pressed, or a drag report) ends it for that release, and so does a
+cursor found hidden before any of its moves: the program under the cursor may hold it. The engine queues `InjectJob::LocalCarry`; the inject thread moves the cursor with `Inject::carry_local_move` and
+hands the result to `FocusSession::on_local_move_at`, so the border check sees the true position (simulated and type-checked only).
+Every such release also gets one row in `cursor-return.tsv` in the config directory (`standstill::ReturnWatch` in the tap,
+`Capture::take_cursor_return_rows`, `seam-daemon/src/cursor_return_diagnostics.rs`; flushed by the safety loop and at shutdown):
+how many reports came, how many left the cursor standing and for how long, and what the repair did. Numbers and fixed words only.
+With `SEAM_TRACE_FOCUS=1` the app writes the `seam_focus` trace to `focus-trace.log` there (`seam-daemon/src/focus_trace_file.rs`).
 On the way in, `MacInject` places the cursor with a posted event. A device report of the Mac right after it makes the injector read
 the cursor from the system; a reading within 30 ms that still shows the place from before the placement is not believed
 (`macos::logic::reading_predates_placement`).
@@ -369,6 +382,46 @@ hotkeys live in `options.hotkeys` of `config.json` and are local. UI: `ui/hotkey
 six hours, installs only a strictly newer, signed version from allowlisted GitHub hosts, and stops the engine through the normal shutdown path before restarting.
 State reaches the UI as `snapshot.update`; commands are `check_update`, `install_update` and `set_update_channel`; `ui/update.js` renders it. Releases are built by
 `.github/workflows/release.yml` on a `v*` tag.
+
+**A failed update (0.8.6).** On Windows `install_on_windows` (`updater.rs`) starts the installer itself. It writes the verified bytes
+to a temp folder and holds the file against replacement, then creates the installer as a **suspended** process with the plug-in's
+arguments (`/P /UPDATE /R /ARGS ...`). A refusal by Windows arrives from that creation, while Seam is whole; the file is removed
+again. After a yes it writes `update-restart.json`, stops the engine, lets that same process run (`ResumeThread`) and exits at
+once: the installer's check for a running Seam acts immediately, so Seam does not live beside it. The suspended process is ended
+if anything in between fails or panics (`SuspendedProcess` ends it when dropped). If it cannot be let run after the engine is
+stopped, Seam starts its own program again without `--background` and exits (`restart_after_failed_handoff`; not
+`AppHandle::restart`, which only posts a request from a pool thread). Pure parts and tests:
+`app/src-tauri/src/update_attempt.rs`. The next start reads and deletes the marker (`consume_restart_marker`). Contract with the UI:
+- `snapshot.update.blocked`: `null`, or a code, only together with `state` = `"error"` and `available` set. Windows refused the
+  installer **before** Seam closed: Seam is running and unchanged, input sharing included. Codes: `smartAppControl` (Windows Smart
+  App Control, because the installer has no publisher signature; there is no way past it and none may be suggested), `appControl`
+  (another application-control policy), `antivirus`, `policy`, `accessDenied`, `other`. `message` holds a plain English sentence
+  for the same code. Trying again repeats the refusal until the installer is signed; `open_update_download_page` is the other way out.
+- `snapshot.update.failed`: `null`, or `{to, reason, code, exe, downloadUrl}`. Set at the one start after an update for which Seam
+  closed and which is not the running version; it stays until `dismiss_update_failure` or a new download (`install_update`). A
+  check does not clear it.
+  - `reason`: `"notApplied"` (the installer was running when Seam left, and the old version is back) or `"launchFailed"` (the
+    installer could not be let run after Seam had stopped its engine; Seam restarted itself with its window shown). An installer
+    that starts and dies is `notApplied`: nothing watches it.
+  - `code`: `null` for `notApplied`; for `launchFailed` one of the codes above, in practice `other`. There is no `exited` code
+    (it existed for one commit and nothing produces it).
+  - A start with `failed` set shows the window even if it was hidden when the update began. Only `--background` (the login item)
+    keeps it in the tray; then the tray icon carries a dot and the tooltip "Seam · Update not installed" until it is dismissed.
+  - `exe`, where the running copy sits: `default`, `custom`, `programFiles`, `temp`, `loose` on Windows; `applications`,
+    `appImage`, `other` elsewhere. `loose` and `programFiles` mean the installer updates another copy than this one.
+  - `downloadUrl`: the release page of `to`, always under `https://github.com/seam-app/Seam/releases`.
+- Ways out: try again (`check_update`, then `install_update` once `state` is `available`); `open_update_download_page` (opens the
+  page in the browser and returns its address; the mock app only returns it); `dismiss_update_failure`.
+- Shown by `ui/update.js`: one toast per problem, only while the window is visible and the update popover is closed; the title-bar pill
+  and the Version row in Settings ("Details") keep saying it. For `blocked` the popover shows `message`; for `failed` the texts are in
+  `failedText`. `smartAppControl`, `appControl` and `policy` get no Retry and no download page, `antivirus` gets Retry only.
+  Dismissing `failed` calls `dismiss_update_failure`; dismissing `blocked` hides the pill until the window reloads or the popover is
+  opened again, and Settings still says it. Retry after `failed` checks again, then shows the usual install step.
+- Mock: `SEAM_MOCK_UPDATE_STATE=blocked`, `blocked-policy`, `failed` or `launch-failed`.
+
+Every step is a row of `update-log.tsv` in the config folder (`unix_ms event from to running exe elevated detail`; events `start`,
+`blocked`, `launch-failed`, `install-failed`, `applied`, `not-applied`; `detail` is `os-error-N` or a fixed word;
+rotated once at 64 KiB). It holds versions, the kind of place and numbers, never a path or a name.
 
 **Update channels (0.8.4).** Each computer has a channel, `options.updateChannel` in `config.json`: `stable` (default; anything that is not
 exactly `beta` reads as stable) or `beta`. It is local: it is in the UI snapshot and never in a message to other computers. The updater builds

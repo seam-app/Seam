@@ -106,22 +106,6 @@ fn next_host_net() -> u8 {
     1 + (NEXT_HOST_NET.fetch_add(1, Ordering::Relaxed) % 245)
 }
 
-fn free_port(ip: Ipv4Addr) -> u16 {
-    for _ in 0..64 {
-        let tcp = std::net::TcpListener::bind((ip, 0)).expect("bind free tcp port");
-        let port = tcp.local_addr().unwrap().port();
-        // Verify UDP is also bindable on the same port (Windows Hyper-V can exclude UDP ranges).
-        if std::net::UdpSocket::bind((ip, port)).is_ok() {
-            return port;
-        }
-    }
-    std::net::TcpListener::bind((ip, 0))
-        .expect("bind free port")
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 // ---------------------------------------------------------------------------
 // Deterministic SplitMix64 PRNG
 // ---------------------------------------------------------------------------
@@ -1005,30 +989,21 @@ impl StressRig {
             })
             .collect();
 
-        // Allocate ports that are free on host IPs (and on relay faces if using FaultLink).
-        let mut relay_nets = Vec::new();
+        let mut routes = Vec::new();
         if use_relay {
-            for _ in 0..(n * (n - 1) / 2) {
-                relay_nets.push(next_stress_net());
-            }
-        }
-        let ports: Vec<u16> = (0..n)
-            .map(|i| if use_relay { free_port(ips[i]) } else { 0 })
-            .collect();
-        let addr = |i: usize| SocketAddr::new(IpAddr::V4(ips[i]), ports[i]);
-
-        let mut links = Vec::new();
-        if use_relay {
-            let mut net_iter = relay_nets.into_iter();
             for lo in 0..n {
                 for hi in lo + 1..n {
-                    // hi has lower HostId so hi dials lo: hi is side A, lo is side B
-                    // (so `move_b` moves the dialled computer lo).
-                    let net = net_iter.next().unwrap();
-                    links.push((hi, lo, FaultLink::start(addr(hi), addr(lo), net)));
+                    // hi has lower HostId and dials lo, so move_b moves lo.
+                    routes.push((hi, lo, next_stress_net()));
                 }
             }
         }
+        let ports = if use_relay { super::ports::relay_ports(&ips, &routes) } else { vec![0; n] };
+        let addr = |i: usize| SocketAddr::new(IpAddr::V4(ips[i]), ports[i]);
+        let links = routes
+            .into_iter()
+            .map(|(a, b, net)| (a, b, FaultLink::start(addr(a), addr(b), net)))
+            .collect();
 
         let shape = match cfg.link_mode {
             LinkMode::Delayed { delay_ms, .. } => {

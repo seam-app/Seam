@@ -3,7 +3,8 @@ const UPD_ICON = {
   down: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M6 1.5v6.5M3.2 5.4L6 8.2l2.8-2.8M2 10.5h8"/></svg>',
   ring: '<svg class="ring" width="12" height="12" viewBox="0 0 12 12"><circle class="tr" cx="6" cy="6" r="4.5"/><circle class="pr" cx="6" cy="6" r="4.5"/></svg>',
   restart: '<svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M11.5 7A4.5 4.5 0 113.2 4.6M2.8 2v2.8h2.8"/></svg>',
-  info: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="6" cy="6" r="5.4"/><path d="M6 5.2v3.4M6 3.4v.4"/></svg>'
+  info: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="6" cy="6" r="5.4"/><path d="M6 5.2v3.4M6 3.4v.4"/></svg>',
+  close: '<svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor" stroke-width="1.2"><path d="M1 1l8 8M9 1L1 9"/></svg>'
 };
 
 let updateData = null;
@@ -18,13 +19,78 @@ let lastPctText = null;
 let lastPctTime = 0;
 let lastRenderedState = null;
 let lastPopoverKey = null;
+let shownFailureKey = null;
+let announcingFailure = false;
+
+// An update that did not install. Contract: ARCHITECTURE.md, "A failed update".
+// `u.blocked` (with state 'error'): Windows refused the installer, Seam never closed.
+// `u.failed`: Seam closed for the update and came back in the old version.
+let retryStep = false;       // Retry found the update again: show the usual install step
+let retryNote = '';          // Retry found nothing to install: why
+let hiddenBlockKey = null;   // the refusal whose pill was dismissed; Settings still says it
+
+// Neither a new attempt nor a download by hand gets past these on this computer.
+const FINAL_BLOCKS = ['smartAppControl', 'appControl', 'policy'];
+const OTHER_COPY_TEXT = 'Another copy of Seam on this computer may have been updated instead of this one.';
+
+const isBlocked = u => u?.state === 'error' && !!u.blocked;
+const blockKey = u => isBlocked(u) ? u.available + '|' + u.blocked : null;
+
+function blockedTitle(code) {
+  if (code === 'antivirus') return 'Security software blocked the update';
+  if (code === 'other') return "The update couldn't start";
+  return 'Windows blocked the update';
+}
+
+function blockedRowText(u) {
+  if (u.blocked === 'antivirus') return u.available + ' was blocked by security software';
+  if (u.blocked === 'other') return u.available + ' was not installed';
+  return u.available + ' was blocked by Windows';
+}
+
+function failedText(u) {
+  const f = u.failed;
+  const still = 'Seam is still on ' + u.current + ' and works as before.';
+  if (f.reason === 'notApplied') return 'Seam closed to update, but the new version did not start. ' + still;
+  if (FINAL_BLOCKS.includes(f.code)) {
+    return "Windows didn't let the installer run. Trying again or downloading it by hand will not help on this computer. " + still;
+  }
+  if (f.code === 'antivirus') return 'Security software on this computer stopped the installer. ' + still;
+  return "The installer couldn't start. " + still;
+}
+
+// One quiet toast per problem, and only when the window can be seen. The pill and Settings keep
+// saying it afterwards.
+async function announceUpdateProblem(u) {
+  const keyOf = d => d?.failed ? 'failed|' + d.failed.to + '|' + d.failed.reason : blockKey(d);
+  const key = keyOf(u);
+  if (!key) { shownFailureKey = null; return; }
+  if (key === shownFailureKey || announcingFailure) return;
+  if (updatePopoverOpen) { shownFailureKey = key; return; }
+  announcingFailure = true;
+  try {
+    // WebView2 can report a visible document while its native tray window is hidden.
+    const visible = await window.__TAURI__.window.getCurrentWindow().isVisible();
+    if (!visible || keyOf(updateData) !== key) return;
+    shownFailureKey = key;
+    // Short enough for one line in the smallest window.
+    const text = u.failed ? u.failed.to + ' was not installed'
+      : u.blocked === 'antivirus' ? 'The update was blocked' : blockedTitle(u.blocked);
+    toast(text, 'See Settings');
+  } catch (_) {
+    // The pill and Settings say it anyway.
+  } finally {
+    announcingFailure = false;
+  }
+}
 
 function displayUpdateState(u) {
   if (!u || !u.configured) return '';
-  if (u.state === 'available') return 'available';
   if (u.state === 'downloading') return 'downloading';
   if (u.state === 'ready') return 'ready';
-  if (u.state === 'error' && u.available) return 'error';
+  if (u.failed && !(retryStep && u.state === 'available')) return 'failed';
+  if (u.state === 'available') return 'available';
+  if (u.state === 'error' && u.available) return blockKey(u) && blockKey(u) === hiddenBlockKey ? '' : 'error';
   return '';
 }
 
@@ -78,6 +144,10 @@ function focusPopoverOnOpen(u) {
 }
 
 function openUpdatePopover(opener) {
+  if (hiddenBlockKey) {
+    hiddenBlockKey = null;
+    renderUpdate(updateData);
+  }
   if (!updateData || !displayUpdateState(updateData)) return;
   if (win.dataset.modal) return;
   closePop();
@@ -101,6 +171,48 @@ function closeUpdatePopover(restoreFocus = false) {
   if (restoreFocus && opener && opener.isConnected && !opener.hidden && !opener.disabled) {
     opener.focus();
   }
+  retryNote = '';
+  if (retryStep) {
+    retryStep = false;
+    renderUpdate(updateData);
+  }
+}
+
+// The x of a failed or blocked update.
+async function dismissUpdateProblem() {
+  const wasFailed = !!updateData?.failed;
+  hiddenBlockKey = wasFailed ? null : blockKey(updateData);
+  closeUpdatePopover(true);
+  if (wasFailed) {
+    try {
+      await invoke('dismiss_update_failure');
+      await refresh();
+    } catch (e) { toast(String(e)); }
+  } else {
+    renderUpdate(updateData);
+  }
+  // The pill that had the focus may be gone now.
+  if (document.activeElement === document.body || !document.activeElement?.offsetWidth) {
+    $('.seg [role="tab"][aria-selected="true"]')?.focus();
+  }
+}
+
+// Looks for the update again, then shows the usual install step with its warning.
+async function retryFailedUpdate() {
+  if (checkBusy) return;
+  retryNote = '';
+  if (updateData?.state !== 'available') {
+    const check = runCheckUpdate();
+    renderUpdatePopover(updateData);
+    await check;
+  }
+  if (!updatePopoverOpen || !updateData?.failed) return;
+  const hadFocus = $('#upop').contains(document.activeElement);
+  if (updateData.state === 'available') retryStep = true;
+  else if (updateData.state === 'error') retryNote = updateData.message || "Couldn't check for updates.";
+  else if (updateData.state === 'idle') retryNote = 'No update was found.';
+  renderUpdate(updateData);
+  if (hadFocus && updatePopoverOpen) focusPopoverOnOpen(updateData);
 }
 
 function renderUpdatePill(u, disp, pctText) {
@@ -145,7 +257,11 @@ function renderUpdatePill(u, disp, pctText) {
   } else if (disp === 'error') {
     iconHtml = UPD_ICON.info;
     label = 'Update';
-    ariaLabel = 'Update failed';
+    ariaLabel = isBlocked(u) ? blockedTitle(u.blocked) : 'Update failed';
+  } else if (disp === 'failed') {
+    iconHtml = UPD_ICON.info;
+    label = 'Update';
+    ariaLabel = 'Seam ' + u.failed.to + ' was not installed';
   }
 
   btn.classList.toggle('indet', indet);
@@ -166,6 +282,47 @@ const MANUAL_UPDATE_TEXT = 'Seam was installed here from a .deb or .rpm package 
   + 'Download the new package from github.com/seam-app/Seam/releases and install it over this one, '
   + 'or run the install script again.';
 
+// The popover of a failed or blocked update: what happened, and only the ways out that can help.
+function updateProblemContent(u) {
+  const frag = document.createDocumentFragment();
+  const f = u.failed;
+  const code = f ? f.code : u.blocked;
+  const head = node('div', 'head');
+  const x = node('button', 'icon-btn');
+  x.id = 'upd-x';
+  x.type = 'button';
+  x.setAttribute('aria-label', 'Dismiss');
+  x.innerHTML = UPD_ICON.close;
+  x.onclick = dismissUpdateProblem;
+  head.append(node('h3', '', f ? 'Seam ' + f.to + ' was not installed' : blockedTitle(code)), x);
+  frag.append(head, node('p', 'sub', f ? failedText(u) : u.message || ''));
+  // Only an installer that ran can have updated another copy.
+  if (f?.reason === 'notApplied' && ['loose', 'programFiles'].includes(f.exe)) {
+    frag.append(node('p', 'sub', OTHER_COPY_TEXT));
+  }
+  if (f && retryNote) frag.append(node('p', 'msg', retryNote));
+  if (FINAL_BLOCKS.includes(code)) return frag;
+
+  const acts = node('div', 'acts');
+  // Security software would stop a download by hand as well.
+  if (code !== 'antivirus') {
+    const page = node('button', 'btn btn-secondary', 'Download page');
+    page.id = 'upd-page';
+    page.type = 'button';
+    page.onclick = () => invoke('open_update_download_page').catch(e => toast(String(e)));
+    acts.append(page);
+  }
+  const busy = f ? checkBusy || u.state === 'checking' : installBusy;
+  const go = node('button', 'btn btn-secondary' + (busy ? ' busy' : ''), 'Retry');
+  go.id = 'upd-go';
+  go.type = 'button';
+  go.disabled = busy;
+  go.onclick = f ? retryFailedUpdate : runInstallUpdate;
+  acts.append(go);
+  frag.append(acts);
+  return frag;
+}
+
 function renderUpdatePopover(u, force = false) {
   const pop = $('#upop');
   if (!pop || !updatePopoverOpen) return;
@@ -177,14 +334,18 @@ function renderUpdatePopover(u, force = false) {
 
   const pctText = throttledPercent(u);
   const warn = (disp === 'available' || disp === 'ready') ? interruptWarningText(u.interrupts) : '';
-  const key = JSON.stringify([disp, u.available, u.notes, u.message, warn, pctText, installBusy, !!u.manual]);
+  const key = JSON.stringify([disp, u.available, u.notes, u.message, warn, pctText, installBusy, !!u.manual,
+    u.blocked, u.failed, disp === 'failed' && [checkBusy, u.state, retryNote]]);
   if (!force && key === lastPopoverKey) return;
   lastPopoverKey = key;
 
-  const hadFocusOnGo = document.activeElement && document.activeElement.id === 'upd-go';
+  const focused = document.activeElement;
+  const focusedId = focused && focused !== pop && pop.contains(focused) ? focused.id : '';
   const frag = document.createDocumentFragment();
 
-  if (disp === 'error') {
+  if (disp === 'failed' || isBlocked(u)) {
+    frag.append(updateProblemContent(u));
+  } else if (disp === 'error') {
     frag.append(node('h3', '', "Couldn't update"));
     if (u.message) {
       frag.append(node('p', 'msg', u.message));
@@ -252,9 +413,9 @@ function renderUpdatePopover(u, force = false) {
   }
 
   pop.replaceChildren(frag);
-  if (hadFocusOnGo) {
-    const nextGo = $('#upd-go');
-    if (nextGo && !nextGo.disabled) nextGo.focus();
+  if (focusedId) {
+    const next = document.getElementById(focusedId);
+    if (next && !next.disabled) next.focus();
     else pop.focus();
   }
 }
@@ -332,6 +493,16 @@ function renderVersionRow(u) {
     return;
   }
 
+  if (u.failed && u.state !== 'downloading' && u.state !== 'ready') {
+    sub.textContent = u.failed.to + ' was not installed';
+    sub.removeAttribute('title');
+    btn.hidden = false;
+    btn.disabled = false;
+    btn.classList.remove('busy');
+    btn.textContent = 'Details';
+    return;
+  }
+
   const effectiveChecking = checkBusy || u.state === 'checking';
   btn.classList.toggle('busy', effectiveChecking);
   btn.disabled = effectiveChecking;
@@ -366,6 +537,10 @@ function renderVersionRow(u) {
     if (u.message) sub.title = u.message;
     btn.hidden = false;
     btn.textContent = 'Check for updates';
+  } else if (isBlocked(u)) {
+    sub.textContent = blockedRowText(u);
+    btn.hidden = false;
+    btn.textContent = 'Details';
   } else if (u.state === 'error' && u.available) {
     sub.textContent = "Couldn't update";
     btn.hidden = false;
@@ -381,6 +556,7 @@ function renderUpdate(u) {
   }
   const disp = displayUpdateState(u);
   win.dataset.upd = disp;
+  announceUpdateProblem(u);
 
   const pctText = u ? throttledPercent(u) : null;
   if (u) {
@@ -456,7 +632,8 @@ function wireUpdate() {
     verGo.onclick = () => {
       if (!updateData) return;
       const disp = displayUpdateState(updateData);
-      if (disp === 'available' || disp === 'ready' || disp === 'error') {
+      if (disp === 'available' || disp === 'ready' || disp === 'error'
+        || disp === 'failed' || isBlocked(updateData)) {
         openUpdatePopover(verGo);
       } else {
         runCheckUpdate();

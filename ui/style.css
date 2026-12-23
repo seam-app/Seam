@@ -519,7 +519,10 @@ kbd{min-width:24px;height:22px;padding:0 6px;display:inline-grid;place-items:cen
 .upop .bar i{position:absolute;inset:0 auto 0 0;width:calc(var(--p,0) * 100%);background:var(--text-1);transition:width var(--t-slow) var(--ease)}
 .upop .prog{display:flex;justify-content:space-between;color:var(--text-2)}
 .upop .prog span:last-child{font-family:var(--mono);color:var(--text-3)}
-.upop .acts{display:flex;justify-content:flex-end;margin-top:var(--s-1)}
+.upop .acts{display:flex;justify-content:flex-end;gap:var(--s-2);margin-top:var(--s-1)}
+.upop .head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--s-2)}
+.upop .head .icon-btn{flex:none;margin:-4px -4px -4px 0}
+.upop .head .icon-btn:hover{background:var(--surface-3)}
 
 /* settings */
 .val.mono,.member .ver{font-family:var(--mono)}

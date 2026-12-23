@@ -1076,6 +1076,19 @@ pub(crate) fn reading_predates_placement(
     since_ms <= PLACEMENT_SETTLE_MS && near(read, before) && !near(read, placed)
 }
 
+/// A pointer report says the hand moved by `(dx, dy)`, and the cursor is where the report
+/// before it left it (`previous` and `at`, global points). For the focus trace: this is what
+/// macOS does for the "local events suppression interval" after a cursor warp, when the mouse is
+/// kept apart from the cursor. A cursor pressed against a screen border looks the same on the
+/// axis of that border, so the reader has to look at the place too.
+#[inline]
+pub(crate) fn cursor_stood_still(previous: (f64, f64), at: (f64, f64), dx: f64, dy: f64) -> bool {
+    const SAME_PLACE_PT: f64 = 0.01;
+    (dx != 0.0 || dy != 0.0)
+        && (at.0 - previous.0).abs() <= SAME_PLACE_PT
+        && (at.1 - previous.1).abs() <= SAME_PLACE_PT
+}
+
 /// Returns `true` if a pointer position reported during grab has drifted away from the parked
 /// center (indicating macOS broke cursor dissociation, e.g. after Mission Control or app switch).
 #[inline]
@@ -1943,6 +1956,19 @@ mod tests {
         assert!(!reading_predates_placement(park, park, entry, PLACEMENT_SETTLE_MS + 1));
         // Placed where it already was: nothing to tell apart.
         assert!(!reading_predates_placement(park, park, (724.0, 452.0), 1));
+    }
+
+    #[test]
+    fn a_report_that_leaves_the_cursor_in_place_is_told_from_one_that_moves_it() {
+        let entry = (0.0, 300.0);
+        // The hand moves and every report is located at the entry point.
+        assert!(cursor_stood_still(entry, entry, 24.0, -3.0));
+        assert!(cursor_stood_still(entry, (0.004, 300.0), 0.0, 1.0));
+        // The cursor followed the hand, by a whole report or by part of a point.
+        assert!(!cursor_stood_still(entry, (24.0, 297.0), 24.0, -3.0));
+        assert!(!cursor_stood_still(entry, (0.3, 300.0), 1.0, 0.0));
+        // A report without motion says nothing.
+        assert!(!cursor_stood_still(entry, entry, 0.0, 0.0));
     }
 
     // -----------------------------------------------------------------------

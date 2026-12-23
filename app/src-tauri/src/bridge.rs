@@ -1240,7 +1240,7 @@ fn sync_autostart(app: &AppHandle, enabled: bool) -> Reply<()> {
     Ok(())
 }
 
-pub fn attach(app: &AppHandle, show_updated_notice: bool) -> Reply<()> {
+pub fn attach(app: &AppHandle, startup: &crate::updater::StartupUpdateEffect) -> Reply<()> {
     let backend = Bridge::start()?;
     let initial_snapshot = backend.snapshot()?;
     #[cfg(feature = "real-engine")]
@@ -1250,12 +1250,12 @@ pub fn attach(app: &AppHandle, show_updated_notice: bool) -> Reply<()> {
     #[cfg(feature = "real-engine")]
     let updater = crate::updater::UpdateController::new(
         app,
-        show_updated_notice,
+        startup,
         crate::updater::UpdateChannel::from_snapshot(&initial_snapshot),
     );
     #[cfg(all(feature = "mock-engine", not(feature = "real-engine")))]
     let updater = {
-        let _ = show_updated_notice;
+        let _ = startup;
         crate::updater::UpdateController::new_mock(app, &initial_snapshot)
     };
     app.manage(backend);
