@@ -633,6 +633,10 @@ fn stamp_and_post(ev: &CGEvent) {
     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(ev));
 }
 
+/// What a carried move takes over from the report it stands in for: the button the hand holds,
+/// and the place the move starts from when that is known (global points).
+type Carried = (Option<Button>, Option<(f64, f64)>);
+
 impl MacInject {
     /// A relative move. `carried`: it stands in for a report of this Mac's own device
     /// ([`Inject::carry_local_move`]), with the button the hand holds and, when known, the
@@ -641,7 +645,7 @@ impl MacInject {
         &self,
         dx: f64,
         dy: f64,
-        carried: Option<(Option<Button>, Option<(f64, f64)>)>,
+        carried: Option<Carried>,
     ) -> MoveOutcome {
         ffi::ensure_current_thread_user_interactive_qos();
 
