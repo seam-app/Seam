@@ -54,8 +54,12 @@ const WILL_SLEEP: u32 = 0xe0000280;
 const DID_WAKE: u32 = 0xe0000300;
 
 fn screens_asleep() -> bool {
+    // A foreign function cannot be handed to `all`, and Clippy rejects a closure around it.
+    fn asleep(id: u32) -> bool {
+        CGDisplayIsAsleep(id)
+    }
     let ids = super::displays::active_display_ids();
-    ids.is_empty() || ids.into_iter().all(|id| CGDisplayIsAsleep(id))
+    ids.is_empty() || ids.into_iter().all(asleep)
 }
 
 fn check_session(sink: &EnvironmentSink, last_locked: &AtomicBool) {
