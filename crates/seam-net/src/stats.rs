@@ -349,6 +349,13 @@ pub struct LinkTelemetry {
     /// Longest overshoot of a timed `seam-udp-tx` sleep since the previous drain: how much later
     /// than requested the send loop woke. A stalled or throttled process shows up here.
     pub udp_tx_late_max_us: u64,
+    // Timeout peaks by winning deadline, and startup policy on the send thread.
+    pub udp_pace_late_us: u64,
+    pub udp_keepalive_late_us: u64,
+    pub udp_qos_result: i32,
+    pub udp_qos_class: u64,
+    pub udp_latency_policy: u64,
+    pub udp_pace_slice_us: u64,
     /// Longest time `seam-udp-rx` spent handling one datagram (decrypt, callbacks, locks) since
     /// the previous drain. While it is busy, later datagrams wait in the socket buffer.
     pub udp_rx_busy_max_us: u64,

@@ -162,6 +162,37 @@ pub fn blocked_remainder(
     }
 }
 
+/// Measure an injected crossing in one OS coordinate system even when one step
+/// went through a second local display. The two display-local x or y values alone
+/// say nothing about the distance used. Keep the conservative fallback if a
+/// display vanished or the cursor moved against the requested step.
+pub fn injected_remainder(
+    displays: &[seam_proto::DisplayInfo],
+    start: (u32, f64, f64),
+    end: (u32, f64, f64),
+    dx: f64,
+    dy: f64,
+    edge: Edge,
+) -> (f64, f64) {
+    if start.0 == end.0 {
+        return blocked_remainder(start, end, dx, dy, edge);
+    }
+    let display = |id| displays.iter().find(|d| d.id == id);
+    let (Some(a), Some(b)) = (display(start.0), display(end.0)) else {
+        return (0.0, 0.0);
+    };
+    let x = start.1 + f64::from(a.local_x) - f64::from(b.local_x);
+    let y = start.2 + f64::from(a.local_y) - f64::from(b.local_y);
+    let used = match edge {
+        Edge::Left | Edge::Right => (end.1 - x) * dx,
+        Edge::Top | Edge::Bottom => (end.2 - y) * dy,
+    };
+    if used <= 0.0 {
+        return (0.0, 0.0);
+    }
+    blocked_remainder((end.0, x, y), end, dx, dy, edge)
+}
+
 /// Maximum focus epoch accepted over the network (exclusive ceiling: valid wire epochs are
 /// strictly `< MAX_WIRE_EPOCH`, preventing `u64::MAX` LWW lockouts and `+ 1` ceiling bricking).
 pub const MAX_WIRE_EPOCH: u64 = u64::MAX / 2;
@@ -517,6 +548,49 @@ impl EntryEdgeGuard {
     }
 }
 
+/// A net echo can hide an entire excursion into the display and back. Keep only
+/// the last two turns of each axis of the local hand, in stream coordinates.
+/// They prove clearance without posting intermediate moves or delaying the echo.
+#[derive(Debug, Clone, Copy, Default)]
+struct HandTurns {
+    previous: f64,
+    turns: [(u64, f64); 2],
+}
+
+impl HandTurns {
+    fn note(&mut self, seq: u64, before: f64, delta: f64) {
+        if delta != 0.0 {
+            if self.previous * delta < 0.0 {
+                self.turns[1] = self.turns[0];
+                self.turns[0] = (seq, before);
+            }
+            self.previous = delta;
+        }
+    }
+
+    fn cleared(&self, seq: u64, applied: f64, sent: f64, entry: f64, seen: f64) -> bool {
+        let inward = if entry <= 2.0 { 1.0 } else { -1.0 };
+        // A shorter step back would land *inside* the far guard, losing the
+        // next reversal there. Keep the ordinary jitter rule in that case.
+        if (seen - entry + sent - applied) * inward > -CROSSING_INWARD_CLEAR_PX {
+            return false;
+        }
+        self.turns.iter().any(|&(turn, position)| {
+            turn > seq && (seen - entry + position - applied) * inward >= CROSSING_INWARD_CLEAR_PX
+        })
+    }
+}
+
+/// A grant starts a new stream before the echo arrives. Keep the old turns
+/// with the exact stream the echo will acknowledge.
+#[derive(Debug, Clone)]
+struct LeftStream {
+    to: HostId,
+    sent: Motion,
+    granted_ms: u64,
+    turns: [HandTurns; 2],
+}
+
 /// Pure, deterministic v0.2 single-cursor focus & forwarding state machine (one per host).
 ///
 /// Invariants:
@@ -571,8 +645,9 @@ pub struct FocusSession {
     handoff_echo: bool,
     echo_peers: BTreeSet<HostId>,
     /// With the time of the grant: an echo is taken only for a short while after it.
-    left_stream: Option<(HostId, Motion, u64)>,
+    left_stream: Option<LeftStream>,
     early_echo: Option<(HostId, Motion)>,
+    hand_turns: [HandTurns; 2],
     // Per-epoch cumulative motion state while forwarding.
     motion_seq: u64,
     cum_dx: f64,
@@ -737,6 +812,7 @@ impl FocusSession {
             echo_peers: BTreeSet::new(),
             left_stream: None,
             early_echo: None,
+            hand_turns: Default::default(),
             motion_seq: 0,
             cum_dx: 0.0,
             cum_dy: 0.0,
@@ -786,6 +862,7 @@ impl FocusSession {
         // started again from one, it would be ignored until it passed the old count.
         if (focus.epoch, focus.host) != (self.focus.epoch, self.focus.host) {
             self.motion_seq = 0;
+            self.hand_turns = Default::default();
             self.cum_dx = 0.0;
             self.cum_dy = 0.0;
         }
@@ -1171,9 +1248,14 @@ impl FocusSession {
         self.handoff_echo = on;
         if !on {
             self.echo_peers.clear();
-            self.left_stream = None;
-            self.early_echo = None;
+            self.reset_echo_history();
         }
+    }
+
+    fn reset_echo_history(&mut self) {
+        self.left_stream = None;
+        self.early_echo = None;
+        self.hand_turns = Default::default();
     }
 
     pub fn handoff_echo(&self) -> bool {
@@ -1237,21 +1319,27 @@ impl FocusSession {
         echo: Motion,
         now_ms: u64,
     ) -> Option<(f64, f64)> {
-        let (to, sent, granted_ms) = self.left_stream?;
-        if now_ms.saturating_sub(granted_ms) > 2 * HANDOFF_CARRY_WINDOW_MS {
+        let stream = self.left_stream.as_ref()?;
+        if now_ms.saturating_sub(stream.granted_ms) > 2 * HANDOFF_CARRY_WINDOW_MS {
             self.left_stream = None;
             return None;
         }
         if !self.handoff_echo
-            || to != from
-            || sent.epoch != echo.epoch
-            || echo.seq > sent.seq
+            || stream.to != from
+            || stream.sent.epoch != echo.epoch
+            || echo.seq > stream.sent.seq
             || !echo.cum_dx.is_finite()
             || !echo.cum_dy.is_finite()
         {
             return None;
         }
-        self.left_stream = None;
+        let LeftStream { sent, turns: [x, y], .. } = self.left_stream.take()?;
+        if let Some(guard) = &mut self.entry_guard {
+            if self.focus.driver == self.local_host {
+                guard.inward_cleared_x |= x.cleared(echo.seq, echo.cum_dx, sent.cum_dx, guard.x, guard.seen_x);
+                guard.inward_cleared_y |= y.cleared(echo.seq, echo.cum_dy, sent.cum_dy, guard.y, guard.seen_y);
+            }
+        }
         let (dx, dy) = (sent.cum_dx - echo.cum_dx, sent.cum_dy - echo.cum_dy);
         (dx != 0.0 || dy != 0.0).then_some((dx, dy))
     }
@@ -1276,6 +1364,11 @@ impl FocusSession {
     pub fn at_granted_entry(&self) -> bool {
         self.entry_guard
             .is_some_and(|g| self.last_local_cursor == (g.display_id, g.x, g.y))
+    }
+
+    /// Whether the current run of local reports still awaits placement confirmation.
+    pub fn entry_report_doubted(&self) -> bool {
+        self.entry_guard.is_some_and(|guard| guard.doubted.is_some())
     }
 
     pub fn set_last_local_cursor(&mut self, display_id: u32, x: f64, y: f64) {
@@ -1317,6 +1410,7 @@ impl FocusSession {
     /// Initialize Space focus as the Space creator: starts as focus at epoch 1 so newly joining
     /// peers (epoch 0) yield immediately upon connecting.
     pub fn enter_space_as_creator(&mut self) -> Vec<FocusAction> {
+        self.reset_echo_history();
         self.sleep_epoch_floor = 0;
         self.heard_epoch = 0;
         self.forget_jump_stay();
@@ -1339,6 +1433,7 @@ impl FocusSession {
     /// Initialize Space focus as a joining host: starts ungrabbed at epoch 0 and enters forward
     /// mode only after receiving the Space's current `Focus`.
     pub fn enter_space_as_joiner(&mut self) -> Vec<FocusAction> {
+        self.reset_echo_history();
         self.sleep_epoch_floor = 0;
         self.heard_epoch = 0;
         self.forget_jump_stay();
@@ -1360,6 +1455,7 @@ impl FocusSession {
 
     /// Reset to standalone local mode when leaving a Space or shutting down.
     pub fn leave_space(&mut self) -> Vec<FocusAction> {
+        self.reset_echo_history();
         self.sleep_epoch_floor = 0;
         self.heard_epoch = 0;
         self.forget_jump_stay();
@@ -1516,6 +1612,10 @@ impl FocusSession {
                 return (true, Vec::new());
             }
             self.note_own_motion(now_ms);
+            if self.handoff_echo {
+                self.hand_turns[0].note(self.motion_seq, self.cum_dx, dx);
+                self.hand_turns[1].note(self.motion_seq, self.cum_dy, dy);
+            }
             self.motion_seq += 1;
             self.cum_dx += dx;
             self.cum_dy += dy;
@@ -2381,16 +2481,17 @@ impl FocusSession {
         // What this host was sending to the focus host until now: the grant may be followed by
         // an echo that says how much of it arrived (see `take_echoed_travel`).
         let sending = self.handoff_echo && !self.is_focus() && self.motion_seq > 0;
-        self.left_stream = sending.then_some((
-            self.focus.host,
-            Motion {
+        self.left_stream = sending.then_some(LeftStream {
+            to: self.focus.host,
+            sent: Motion {
                 epoch: self.focus.epoch,
                 seq: self.motion_seq,
                 cum_dx: self.cum_dx,
                 cum_dy: self.cum_dy,
             },
-            now_ms,
-        ));
+            granted_ms: now_ms,
+            turns: self.hand_turns,
+        });
         self.set_focus(focus);
         self.last_granted_epoch = epoch;
         self.grabbed = false;
@@ -2790,8 +2891,7 @@ impl FocusSession {
         self.entry_guard = None;
         self.granted_by = None;
         self.own_crossing = None;
-        self.left_stream = None;
-        self.early_echo = None;
+        self.reset_echo_history();
         self.reset_forwarding_ephemeral();
 
         if home {
@@ -4802,6 +4902,51 @@ mod tests {
         assert!(!ret_expired.is_empty());
     }
 
+    // Feed the same two hands to the beta.3 and beta.4 rules. No sleep, OS or engine
+    // scheduling here: the independent variables are the locations and deltas at the tap.
+    #[test]
+    fn entry_guard_paired_returns_and_park_bounces() {
+        for doubt in [false, true] {
+            let mut held = 0;
+            let mut bounced = 0;
+            let mut pairs = 0;
+            for (x, sign, edge) in [(0.0, 1.0, Edge::Left), (1079.0, -1.0, Edge::Right)] {
+                for dt in [1, 8, 16] {
+                    for step in [1.0_f64, 30.0, 400.0] {
+                        for gain in [1.0, 1.5, 3.0] {
+                            // Enough reports to clear the inward threshold even at one unit.
+                            let count = (CROSSING_INWARD_CLEAR_PX / step).ceil() as u64;
+                            let mut real = EntryEdgeGuard::new(2, x, 400.0, 0);
+                            let mut stale = real;
+                            let note = |guard: &mut EntryEdgeGuard, at: f64, dx: f64, ms| {
+                                let at = x + sign * at;
+                                if doubt {
+                                    guard.note_local_report(2, at, 400.0, sign * dx, 0.0, ms)
+                                } else {
+                                    guard.note_cursor(2, at, 400.0)
+                                }
+                            };
+                            for n in 1..=count {
+                                note(&mut real, (step * gain * n as f64).min(1000.0), step, n * dt);
+                            }
+                            let back = (count + 1) * dt;
+                            note(&mut real, 0.0, -step * count as f64, back);
+                            held += usize::from(real.should_suppress_exit(2, x, 400.0, edge, back));
+
+                            // A stale location at the park, followed by jitter after placement.
+                            note(&mut stale, 540.0, step, dt);
+                            note(&mut stale, 0.0, -gain, dt * 2);
+                            bounced += usize::from(!stale.should_suppress_exit(2, x, 400.0, edge, dt * 2));
+                            pairs += 1;
+                        }
+                    }
+                }
+            }
+            println!("doubt={doubt}: {held}/{pairs} intended returns held, {bounced}/{pairs} bounces");
+            assert_eq!((held, bounced), if doubt { (6, 18) } else { (0, 54) });
+        }
+    }
+
     #[test]
     fn review_pre_placement_park_report_must_not_disarm_entry_edge_guard() {
         // Windows (A, left) -> Mac (B, right): Mac enters at left edge (0.0, 400.0) at t = 1000.
@@ -5746,6 +5891,50 @@ mod tests {
         assert_eq!(sb.carry_handoff_motion(a, -25.0, 4.0).len(), 1);
         assert_eq!(sb.carry_handoff_motion(a, -5.0, 0.0).len(), 1);
         (sb, a, b)
+    }
+
+    #[test]
+    fn turns_before_rejoining_the_same_epoch_cannot_clear_the_entry_guard() {
+        let (a, b) = (h(1), h(2));
+        let layout = Layout::new(1, a, vec![p(a, 1, 0, 0, 800, 600), p(b, 2, 800, 0, 800, 600)]);
+        let mut s = FocusSession::new(b, Os::MacOs);
+        let drive = |s: &mut FocusSession, reports: &[f64]| {
+            s.enter_space_as_joiner();
+            s.on_focus_message(FocusState { host: a, driver: b, epoch: 7 }, |_| true);
+            for &dx in reports {
+                assert!(s.on_local_move(&layout, None, 0.0, 0.0, dx, 0.0, |_| true).0);
+            }
+        };
+        drive(&mut s, &[1.0, 40.0, -10.0]);
+        s.leave_space();
+        // Same peer and sequence numbers, but this time there was no inward excursion.
+        drive(&mut s, &[-1.0, -20.0, -10.0]);
+        s.on_focus_grant_at(FocusState { host: b, driver: b, epoch: 8 }, 2, 0.0, 300.0, 100);
+        assert_eq!(s.take_echoed_travel(a, motion(7, 1, -1.0, 0.0), 101), Some((-30.0, 0.0)));
+        assert!(s.on_injected_move_blocked_at(b, &layout, 2, 0.0, 300.0, Edge::Left, 101, |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_delayed_echo_can_span_two_displays_in_one_step() {
+        let (mut sb, a, b) = driver_that_gets_its_cursor_back();
+        // A has played the first two reports. Another 50 are still in flight.
+        for _ in 0..50 {
+            sb.carry_handoff_motion(a, 80.0, 0.0);
+        }
+        let home = FocusState { host: b, driver: b, epoch: 8 };
+        sb.on_focus_grant_at(home, 2, 0.0, 720.0, 100);
+        let travel = sb.take_echoed_travel(a, motion(7, 2, -30.0, 4.0), 100).unwrap();
+        assert_eq!(travel, (4000.0, 0.0));
+        let start = (2, 0.0, 720.0);
+        let end = (12, 1079.0, 980.0);
+        let display = |id, local_x, local_y, width, height| seam_proto::DisplayInfo {
+            id, name: String::new(), local_x, local_y, width, height, scale: 1.0, primary: id == 2,
+        };
+        let displays = [display(2, 0, 0, 2560, 1440), display(12, 2560, -260, 1080, 1920)];
+        assert_eq!(injected_remainder(&displays, start, end, travel.0, travel.1, Edge::Right), (361.0, 0.0));
+        assert_eq!(injected_remainder(&displays, end, start, -4000.0, 0.0, Edge::Left), (-361.0, 0.0));
+        assert_eq!(injected_remainder(&displays, end, start, 4000.0, 0.0, Edge::Right), (0.0, 0.0));
+        assert_eq!(injected_remainder(&[], start, end, 4000.0, 0.0, Edge::Right), (0.0, 0.0));
     }
 
     #[test]

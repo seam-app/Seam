@@ -112,6 +112,13 @@ impl<'de> Deserialize<'de> for UpdateChannel {
     }
 }
 
+/// Reads `true` only from the JSON value `true`. Anything else, a string, a number or a value a
+/// later version writes, is `false` and never an error: an experimental switch must not be turned
+/// on by a damaged file, and must not make `config.json` unreadable.
+fn only_true<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool().unwrap_or(false))
+}
+
 fn migrate_modifier_layout(
     modifier_layout: Option<ModifierLayout>,
     legacy_swap_cmd_ctrl: Option<bool>,
@@ -167,6 +174,8 @@ struct OptionsSerde {
     focus_cue: bool,
     #[serde(default)]
     feel: Feel,
+    #[serde(default, alias = "file_drag", deserialize_with = "only_true")]
+    file_drag: bool,
 }
 
 /// User-configurable daemon options persisted in `config.json` and exposed in `Snapshot`.
@@ -224,6 +233,10 @@ pub struct Options {
     /// the input is injected; never sent to others and never applied to this computer's own
     /// devices.
     pub feel: Feel,
+    /// Experimental, not in the interface yet: whether files can be dragged between this computer
+    /// and others. Default `false`, and then this computer sends and accepts nothing of it. Local
+    /// to this computer; the others learn it from an announcement while it is on.
+    pub file_drag: bool,
 }
 
 impl From<OptionsSerde> for Options {
@@ -245,6 +258,7 @@ impl From<OptionsSerde> for Options {
             clipboard_history: raw.clipboard_history,
             focus_cue: raw.focus_cue,
             feel: raw.feel,
+            file_drag: raw.file_drag,
         }
     }
 }
@@ -268,6 +282,7 @@ impl Default for Options {
             clipboard_history: false,
             focus_cue: false,
             feel: Feel::default(),
+            file_drag: false,
         }
     }
 }
@@ -638,6 +653,42 @@ mod tests {
         assert_eq!(serde_json::to_value(&off).unwrap()["connectionTips"], false);
         let reloaded: Options = serde_json::from_value(serde_json::to_value(&off).unwrap()).unwrap();
         assert!(!reloaded.connection_tips);
+    }
+
+    #[test]
+    fn file_drag_is_off_unless_the_file_says_true_and_survives_a_save() {
+        // A config written by 0.8.5 or a beta has no such key.
+        let old: Options = serde_json::from_str(r#"{"clipboardSync":true}"#).unwrap();
+        assert!(!old.file_drag);
+        assert!(!Options::default().file_drag);
+
+        // Only the value `true` turns it on. Nothing else does, and nothing is an error.
+        for raw in [r#""true""#, r#""on""#, "1", "null", "[]", "{}", "false", r#""""#] {
+            let opts: Options = serde_json::from_str(&format!(r#"{{"fileDrag":{raw}}}"#)).unwrap();
+            assert!(!opts.file_drag, "value {raw}");
+        }
+        let on: Options = serde_json::from_str(r#"{"fileDrag":true}"#).unwrap();
+        assert!(on.file_drag);
+        let snake: Options = serde_json::from_str(r#"{"file_drag":true}"#).unwrap();
+        assert!(snake.file_drag);
+        assert_eq!(serde_json::to_value(&on).unwrap()["fileDrag"], true);
+        assert_eq!(serde_json::to_value(Options::default()).unwrap()["fileDrag"], false);
+
+        // An older version reads a file that this one wrote: it ignores keys it does not know
+        // (no `deny_unknown_fields`, in 0.8.5 as here), so the rest of the settings is kept.
+        let written = serde_json::to_string(&Options { clipboard_max_file_mb: 500, ..on.clone() }).unwrap();
+        let with_future_key = written.replacen('{', r#"{"aKeyFromALaterVersion":[1,2],"#, 1);
+        let reread: Options = serde_json::from_str(&with_future_key).unwrap();
+        assert_eq!(reread, Options { clipboard_max_file_mb: 500, ..on.clone() });
+
+        // It is kept across a restart with the rest of the settings.
+        let dir = std::env::temp_dir().join(format!("seam-file-drag-{}", Uuid::new_v4()));
+        let mut config = Config::load_or_create(&dir, None, None).unwrap();
+        assert!(!config.options.file_drag);
+        config.options.file_drag = true;
+        config.save(&dir).unwrap();
+        assert!(Config::load_or_create(&dir, None, None).unwrap().options.file_drag);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

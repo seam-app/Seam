@@ -201,6 +201,7 @@ pub fn is_high_priority(msg: &Message) -> bool {
             | Message::Clipboard { .. }
             | Message::ClipboardBulkEndpoint { .. }
             | Message::ClipboardOffer(_)
+            | Message::FileDragPicture { .. }
     )
 }
 
@@ -220,6 +221,7 @@ pub fn is_input_message(msg: &Message) -> bool {
             | Message::Scroll { .. }
             | Message::Key { .. }
             | Message::KeyRepeat { .. }
+            | Message::FileDragStart { .. }
     )
 }
 
@@ -1580,7 +1582,7 @@ impl NetNode {
     /// health plus one snapshot per connected peer, ordered by connection ID. Meant to be called
     /// once a second by a single consumer, off the network threads.
     pub fn take_link_telemetry(&self) -> LinkTelemetry {
-        let (udp_tx_late_max_us, udp_rx_busy_max_us) = self.shared.udp.take_loop_peaks_us();
+        let loops = self.shared.udp.take_loop_telemetry();
         let guard = self
             .shared
             .peers
@@ -1633,11 +1635,7 @@ impl NetNode {
             .collect();
         drop(guard);
         peers.sort_unstable_by_key(|p| p.conn_id);
-        LinkTelemetry {
-            udp_tx_late_max_us,
-            udp_rx_busy_max_us,
-            peers,
-        }
+        LinkTelemetry { peers, ..loops }
     }
 
     /// Snapshot of currently connected peers' [`HostInfo`].

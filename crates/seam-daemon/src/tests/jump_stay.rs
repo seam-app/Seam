@@ -41,7 +41,9 @@ impl Trio {
         for i in 0..3 {
             let id = Uuid::from_u128(4100 + i as u128);
             let dir = temp_config_dir(&format!("jump-{i}"));
-            let (mock, backend) = MockPlatform::with_os(os[i], vec![display(i as u32 + 1, 800, 600)]);
+            let (mock, backend) = MockPlatform::with_os_and_downloads(
+                os[i], vec![display(i as u32 + 1, 800, 600)], Some(dir.join("downloads")),
+            );
             mock.set_cursor_pos(i as u32 + 1, 200.0 + 10.0 * i as f64, 150.0);
             let opts = EngineStartOptions {
                 peer_timeout: Duration::from_secs(4),

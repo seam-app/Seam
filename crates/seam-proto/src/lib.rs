@@ -20,5 +20,5 @@ pub use input::{MomentumPhase, PointerDevice, ScrollEvent, ScrollPhase};
 pub use types::{
     protocol_version_mismatch_message, Button, DisplayInfo, FocusState, HostId, HostInfo, InputAvailability,
     JoinReply, Layout, MemberRejectReason, Message, ModifierLayout, Motion, Os, Placement, Platform,
-    LayoutProfile, SpaceMember, SpaceOptions, SpaceState, TopologyDisplay, TopologyUpdate, PROTOCOL_VERSION,
+    LayoutProfile, SpaceMember, SpaceOptions, SpaceState, TopologyDisplay, TopologyUpdate, MAX_FILE_DRAG_PICTURE_BYTES, PROTOCOL_VERSION,
 };

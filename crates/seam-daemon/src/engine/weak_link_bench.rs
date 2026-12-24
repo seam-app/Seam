@@ -254,6 +254,7 @@ impl Profile {
 pub(crate) enum Device {
     Mouse1000,
     Mouse125,
+    Mouse40,
     Trackpad,
 }
 
@@ -272,6 +273,7 @@ fn hand_script(device: Device, seed: u64, run_us: u64, rests: bool) -> Vec<(u64,
     let report_us = match device {
         Device::Mouse1000 => 1_000,
         Device::Mouse125 => 8_000,
+        Device::Mouse40 => 25_000,
         Device::Trackpad => 8_333,
     };
     let grid = |v: f64| match device {
@@ -458,11 +460,14 @@ pub(crate) struct Setup {
     pub oracle: Option<Duration>,
     /// The hand rests for one to four and a half seconds after every fourth stroke.
     pub rests: bool,
+    pub crossings: bool,
+    pub keepalive_jitter: bool,
+    pub motion_jitter_us: u64,
 }
 
 impl From<Tuning> for Setup {
     fn from(tuning: Tuning) -> Self {
-        Self { speed: Some(super::motion_replay::DEFAULT_SPEED), steady: Some(super::motion_replay::STEADY_DELAY), tuning, oracle: None, rests: false }
+        Self { speed: Some(super::motion_replay::DEFAULT_SPEED), steady: Some(super::motion_replay::STEADY_DELAY), tuning, oracle: None, rests: false, crossings: false, keepalive_jitter: false, motion_jitter_us: 0 }
     }
 }
 
@@ -472,7 +477,23 @@ pub(crate) fn run(profile: Profile, device: Device, seed: u64, setup: impl Into<
     let start = Instant::now();
     let at = |us: u64| start + Duration::from_micros(us);
     let script = hand_script(device, seed, profile.run_us(), setup.rests);
-    let sent = send(device, &script);
+    let mut sent = send(device, &script);
+    if setup.crossings {
+        // Cross during the first inter-stroke pause after each second.
+        // Keep global sequence and distance for the bench's wide desktop.
+        let (mut epoch, mut last_cross, mut previous) = (1, 0, 0);
+        for (time, packet) in &mut sent {
+            if let Arrival::Motion(m) = packet {
+                if *time - last_cross >= 1_000_000 && *time - previous >= 100_000 {
+                    epoch += 1;
+                    last_cross = *time;
+                }
+                previous = *time;
+                m.epoch = epoch;
+            }
+        }
+        assert!(epoch > 2);
+    }
 
     // The link. Each lane delivers in the order it was sent.
     let mut arrivals: Vec<(u64, u64, Arrival)> = Vec::new();
@@ -484,7 +505,13 @@ pub(crate) fn run(profile: Profile, device: Device, seed: u64, setup: impl Into<
             // the very same link with and without it.
             keepalives += 1;
             if let Some(arrived) = profile.delivery(start, seed ^ 0x6b61, false, keepalives, *sent_us) {
-                arrivals.push((arrived, order as u64, *what));
+                // Leave a clean baseline before the radio starts leaving.
+                let jitter = if setup.keepalive_jitter && AWDL_SESSION_US.contains(sent_us) {
+                    12_000 + pick(seed, 17, keepalives, 3_001)
+                } else {
+                    0
+                };
+                arrivals.push((arrived + jitter, order as u64, *what));
             }
             continue;
         }
@@ -501,6 +528,10 @@ pub(crate) fn run(profile: Profile, device: Device, seed: u64, setup: impl Into<
                 if AWDL_SESSION_US.contains(sent_us) {
                     arrived = arrived.max(sent_us + 2_000 + delay.as_micros() as u64);
                 }
+            }
+            // A further interval of jitter on one motion packet in ten, before FIFO.
+            if !stream && setup.motion_jitter_us != 0 && pick(seed, 43, ordinal, 10) == 0 {
+                arrived += setup.motion_jitter_us;
             }
             *last = arrived.max(*last);
             arrivals.push((*last, order as u64, *what));
@@ -711,12 +742,22 @@ pub(crate) fn measure(
     seeds: std::ops::Range<u64>,
     setup: impl Into<Setup>,
 ) -> Outcome {
-    let setup = setup.into();
+    measure_recorded(profile, device, seeds, setup.into(), |_, _| {})
+}
+
+fn measure_recorded(
+    profile: Profile,
+    device: Device,
+    seeds: std::ops::Range<u64>,
+    setup: Setup,
+    mut record: impl FnMut(usize, &Outcome),
+) -> Outcome {
     let mut sum = Outcome { presses_in_order: true, presses_complete: true, ..Outcome::default() };
     let rounds = seeds.end - seeds.start;
     let mut squares = 0.0;
-    for seed in seeds {
+    for (index, seed) in seeds.enumerate() {
         let one = run(profile, device, seed, setup);
+        record(index, &one);
         sum.pointer_delay_us.extend(one.pointer_delay_us);
         sum.velocity_error.extend(one.velocity_error);
         sum.delay_after_us.extend(one.delay_after_us);
@@ -882,6 +923,7 @@ fn the_hand_script_has_fast_and_slow_strokes_clicks_a_drag_and_typing() {
         let per_second = fastest * match device {
             Device::Mouse1000 => 1000.0,
             Device::Mouse125 => 125.0,
+            Device::Mouse40 => 40.0,
             Device::Trackpad => 120.0,
         };
         assert!((1500.0..4500.0).contains(&per_second), "{device:?}: peak {per_second} units/s");
@@ -986,15 +1028,241 @@ fn pointer_delay_round() {
     }
 }
 
+#[test]
+#[ignore = "paired jitter table over 72 seeds"]
+fn recurring_absences_with_motion_jitter() {
+    for profile in [Profile::Awdl, Profile::Bursts] {
+        for (device, motion_jitter_us) in [
+            (Device::Mouse1000, 3_000), // paced
+            (Device::Mouse125, 8_000),
+            (Device::Trackpad, 8_333),
+            (Device::Mouse40, 25_000),
+        ] {
+            for rests in [false, true] {
+                let hand = if rests { "rests" } else { "busy" };
+                let label = format!("mixed {} {device:?} {hand}", profile.name());
+                for (name, setup) in round_candidates() {
+                    let outcome = measure(profile, device, SEEDS, Setup { rests, motion_jitter_us, ..setup });
+                    println!("{}", row(&format!("{label} {name}"), &outcome));
+                    assert!(outcome.presses_in_order && outcome.presses_complete);
+                    assert_eq!(outcome.end_error, 0.0);
+                }
+                // Keep per-seed pairs, including exact ties, before rounding the pooled rows.
+                let mut baseline = Vec::new();
+                for (name, setup) in round_candidates() {
+                    let setup = Setup { rests, motion_jitter_us, ..setup };
+                    let mut delta = [(0.0, 0, 0, 0); 4];
+                    let pooled = measure_recorded(profile, device, 104..168, setup, |index, o| {
+                        assert!(o.presses_in_order && o.presses_complete);
+                        assert_eq!(o.end_error, 0.0);
+                        let values = [o.frozen_frames as f64, o.jump_frames as f64, o.frame_error_rms, o.unevenness()];
+                        if name == "beta.4" {
+                            baseline.push(values);
+                            return;
+                        }
+                        for ((sum, better, equal, worse), (value, old)) in
+                            delta.iter_mut().zip(values.into_iter().zip(baseline[index]))
+                        {
+                            *sum += value - old;
+                            match value.total_cmp(&old) {
+                                std::cmp::Ordering::Less => *better += 1,
+                                std::cmp::Ordering::Equal => *equal += 1,
+                                std::cmp::Ordering::Greater => *worse += 1,
+                            }
+                        }
+                    });
+                    println!("{}", row(&format!("fresh {label} {name}"), &pooled));
+                    if name != "beta.4" {
+                        let cells = delta.map(|(sum, b, e, w)| format!("{:.5} {b}/{e}/{w}", sum / 64.0));
+                        println!("paired {label} {name} {}", cells.join(" | "));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn awdl_125_with_late_keepalives() {
+    let jittered = |rest_guard| measure(Profile::Awdl, Device::Mouse125, SEEDS, Setup {
+        keepalive_jitter: true,
+        ..Setup::from(Tuning { rest_guard, jitter_guard: rest_guard, ..Tuning::default() })
+    });
+    let old = jittered(false);
+    let new = jittered(true);
+    println!("{}", row("jittered keepalives old", &old));
+    println!("{}", row("jittered keepalives new", &new));
+    assert_eq!(row("", &old), row("", &new));
+}
+
+#[test]
+fn crossings_during_a_radio_session() {
+    for profile in [Profile::Awdl, Profile::Bursts, Profile::Clean] {
+        for device in DEVICES {
+            let measure_crossings = |rest_guard| measure(profile, device, SEEDS, Setup {
+                crossings: true,
+                ..Setup::from(Tuning { rest_guard, jitter_guard: rest_guard, ..Tuning::default() })
+            });
+            let old = measure_crossings(false);
+            let new = measure_crossings(true);
+            let label = format!("cross {} {device:?}", profile.name());
+            println!("{}", row(&format!("{label} old"), &old));
+            println!("{}", row(&format!("{label} new"), &new));
+            assert_eq!(row("", &old), row("", &new), "{label}");
+        }
+    }
+}
+
 /// What the current round compares.
 fn round_candidates() -> Vec<(&'static str, Setup)> {
-    // What ran before the rounds of 2026-12-14, and what runs now. Add the candidate of a new
-    // round here.
-    let before = Tuning {
-        idle_evidence: false,
-        session_calm: Duration::from_millis(600),
-        exit_speed_pct: None,
-        ..Tuning::default()
+    let one = Tuning::for_rests(Some("round1"));
+    let before = Tuning::for_rests(Some("off"));
+    vec![("beta.4", before.into()), ("round1", one.into()), ("candidate", Tuning::for_rests(Some("round9")).into())]
+}
+
+
+/// Simulated: one stall of the sender, then ordinary driving (`Control`: gaps only, no stall).
+/// Compare starting cold with a session that independent absences had already started.
+#[derive(Clone, Copy, Debug)]
+enum Trace { Cold, Active, Short, Control }
+
+#[derive(Default)]
+struct Playout {
+    late: usize,
+    delays: Vec<u64>,
+    last_late: u64,
+    frozen: usize,
+    jumps: usize,
+    worst: u64,
+    sent: u64,
+    shown: u64,
+}
+
+fn mac_drive(seed: u64, trace: Trace, tuning: Tuning) -> Playout {
+    let mut replay = MotionReplay::new(Some(super::motion_replay::DEFAULT_SPEED)).tuned(tuning);
+    let host = HostId::from_u128(7);
+    let start = Instant::now();
+    let at = |us| start + Duration::from_micros(us);
+    let mut events = Vec::new();
+    let mut hand = Vec::new();
+    let mut previous = 0;
+    let mut stroke = 0;
+    let mut t = 0;
+    const END: u64 = 1_000_000;
+    // A unit-speed hand. Two absences only in the unscored prehistory
+    // of the active case. Model the measured sender stall conservatively:
+    // one pending sample, not a radio queue of many datagrams.
+    while t < END + 23_000_000 {
+        let pause = match trace {
+            Trace::Control => 78_000 + pick(seed, 41, stroke, 4_001),
+            _ => 50_000 + pick(seed, 41, stroke, 200_001),
+        };
+        let duration = match (stroke, trace) {
+            (0, Trace::Short) => END + 50_000,
+            (0, _) => END + 250_000,
+            _ => 180_000 + pick(seed, 42, stroke, 300_001),
+        };
+        let until = t + duration;
+        while t < until && t < END + 23_000_000 {
+            let seq = hand.len() as u64 + 1;
+            hand.push(t);
+            let mut arrival = t;
+            if matches!(trace, Trace::Active | Trace::Short) {
+                for end in [350_000, 650_000] {
+                    if (end - 70_000..end).contains(&t) { arrival = end; }
+                }
+            }
+            if !matches!(trace, Trace::Control) && (END - 67_000..END).contains(&t) {
+                t = END;
+                continue;
+            }
+            // Some reports incur an extra packet interval of jitter. FIFO.
+            if t > END && !matches!(trace, Trace::Control) && pick(seed, 43, seq, 10) == 0 {
+                arrival += 7_500;
+            }
+            previous = arrival.max(previous + 20);
+            events.push((previous, Some(seq)));
+            t += 7_000 + pick(seed, 44, seq, 1001);
+        }
+        let mut ka = previous + 125_000 + pick(seed, 45, stroke, 50_001);
+        t = if matches!(trace, Trace::Control) { previous + pause } else { t + pause };
+        while ka < t {
+            events.push((ka, None));
+            ka += 125_000 + pick(seed, 46, ka, 50_001);
+        }
+        stroke += 1;
+    }
+    let mut releases = vec![0; hand.len()];
+    let mut arrivals = vec![0; hand.len()];
+    let mut collect = |replay: &mut MotionReplay, until| {
+        while let Some(due) = replay.next_due().filter(|d| *d <= until) {
+            let (_, m) = replay.pop_due(due).unwrap();
+            assert_eq!(m.cum_dx, m.seq as f64);
+            releases[m.seq as usize - 1] = (due - start).as_micros() as u64;
+        }
     };
-    vec![("before", before.into()), ("now", Tuning::default().into())]
+    for (time, seq) in events {
+        collect(&mut replay, at(time));
+        if let Some(seq) = seq {
+            arrivals[seq as usize - 1] = time;
+            replay.push(host, Motion { epoch: 1, seq, cum_dx: seq as f64, cum_dy: 0.0 }, at(time));
+        } else {
+            replay.link_sample(host, at(time), 0);
+        }
+    }
+    collect(&mut replay, at(26_000_000));
+    let mut out = Playout::default();
+    let mut late = [false; 23];
+    let mut frames = vec![0u64; 1600];
+    for (i, (&arrival, &release)) in arrivals.iter().zip(&releases).enumerate() {
+        if arrival == 0 { continue; }
+        assert!(release >= arrival);
+        let seq = i as u64 + 1;
+        frames[(release / FRAME_US) as usize] += seq - out.shown;
+        out.shown = seq;
+        if (END..END + 23_000_000).contains(&arrival) {
+            let delay = release - arrival;
+            out.delays.push(delay);
+            if delay >= 55_000 { late[((arrival - END) / 1_000_000) as usize] = true; }
+            if delay > 8_000 { out.last_late = arrival - END; }
+        }
+    }
+    out.sent = hand.len() as u64;
+    assert_eq!(out.sent, out.shown);
+    out.late = late.iter().filter(|&&s| s).count();
+    out.delays.sort_unstable();
+    for (n, &travel) in frames.iter().enumerate().skip((END / FRAME_US) as usize + 1) {
+        let edge = n as u64 * FRAME_US;
+        let left = hand.partition_point(|&t| t < edge);
+        let right = hand.partition_point(|&t| t < edge + FRAME_US);
+        if travel == 0 && right > left && left > 0 && edge - hand[left-1] < 10_000 { out.frozen += 1; }
+        // At most three reports per frame. More than twice that is a jump.
+        if travel > 6 { out.jumps += 1; }
+        out.worst = out.worst.max(travel);
+    }
+    out
+}
+
+#[test]
+fn mac_playout() {
+    for trace in [Trace::Cold, Trace::Active, Trace::Short, Trace::Control] {
+        // Seeds 104..168 were not used while choosing the rule.
+        for seed in 0..168 {
+            for (name, tuning) in round_candidates() {
+                let o = mac_drive(seed, trace, tuning.tuning);
+                println!("mac {trace:?} {seed} {name} late {} mean {:.2} p95 {:.2} last {:.1} frozen {} jumps {} worst {} in {} out {}",
+                    o.late, o.delays.iter().sum::<u64>() as f64 / o.delays.len() as f64 / 1000.,
+                    percentile(&o.delays, 0.95), o.last_late as f64 / 1000., o.frozen, o.jumps, o.worst, o.sent, o.shown);
+                if matches!(trace, Trace::Cold | Trace::Control) { assert_eq!(o.late, 0); }
+                if tuning.tuning.jitter_guard && matches!(trace, Trace::Short) {
+                    // Empirical bound for this 50 ms stroke, including the next pause.
+                    assert!(o.last_late <= 1_200_000, "late beyond 1.2 s at seed {seed}");
+                }
+                if tuning.tuning.jitter_guard && matches!(trace, Trace::Active) {
+                    assert!(o.last_late <= 500_000, "late beyond half a second at seed {seed}");
+                    assert_eq!(o.jumps, 0);
+                }
+            }
+        }
+    }
 }

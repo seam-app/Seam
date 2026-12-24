@@ -33,7 +33,9 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString};
 
-use super::logic::{cursor_drifted_from_park, next_watchdog_hide_count, ungrab_show_count};
+use super::logic::{
+    cursor_drifted_from_park, next_watchdog_hide_count, ungrab_show_count, CursorAction, Suppression,
+};
 use crate::warp::{GrabbedMove, ParkWarpFilter};
 
 /// `QOS_CLASS_USER_INTERACTIVE` from `<sys/qos.h>` (`0x21`).
@@ -246,52 +248,39 @@ pub fn enable_background_cursor_control() {
 /// `CGError CGSetLocalEventsSuppressionInterval(CFTimeInterval seconds)`.
 type SetSuppressionIntervalFn = unsafe extern "C" fn(f64) -> c_int;
 
-static SET_SUPPRESSION_INTERVAL_FN: OnceLock<Option<SetSuppressionIntervalFn>> = OnceLock::new();
-/// Whether the last [`clear_local_events_suppression`] reached the system, for the focus trace.
+static SUPPRESSION: OnceLock<Option<(Suppression, SetSuppressionIntervalFn)>> = OnceLock::new();
+/// Whether the last interval request successfully set zero, for the focus trace.
 static SUPPRESSION_CLEARED: AtomicBool = AtomicBool::new(false);
 
-/// Ask macOS not to ignore this computer's own mouse and trackpad after a cursor warp made by
-/// this process.
-///
-/// After `CGWarpMouseCursorPosition` the system keeps the mouse apart from the cursor for the
-/// "local events suppression interval", 0.25 s by default: reports still arrive with their
-/// deltas, but the cursor does not move and every report is located at the same point. While
-/// the cursor is parked that changes nothing. It shows when the cursor comes home within that
-/// time: it stands at the entry point while the hand keeps moving. Seam warps at every park, and
-/// again whenever the parked cursor is found away from its place.
-///
-/// Associating mouse and cursor again ends it on some versions of macOS and not on others;
-/// there the interval has to be zero when the warp is made (Wine's `setCursorPosition:` does
-/// both; Input Leap sets it when the cursor leaves and when it returns, "to avoid a hesitating
-/// cursor when transitioning to the primary screen"). The interval that counts for a warp is the
-/// process-wide one set by this deprecated call. The interval of a `CGEventSource` (tried in
-/// 0.8.3, on a temporary source) belongs to events posted with that source.
-///
-/// Resolved at run time, so a system without the symbol loses nothing but this call.
-/// Type-checked only: what it changes on a Mac has not been measured.
-pub fn clear_local_events_suppression() {
-    static WARNED_MISSING: Once = Once::new();
-    let set_interval = *SET_SUPPRESSION_INTERVAL_FN.get_or_init(|| {
+/// Resolve once before capture starts. A warp has no event source, so only the
+/// process-wide interval applies. Whether it changes drift on a Mac is unmeasured.
+pub fn prepare_suppression() {
+    SUPPRESSION.get_or_init(|| {
+        let mode = Suppression::parse(std::env::var("SEAM_MAC_SUPPRESSION").ok().as_deref());
+        if matches!(mode, Suppression::Off) {
+            return None;
+        }
         // SAFETY: the name is a static NUL-terminated C string.
         let sym = unsafe {
             libc::dlsym(libc::RTLD_DEFAULT, c"CGSetLocalEventsSuppressionInterval".as_ptr())
         };
+        if sym.is_null() {
+            tracing::warn!("Could not resolve CGSetLocalEventsSuppressionInterval");
+            return None;
+        }
         // SAFETY: the symbol exported by CoreGraphics has the C signature
-        // `CGError CGSetLocalEventsSuppressionInterval(CFTimeInterval)`.
-        (!sym.is_null())
-            .then(|| unsafe { std::mem::transmute::<*mut c_void, SetSuppressionIntervalFn>(sym) })
+        // CGError CGSetLocalEventsSuppressionInterval(CFTimeInterval).
+        let set = unsafe { std::mem::transmute::<*mut c_void, SetSuppressionIntervalFn>(sym) };
+        Some((mode, set))
     });
-    let Some(set_interval) = set_interval else {
-        WARNED_MISSING.call_once(|| {
-            tracing::warn!(
-                "Could not resolve CGSetLocalEventsSuppressionInterval; the cursor may stand still for a moment when it returns to this Mac"
-            );
-        });
-        return;
-    };
+}
+
+fn set_local_events_suppression(action: CursorAction) {
+    let Some(&Some((mode, set))) = SUPPRESSION.get() else { return };
+    let Some(seconds) = mode.seconds(action) else { return };
     // SAFETY: a plain C call that takes a number of seconds.
-    let err = unsafe { set_interval(0.0) };
-    SUPPRESSION_CLEARED.store(err == 0, Ordering::Release);
+    let err = unsafe { set(seconds) };
+    SUPPRESSION_CLEARED.store(seconds == 0.0 && err == 0, Ordering::Release);
 }
 
 /// Whether macOS accepted the last request to end the suppression interval.
@@ -509,16 +498,13 @@ fn park_and_dissociate(park_pt: Option<(f64, f64)>) {
         PARK_PAUSE_LAST_MOVE_MS.store(warp_ms, Ordering::Relaxed);
         PARK_PAUSE_MAX_GAP_MS.store(0, Ordering::Relaxed);
         PARK_PAUSE_WATCH_OPEN.store(true, Ordering::Release);
-        // The warp must not leave the mouse apart from the cursor for a quarter second: the
-        // cursor may come home sooner than that.
-        clear_local_events_suppression();
+        set_local_events_suppression(CursorAction::Park);
         let warp_err = CGWarpMouseCursorPosition(CGPoint::new(px, py));
         if warp_err != CGError::Success {
             tracing::debug!(?warp_err, px, py, "CGWarpMouseCursorPosition failed");
         }
         // Re-affirm dissociation, never passing `true` while grabbed. Whether this also ends
-        // the warp's suppression interval was never measured; see
-        // `clear_local_events_suppression`.
+        // the warp's suppression interval was never measured.
         let _ = CGAssociateMouseAndMouseCursorPosition(false);
 
         // Adopt the actual post-warp coordinate if WindowServer rounded/clamped it slightly so the
@@ -540,6 +526,15 @@ fn park_and_dissociate(park_pt: Option<(f64, f64)>) {
         PARK_X_BITS.store(actual_x.to_bits(), Ordering::Relaxed);
         PARK_Y_BITS.store(actual_y.to_bits(), Ordering::Relaxed);
         PARK_VALID.store(true, Ordering::Release);
+    }
+}
+
+/// Initial parking is not a re-park. Count only calls that actually attempt a warp.
+fn repark(park_pt: Option<(f64, f64)>, drift: bool) {
+    let start = Instant::now();
+    park_and_dissociate(park_pt);
+    if park_pt.is_some() {
+        crate::warp::TAP.repark(drift, start.elapsed().as_micros() as u64);
     }
 }
 
@@ -586,6 +581,7 @@ pub fn filter_grabbed_move(
     dx: f64,
     dy: f64,
     last_hand: Option<(f64, f64, u64)>,
+    gap_us: u64,
 ) -> Option<(f64, f64)> {
     let now_ms = monotonic_ms();
     let mut filter = PARK_WARP.lock().unwrap_or_else(|e| e.into_inner());
@@ -597,6 +593,7 @@ pub fn filter_grabbed_move(
     let (hint_x, hint_y) = filter.hand_hint(now_ms);
     let verdict = filter.on_grabbed_move((loc_x, loc_y), dx, dy, now_ms);
     drop(filter);
+    crate::warp::TAP.report(verdict, gap_us);
     let ms_after_park = now_ms.saturating_sub(LAST_WARP_MS.load(Ordering::Acquire));
     // Every move of the moments after a park, also when nothing is owed any more: a
     // displacement that comes late, in two reports or away from the park point shows here.
@@ -688,8 +685,10 @@ pub fn set_grab_os(grab: bool, park_pt: Option<(f64, f64)>) -> bool {
         }
         false
     } else {
-        // Before mouse and cursor are associated again. See the function's comment.
-        clear_local_events_suppression();
+        // An idempotent ungrab is not a return. Keep panic and exit paths untouched.
+        if is_grab_active() {
+            set_local_events_suppression(CursorAction::Release);
+        }
         force_ungrab_os()
     }
 }
@@ -705,7 +704,7 @@ pub fn reassert_grab_on_system_event(park_pt: Option<(f64, f64)>) {
         return;
     }
     enable_background_cursor_control();
-    park_and_dissociate(park_pt);
+    repark(park_pt, false);
 
     let prev = GLOBAL_HIDE_COUNT.swap(0, Ordering::SeqCst);
     let main_id = CGMainDisplayID();
@@ -748,11 +747,11 @@ pub fn watchdog_reassert_grab(park_pt: Option<(f64, f64)>) {
             let px = f64::from_bits(PARK_X_BITS.load(Ordering::Relaxed));
             let py = f64::from_bits(PARK_Y_BITS.load(Ordering::Relaxed));
             if cursor_drifted_from_park(pt.x, pt.y, px, py) {
-                park_and_dissociate(park_pt);
+                repark(park_pt, false);
             }
         }
     } else if !PARK_VALID.load(Ordering::Acquire) && park_pt.is_some() {
-        park_and_dissociate(park_pt);
+        repark(park_pt, false);
     }
 
     // `CGCursorIsVisible` is marked deprecated in Apple's headers alongside legacy screen-capture
@@ -827,7 +826,7 @@ pub fn check_and_reassert_grab_drift(
         let _guard = CURSOR_EFFECT.lock().unwrap_or_else(|e| e.into_inner());
         if is_grab_active() {
             enable_background_cursor_control();
-            park_and_dissociate(park_pt_fn());
+            repark(park_pt_fn(), true);
         }
     }
 }
@@ -848,7 +847,7 @@ pub fn reassociate_after_release() -> bool {
     if is_grab_active() {
         return false;
     }
-    clear_local_events_suppression();
+    set_local_events_suppression(CursorAction::Repair);
     let _ = CGAssociateMouseAndMouseCursorPosition(true);
     true
 }

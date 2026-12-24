@@ -313,6 +313,7 @@ struct MockInner {
     grab_cv: Condvar,
     grab_lock: Mutex<()>,
     clipboard: Arc<MockClipboard>,
+    drag: Arc<seam_clipboard::MockDrag>,
     audio: MockAudioHandle,
     cue_screen: MockCueScreen,
 }
@@ -808,6 +809,21 @@ impl MockHandle {
         true
     }
 
+    /// A report with no park displacement, suppression interval or stale location.
+    #[cfg(test)]
+    pub(crate) fn ideal_hand(&self, dx: f64, dy: f64) -> bool {
+        let (x, y) = {
+            let displays = self.inner.displays.lock().expect("mock displays");
+            let mut cur = self.inner.cursor.lock().expect("mock cursor");
+            if !self.is_grabbed() {
+                let out = step_in_displays(&displays, cur.0, cur.1, cur.2, dx, dy);
+                *cur = (out.display_id, out.x, out.y);
+            }
+            global_point(&displays, *cur)
+        };
+        self.emit(CapturedEvent::Move { x, y, dx, dy })
+    }
+
     /// Current cursor position `(display_id, local_x, local_y)` tracked by `MockInject`.
     pub fn cursor_pos(&self) -> (u32, f64, f64) {
         *self.inner.cursor.lock().expect("mock cursor")
@@ -824,6 +840,11 @@ impl MockHandle {
     /// Access the in-memory [`MockClipboard`] bound to this mock host (never touches OS clipboard).
     pub fn clipboard(&self) -> Arc<MockClipboard> {
         Arc::clone(&self.inner.clipboard)
+    }
+
+    /// The made-up drag of this mock host (never looks at a real drag).
+    pub fn drag(&self) -> Arc<seam_clipboard::MockDrag> {
+        Arc::clone(&self.inner.drag)
     }
 
     /// Access the in-memory [`MockAudioHandle`] bound to this mock host (never touches OS audio).
@@ -1366,6 +1387,7 @@ impl MockPlatform {
             .unwrap_or(1);
 
         let clipboard = Arc::new(MockClipboard::new());
+        let drag = Arc::new(seam_clipboard::MockDrag::default());
         let (audio_handle, audio_backend) = MockAudioBackend::with_handle();
         let inner = Arc::new(MockInner {
             displays: Mutex::new(displays),
@@ -1397,6 +1419,7 @@ impl MockPlatform {
             grab_cv: Condvar::new(),
             grab_lock: Mutex::new(()),
             clipboard: Arc::clone(&clipboard),
+            drag: Arc::clone(&drag),
             audio: audio_handle,
             cue_screen: MockCueScreen::default(),
         });
@@ -1427,6 +1450,7 @@ impl MockPlatform {
             clipboard,
             clipboard_downloads_dir: downloads_dir,
             audio: audio_backend,
+            drag,
         };
 
         (handle, backend)
@@ -1476,5 +1500,130 @@ mod tests {
         assert_eq!(out3.display_id, 1);
         assert!((out3.x - 0.0).abs() < 1e-6);
         assert_eq!(out3.blocked, Some(BlockedEdge::Left));
+    }
+}
+
+/// Deterministic version comparison. The device still reports every millisecond. Only the
+/// location is pinned during suppression. If dissociation alone pins it, neither version
+/// would drift, and none of the differences below would follow on a real Mac.
+#[cfg(test)]
+mod input_gauges_driving {
+    use super::*;
+    use seam_platform::warp::GrabbedMove;
+
+    #[derive(Debug, Default)]
+    struct Drive {
+        reparks: usize,
+        corrected: usize,
+        wrong: usize,
+        lost: f64,
+        added: f64,
+        pushes: usize,
+        peak_owed: f64,
+    }
+
+    impl OsPointer {
+        // Horizontal stroke from the left edge, seen at the tap before the engine's
+        // separate reverse-lunge guard. Count a push only on crossing the seam against
+        // the reference hand. Continue the grab after a push to compare the same reports.
+        fn drive(&mut self, interval: Duration, hand: &[f64]) -> Drive {
+            let display = DisplayInfo {
+                id: 1, name: String::new(), local_x: 0, local_y: 0,
+                width: 2560, height: 1440, scale: 1.0, primary: true,
+            };
+            let mut cursor = (1, 0.0, 720.0);
+            self.park(&[display], &mut cursor, self.started);
+            let mut stats = Drive::default();
+            let mut reference = -16.0;
+            let mut applied = reference;
+            for (index, &dx) in hand.iter().enumerate() {
+                let now = self.started + Duration::from_millis(index as u64 + 1);
+                let warp = self.last_warp.unwrap();
+                let age = now.duration_since(warp.at);
+                if age >= interval {
+                    cursor.1 = (cursor.1 + dx).clamp(0.0, 2559.0);
+                }
+                let loc = (cursor.1, cursor.2);
+                let jump = std::mem::take(&mut self.owed_jump);
+                let ms = self.now_ms(now);
+                let verdict = self.filter.on_grabbed_move(loc, dx + jump.0, jump.1, ms);
+                let sent = verdict.delta().unwrap_or_default().0;
+                stats.corrected += usize::from(matches!(verdict, GrabbedMove::Corrected { .. }));
+                stats.wrong += usize::from(sent != dx);
+                // Error projected along this report's intended direction.
+                let error = (sent - dx) * dx.signum();
+                stats.lost += (-error).max(0.0);
+                stats.added += error.max(0.0);
+                reference += dx;
+                let before = applied;
+                applied += sent;
+                stats.pushes += usize::from(before < 0.0 && applied >= 0.0 && reference < 0.0);
+
+                // The tap checks drift only after a forwarded report, outside its 150 ms
+                // settle window. A re-park does NOT begin a new grab or clear pending debt.
+                if verdict.delta().is_some() && age >= Duration::from_millis(150)
+                    && (loc.0 - warp.park.0).abs() > 8.0
+                {
+                    stats.reparks += 1;
+                    if matches!(self.model, OsPointerModel::MacOs { warp: MacWarp::JumpInNextEvent, .. }) {
+                        self.owed_jump.0 += warp.park.0 - loc.0;
+                    }
+                    self.filter.note_warp(Some(loc), warp.park, ms);
+                    self.last_warp = Some(Warp { at: now, from: loc, park: warp.park });
+                    cursor.1 = warp.park.0;
+                }
+                if let Some((owed, _)) = self.filter.pending_jump() {
+                    stats.peak_owed = stats.peak_owed.max(owed.abs());
+                }
+            }
+            stats
+        }
+    }
+
+    fn compare(warp: MacWarp, hand: &[f64]) -> [Drive; 2] {
+        [MAC_SUPPRESSION, Duration::ZERO].map(|interval| {
+            let (mock, _backend) = MockPlatform::new(Vec::new());
+            mock.set_os_pointer_model(OsPointerModel::MacOs { warp, filter: MacFilter::Current });
+            let mut guard = mock.inner.os.lock().unwrap();
+            let stats = guard.as_mut().unwrap().drive(interval, hand);
+            println!("{warp:?} first={} {interval:?} {stats:?}", hand[0]);
+            stats
+        })
+    }
+
+    #[test]
+    fn sharp_change_after_a_small_repark_without_a_jump() {
+        // A hand that trembles about the park, then slows sharply after leaving it.
+        let mut hand: Vec<f64> = (0..149).map(|i| if i % 2 == 0 { -1.0 } else { 1.0 }).collect();
+        hand.extend([-9.0, -2.0]);
+        let [default, zero] = compare(MacWarp::NoJump, &hand);
+        assert_eq!((default.reparks, default.wrong, default.added), (0, 0, 0.0));
+        assert_eq!((zero.reparks, zero.wrong, zero.added), (1, 1, 10.0));
+    }
+
+    #[test]
+    fn same_hand_under_default_and_zero_suppression() {
+        for warp in [MacWarp::NoJump, MacWarp::JumpInNextEvent] {
+            let [default, zero] = compare(warp, &[-1.0; 1000]);
+            assert_eq!((default.reparks, zero.reparks), (3, 6));
+            assert_eq!((default.wrong, zero.wrong), (0, 0));
+            assert_eq!(zero.corrected, if warp == MacWarp::NoJump { 0 } else { 7 });
+
+            let [default, zero] = compare(warp, &[-9.0; 1000]);
+            assert_eq!((default.reparks, zero.reparks), (4, 6));
+
+            assert_eq!(zero.peak_owed, 7.0 * 1280.0);
+            if warp == MacWarp::JumpInNextEvent {
+                // At 250, 500 and 750 ms the warp exactly cancels the next
+                // report (-9 + 9). The filter drops a zero before it can split it.
+                assert_eq!((default.wrong, default.lost, default.pushes), (3, 27.0, 0));
+                // The simulated grab continues after each push, so a stroke can
+                // cross back again after the next 150 reports.
+                assert_eq!((zero.wrong, zero.pushes), (7, 7));
+                assert_eq!(zero.lost, zero.peak_owed);
+            } else {
+                assert_eq!((default.wrong, zero.wrong, zero.pushes), (0, 0, 0));
+            }
+        }
     }
 }

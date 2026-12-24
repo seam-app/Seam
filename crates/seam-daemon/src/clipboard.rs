@@ -1,9 +1,12 @@
 //! Daemon clipboard synchronization coordinator, transfer progress tracker (throttled ≤ 4/s,
 //! ~10 s retention for done/failed entries), and safe Downloads/Seam file staging receiver.
 
+pub mod disk_space;
+pub mod file_drag;
 mod file_offer;
 mod history;
 use history::{CopyMark, HistoryKeeper, ReceivedMark};
+use file_drag::{is_drag_transfer, FileDrags};
 use file_offer::{outbound_ui, LocalFiles, PartialOffer, RemoteFiles, PREFETCH_BYTES};
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -460,6 +463,8 @@ struct ClipboardState {
     bulk: Option<Arc<BulkNode>>,
     send_peer: Option<SendPeerFn>,
     broadcast: Option<BroadcastFn>,
+    /// File drags have a table and a lock of their own: see `file_drag.rs`.
+    drags: Arc<FileDrags>,
 }
 
 impl ClipboardState {
@@ -538,6 +543,7 @@ pub struct ClipboardManager {
     /// writes cannot end up in another order than their bookkeeping. Never taken by the watcher
     /// callback, which may run inside such a write, or by input threads.
     write_order: Arc<Mutex<()>>,
+    drags: Arc<FileDrags>,
 }
 
 impl ClipboardManager {
@@ -556,6 +562,8 @@ impl ClipboardManager {
         let now = std::time::SystemTime::now();
         let startup_cutoff = now.checked_sub(std::time::Duration::from_secs(24 * 60 * 60)).unwrap_or(now);
         seam_net::sweep_stale_incoming_dirs(&downloads_dir, startup_cutoff);
+        let transfers = Arc::new(TransferTracker::new(events_tx.clone()));
+        let drags = FileDrags::new(downloads_dir.clone(), Arc::clone(&transfers), max_file_mb);
         Arc::new(Self {
             local_id,
             locally_focused: AtomicBool::new(false),
@@ -590,10 +598,12 @@ impl ClipboardManager {
                 bulk: None,
                 send_peer: None,
                 broadcast: None,
+                drags: Arc::clone(&drags),
             })),
-            history: Arc::new(HistoryKeeper::new(events_tx.clone())),
+            history: Arc::new(HistoryKeeper::new(events_tx)),
             write_order: Arc::default(),
-            transfers: Arc::new(TransferTracker::new(events_tx)),
+            transfers,
+            drags,
             active_inbound_bytes: Arc::new(AtomicU64::new(0)),
             next_transfer_id: Arc::new(AtomicU64::new(1)),
             has_pending_local_offer: Arc::new(AtomicBool::new(false)),
@@ -664,6 +674,8 @@ impl ClipboardManager {
                 schedule_transfer_expiry(Arc::clone(&self.transfers), rt);
             }
         }
+        // The same limit counts for dragged files. Nothing is sent while dragging is off.
+        self.drags.configure(None, max_file_mb);
     }
 
     /// Start the separate low-priority [`BulkNode`] when entering or restoring a Space.
@@ -714,6 +726,7 @@ impl ClipboardManager {
             st.last_local_content_id = None;
             st.send_peer = Some(send_peer);
             st.broadcast = Some(broadcast);
+            self.drags.set_bulk(Some(Arc::clone(&bulk)));
             st.bulk.replace(bulk)
         };
         if let Some(old) = old_bulk {
@@ -760,6 +773,7 @@ impl ClipboardManager {
             st.local_content = None;
             st.bulk.take()
         };
+        self.drags.set_bulk(None);
         if let Some(b) = old_bulk {
             b.shutdown();
         }
@@ -826,6 +840,7 @@ impl ClipboardManager {
     /// Deliberately preserves `peer_delivered[peer_id]` so brief reconnects do NOT re-push
     /// content that was already delivered to that peer.
     pub fn on_peer_disconnected(&self, peer_id: HostId) {
+        self.drags.peer_gone(peer_id);
         let bulk = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(active) = st.active_outbound.remove(&peer_id) {
@@ -876,6 +891,9 @@ impl ClipboardManager {
     /// received over the authenticated main TCP link.
     pub fn on_message(self: &Arc<Self>, from: HostId, msg: Message) {
         match msg {
+            msg @ (Message::FileDragOffer { .. }
+            | Message::FileDragPicture { .. }
+            | Message::FileDragNote { .. }) => self.drags.on_message(from, msg),
             Message::ClipboardFileOffer {
                 meta,
                 content_id,
@@ -1075,6 +1093,7 @@ impl ClipboardManager {
     pub fn on_active_host_changed(self: &Arc<Self>, new_focus_host: HostId) {
         let local = new_focus_host == self.local_id;
         self.locally_focused.store(local, Ordering::Release);
+        self.drags.focus_moved(self.local_id, new_focus_host);
         if local {
             self.prefetch_if_focused();
         } else {
@@ -1350,6 +1369,7 @@ impl ClipboardManager {
 
     /// Stop selected jobs under the state lock, then notify each peer outside the lock.
     pub fn cancel_transfer(&self, id: Option<&str>) {
+        self.drags.cancel_ui(id);
         let jobs = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut jobs = Vec::new();
@@ -2078,6 +2098,13 @@ impl DaemonBulkHandler {
         format!("in-{from}-{transfer_id}")
     }
 
+    /// The drag table, while dragging files is on. Off, a transfer whose number has the
+    /// drag bit is treated like any other, as before.
+    fn drags_if_on(&self) -> Option<Arc<FileDrags>> {
+        let drags = Arc::clone(&self.state.lock().unwrap_or_else(|e| e.into_inner()).drags);
+        drags.is_on().then_some(drags)
+    }
+
     fn apply_clipboard_if_current(
         &self,
         from: HostId,
@@ -2132,6 +2159,11 @@ impl DaemonBulkHandler {
 
 impl BulkHandler for DaemonBulkHandler {
     fn inbound_cancel(&self, from: HostId, header: &BulkTransferHeader) -> Option<TransferCancel> {
+        if is_drag_transfer(header.transfer_id) {
+            if let Some(drags) = self.drags_if_on() {
+                return Some(drags.inbound_cancel(from, header.transfer_id));
+            }
+        }
         if !matches!(header.payload, BulkPayloadHeader::Files { .. })
             && !(matches!(header.payload, BulkPayloadHeader::InlineImage { .. })
                 && header.total_bytes >= TRACKED_INLINE_IMAGE_MIN_BYTES)
@@ -2164,6 +2196,13 @@ impl BulkHandler for DaemonBulkHandler {
         from: HostId,
         header: &BulkTransferHeader,
     ) -> Result<Option<Box<dyn BulkFileReceiver>>, String> {
+        // A drag's transfer is decided by the drag table alone, before any rule of the
+        // clipboard: no sequence number, offer or running paste has a say in it.
+        if is_drag_transfer(header.transfer_id) {
+            if let Some(drags) = self.drags_if_on() {
+                return drags.accept(from, header);
+            }
+        }
         if header.seq == 0 || header.seq >= MAX_WIRE_SEQ {
             return Err(format!("transfer seq {} out of allowed range", header.seq));
         }
@@ -2497,6 +2536,11 @@ impl BulkHandler for DaemonBulkHandler {
     }
 
     fn on_inbound_finished(&self, from: HostId, transfer_id: u64, result: Result<(), String>) {
+        if is_drag_transfer(transfer_id) {
+            if let Some(drags) = self.drags_if_on() {
+                return drags.inbound_finished(from, transfer_id, &result);
+            }
+        }
         // A transfer that failed has left its mark behind.
         self.history.take_mark(from, transfer_id);
         let ui_id = Self::inbound_ui_id(from, transfer_id);
@@ -2673,66 +2717,15 @@ impl BulkFileReceiver for DiskBulkFileReceiver {
             st.active_inbound.remove(&self.from);
         }
         self.current_file = None;
-        let mut final_paths = Vec::with_capacity(self.top_level_order.len());
-
-        for top in &self.top_level_order {
-            let staged_top = self.staging_dir.join(top);
-            let staged_meta = fs::symlink_metadata(&staged_top)
-                .map_err(|e| format!("missing staged clipboard root '{top}': {e}"))?;
-            let committed = if staged_meta.is_file() {
-                let idx = self
-                    .sanitized_paths
-                    .iter()
-                    .position(|p| p == Path::new(top))
-                    .ok_or_else(|| format!("missing file metadata for '{top}'"))?;
-                commit_staged_file_dedup(
-                    &staged_top,
-                    &self.downloads_dir,
-                    top,
-                    self.entry_sizes[idx],
-                    &self.entry_hashes[idx],
-                )
-                .map_err(|e| format!("failed to commit '{top}' into Downloads/Seam: {e}"))?
-            } else {
-                let mut dir_manifest: Vec<(PathBuf, bool, u64, [u8; 32])> = Vec::new();
-                let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
-                for idx in 0..self.sanitized_paths.len() {
-                    let Ok(sub) = self.sanitized_paths[idx].strip_prefix(top) else {
-                        continue;
-                    };
-                    if sub.as_os_str().is_empty() {
-                        continue;
-                    }
-                    // Include any implicit intermediate parent directories so manifest matches disk walk.
-                    let mut anc = sub.parent();
-                    while let Some(dir_rel) = anc {
-                        if dir_rel.as_os_str().is_empty() {
-                            break;
-                        }
-                        if seen_dirs.insert(dir_rel.to_path_buf()) {
-                            dir_manifest.push((dir_rel.to_path_buf(), true, 0, [0u8; 32]));
-                        }
-                        anc = dir_rel.parent();
-                    }
-                    if self.entry_is_dir[idx] {
-                        if seen_dirs.insert(sub.to_path_buf()) {
-                            dir_manifest.push((sub.to_path_buf(), true, 0, [0u8; 32]));
-                        }
-                    } else {
-                        dir_manifest.push((
-                            sub.to_path_buf(),
-                            false,
-                            self.entry_sizes[idx],
-                            self.entry_hashes[idx],
-                        ));
-                    }
-                }
-                commit_staged_dir_dedup(&staged_top, &self.downloads_dir, top, &dir_manifest)
-                    .map_err(|e| format!("failed to commit dir '{top}' into Downloads/Seam: {e}"))?
-            };
-
-            final_paths.push(committed);
-        }
+        let final_paths = commit_staged_roots(
+            &self.staging_dir,
+            &self.downloads_dir,
+            &self.top_level_order,
+            &self.sanitized_paths,
+            &self.entry_is_dir,
+            &self.entry_sizes,
+            &self.entry_hashes,
+        )?;
         let _ = fs::remove_dir_all(&self.staging_dir);
         self.committed = true;
         self.clear_active_inbound();
@@ -2806,6 +2799,79 @@ impl BulkFileReceiver for DiskBulkFileReceiver {
         self.clear_active_inbound();
         self.finalize_ui(TransferState::Failed);
     }
+}
+
+/// Move every staged top-level file and folder into `downloads_dir`, reusing what is already
+/// there with the same content and never overwriting anything else. Pastes and drags share it.
+fn commit_staged_roots(
+    staging_dir: &Path,
+    downloads_dir: &Path,
+    top_level_order: &[String],
+    sanitized_paths: &[PathBuf],
+    entry_is_dir: &[bool],
+    entry_sizes: &[u64],
+    entry_hashes: &[[u8; 32]],
+) -> Result<Vec<PathBuf>, String> {
+    let mut final_paths = Vec::with_capacity(top_level_order.len());
+
+    for top in top_level_order {
+        let staged_top = staging_dir.join(top);
+        let staged_meta = fs::symlink_metadata(&staged_top)
+            .map_err(|e| format!("missing staged clipboard root '{top}': {e}"))?;
+        let committed = if staged_meta.is_file() {
+            let idx = sanitized_paths
+                .iter()
+                .position(|p| p == Path::new(top))
+                .ok_or_else(|| format!("missing file metadata for '{top}'"))?;
+            commit_staged_file_dedup(
+                &staged_top,
+                downloads_dir,
+                top,
+                entry_sizes[idx],
+                &entry_hashes[idx],
+            )
+            .map_err(|e| format!("failed to commit '{top}' into Downloads/Seam: {e}"))?
+        } else {
+            let mut dir_manifest: Vec<(PathBuf, bool, u64, [u8; 32])> = Vec::new();
+            let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+            for idx in 0..sanitized_paths.len() {
+                let Ok(sub) = sanitized_paths[idx].strip_prefix(top) else {
+                    continue;
+                };
+                if sub.as_os_str().is_empty() {
+                    continue;
+                }
+                // Include any implicit intermediate parent directories so manifest matches disk walk.
+                let mut anc = sub.parent();
+                while let Some(dir_rel) = anc {
+                    if dir_rel.as_os_str().is_empty() {
+                        break;
+                    }
+                    if seen_dirs.insert(dir_rel.to_path_buf()) {
+                        dir_manifest.push((dir_rel.to_path_buf(), true, 0, [0u8; 32]));
+                    }
+                    anc = dir_rel.parent();
+                }
+                if entry_is_dir[idx] {
+                    if seen_dirs.insert(sub.to_path_buf()) {
+                        dir_manifest.push((sub.to_path_buf(), true, 0, [0u8; 32]));
+                    }
+                } else {
+                    dir_manifest.push((
+                        sub.to_path_buf(),
+                        false,
+                        entry_sizes[idx],
+                        entry_hashes[idx],
+                    ));
+                }
+            }
+            commit_staged_dir_dedup(&staged_top, downloads_dir, top, &dir_manifest)
+                .map_err(|e| format!("failed to commit dir '{top}' into Downloads/Seam: {e}"))?
+        };
+
+        final_paths.push(committed);
+    }
+    Ok(final_paths)
 }
 
 fn path_to_forward_slashes(path: &Path) -> String {

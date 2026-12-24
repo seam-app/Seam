@@ -188,6 +188,7 @@ pub struct MacCapture {
 
 impl MacCapture {
     pub fn new() -> Self {
+        ffi::prepare_suppression();
         Self {
             control: Arc::new(SharedControl::new()),
             running: Mutex::new(None),
@@ -221,6 +222,7 @@ struct TapContext {
     /// The hand's last delta while this Mac held its own cursor, and when it was seen. It tells
     /// the park warp's displacement apart from the hand's motion in the event after a crossing.
     last_hand: Option<(f64, f64, u64)>,
+    last_report: Option<(u64, std::time::Instant)>,
     /// Focus trace only: where the previous report after a release was located, how long after
     /// the release it came, and which release that was (`grab_epoch`).
     traced_release_report: Option<(f64, f64, u64, u64)>,
@@ -237,14 +239,19 @@ struct TapContext {
 impl TapContext {
     #[inline]
     fn is_effectively_grabbed(&mut self) -> bool {
+        self.active_grab_epoch().is_some()
+    }
+
+    #[inline]
+    fn active_grab_epoch(&mut self) -> Option<u64> {
         if !self.control.is_healthy_active() {
-            return false;
+            return None;
         }
         let epoch = self.control.grab_epoch.load(Ordering::Acquire);
         if self.emergency_bypass.is_bypassed(epoch) {
-            return false;
+            return None;
         }
-        self.control.grab_requested.load(Ordering::Acquire)
+        self.control.grab_requested.load(Ordering::Acquire).then_some(epoch)
     }
 
     #[inline]
@@ -565,6 +572,7 @@ impl Capture for MacCapture {
                     emergency_bypass: EmergencyBypass::new(),
                     degraded: false,
                     last_hand: None,
+                    last_report: None,
                     traced_release_report: None,
                     repair: StandstillRepair::new(),
                     repair_release: 0,
@@ -992,7 +1000,16 @@ unsafe extern "C-unwind" fn event_tap_callback(
     }
 
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        handle_tap_event(ctx, event_type, event_ptr)
+        let start = matches!(event_type, CGEventType::MouseMoved | CGEventType::LeftMouseDragged
+            | CGEventType::RightMouseDragged | CGEventType::OtherMouseDragged)
+            .then(std::time::Instant::now);
+        let mut measured = None;
+        let result = handle_tap_event(ctx, event_type, event_ptr, start, &mut measured);
+        // Only a grabbed, external move is timed, including a filtered drop.
+        if let Some(at) = measured {
+            crate::warp::TAP.callback(at.elapsed().as_micros() as u64);
+        }
+        result
     }));
 
     match outcome {
@@ -1033,6 +1050,8 @@ fn handle_tap_event(
     ctx: &mut TapContext,
     event_type: CGEventType,
     event_ptr: *mut CGEvent,
+    start: Option<std::time::Instant>,
+    measured: &mut Option<std::time::Instant>,
 ) -> *mut CGEvent {
     // Handle macOS tap-disabled notifications by re-enabling immediately.
     // Note: macOS passes `event_ptr == NULL` for these administrative notifications, and expects
@@ -1103,7 +1122,8 @@ fn handle_tap_event(
         }
     }
 
-    let grabbed = ctx.is_effectively_grabbed();
+    let grab_epoch = ctx.active_grab_epoch();
+    let grabbed = grab_epoch.is_some();
     if !grabbed {
         ctx.local_held.clear_grabbed_keys();
     }
@@ -1117,11 +1137,14 @@ fn handle_tap_event(
             let dx = CGEvent::double_value_field(Some(event), CGEventField::MouseEventDeltaX);
             let dy = CGEvent::double_value_field(Some(event), CGEventField::MouseEventDeltaY);
             let mut repair = Step::Pass;
-            let (dx, dy) = if grabbed {
+            let (dx, dy) = if let Some(epoch) = grab_epoch {
                 // The event after the park warp carries the warp's displacement on top of the
                 // hand's motion. Only the hand's part may reach the other computer.
+                let gap_us = start.map_or(0, |at| super::logic::report_gap_us(ctx.last_report, epoch, at));
+                *measured = start;
+                ctx.last_report = start.map(|at| (epoch, at));
                 let Some(hand) =
-                    ffi::filter_grabbed_move(loc.x, loc.y, dx, dy, ctx.last_hand.take())
+                    ffi::filter_grabbed_move(loc.x, loc.y, dx, dy, ctx.last_hand.take(), gap_us)
                 else {
                     return ptr::null_mut();
                 };
@@ -1141,6 +1164,7 @@ fn handle_tap_event(
                 }
                 hand
             } else {
+                ctx.last_report = None;
                 ctx.last_hand = Some((dx, dy, ffi::capture_clock_ms()));
                 if crate::trace_focus_enabled() {
                     // The reports of the first moments after the cursor came home: where the

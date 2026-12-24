@@ -26,7 +26,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1587,6 +1587,45 @@ impl FaultRng {
     }
 }
 
+#[derive(Default)]
+struct TxWakes {
+    pace: AtomicU64,
+    keepalive: AtomicU64,
+    other: AtomicU64,
+    result: AtomicI32,
+    class: AtomicU64,
+    policy: AtomicU64,
+    slice: AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Deadline { Pace, Keepalive, Other }
+
+impl TxWakes {
+    fn peak(&self, deadline: Deadline) -> &AtomicU64 {
+        match deadline {
+            Deadline::Pace => &self.pace,
+            Deadline::Keepalive => &self.keepalive,
+            Deadline::Other => &self.other,
+        }
+    }
+
+    fn drain(&self) -> crate::LinkTelemetry {
+        let pace = self.pace.swap(0, Ordering::Relaxed);
+        let keepalive = self.keepalive.swap(0, Ordering::Relaxed);
+        crate::LinkTelemetry {
+            udp_tx_late_max_us: pace.max(keepalive).max(self.other.swap(0, Ordering::Relaxed)),
+            udp_pace_late_us: pace,
+            udp_keepalive_late_us: keepalive,
+            udp_qos_result: self.result.load(Ordering::Relaxed),
+            udp_qos_class: self.class.load(Ordering::Relaxed),
+            udp_latency_policy: self.policy.load(Ordering::Relaxed),
+            udp_pace_slice_us: self.slice.load(Ordering::Relaxed),
+            ..Default::default()
+        }
+    }
+}
+
 /// Shared UDP transport owned by [`crate::NetNode`]: runs dedicated high-priority `seam-udp-tx`
 /// and `seam-udp-rx` OS threads completely outside Tokio.
 pub struct UdpChannel {
@@ -1599,7 +1638,7 @@ pub struct UdpChannel {
     keepalive_handler: Arc<RwLock<Option<UdpKeepaliveCallback>>>,
     audio_available: bool,
     multipath: bool,
-    tx_late_max_us: Arc<AtomicU64>,
+    tx_wakes: Arc<TxWakes>,
     rx_busy_max_us: Arc<AtomicU64>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     shutdown: Arc<AtomicBool>,
@@ -1641,7 +1680,7 @@ impl UdpChannel {
             Arc::new(RwLock::new(default_datagram_handler.clone()));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let tx_late_max_us = Arc::new(AtomicU64::new(0));
+        let tx_wakes = Arc::new(TxWakes::default());
         let rx_busy_max_us = Arc::new(AtomicU64::new(0));
         // Multipath: the addresses this computer tells its peers about.
         let announce: Arc<RwLock<Vec<SocketAddr>>> = Arc::new(RwLock::new(Vec::new()));
@@ -1658,11 +1697,21 @@ impl UdpChannel {
         let tx_peers_gen_c = Arc::clone(&tx_peers_gen);
         let tx_wake_c = Arc::clone(&wake);
         let tx_shutdown_c = Arc::clone(&shutdown);
-        let tx_late_c = Arc::clone(&tx_late_max_us);
+        let tx_late_c = Arc::clone(&tx_wakes);
         let tx_thread = std::thread::Builder::new()
             .name("seam-udp-tx".into())
             .spawn(move || {
-                let _priority = UdpThreadPriority::acquire();
+                let priority = UdpThreadPriority::acquire();
+                tx_late_c.result.store(priority.result, Ordering::Relaxed);
+                #[cfg(target_os = "macos")]
+                {
+                    let (class, policy) = crate::priority::mac_tx_policy();
+                    tx_late_c.class.store(class, Ordering::Relaxed);
+                    tx_late_c.policy.store(policy, Ordering::Relaxed);
+                    if std::env::var("SEAM_MAC_PACE_SLICE").as_deref() == Ok("on") {
+                        tx_late_c.slice.store(200, Ordering::Relaxed);
+                    }
+                }
                 udp_tx_loop(
                     tx_socket,
                     audio_tx_socket,
@@ -1714,7 +1763,7 @@ impl UdpChannel {
             keepalive_handler,
             audio_available,
             multipath,
-            tx_late_max_us,
+            tx_wakes,
             rx_busy_max_us,
             wake,
             shutdown,
@@ -1743,11 +1792,16 @@ impl UdpChannel {
     /// Longest overshoot of a timed `seam-udp-tx` sleep and longest `seam-udp-rx` handling time
     /// of one datagram, in microseconds, since the previous call. Resets both peaks.
     #[inline]
+    pub(crate) fn take_loop_telemetry(&self) -> crate::LinkTelemetry {
+        crate::LinkTelemetry {
+            udp_rx_busy_max_us: self.rx_busy_max_us.swap(0, Ordering::Relaxed),
+            ..self.tx_wakes.drain()
+        }
+    }
+
     pub fn take_loop_peaks_us(&self) -> (u64, u64) {
-        (
-            self.tx_late_max_us.swap(0, Ordering::Relaxed),
-            self.rx_busy_max_us.swap(0, Ordering::Relaxed),
-        )
+        let sample = self.take_loop_telemetry();
+        (sample.udp_tx_late_max_us, sample.udp_rx_busy_max_us)
     }
 
     /// Install or replace the live callback for non-input lane datagrams (e.g. [`DatagramLane::Audio`]).
@@ -1901,7 +1955,7 @@ fn udp_tx_loop(
     tx_peers_gen: Arc<AtomicU64>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     shutdown: Arc<AtomicBool>,
-    tx_late_max_us: Arc<AtomicU64>,
+    tx_wakes: Arc<TxWakes>,
     keepalive_interval: Duration,
     fault: UdpFaultConfig,
     // Multipath: this computer's further addresses. `None` while the switch is off.
@@ -1932,6 +1986,8 @@ fn udp_tx_loop(
 
         let now = Instant::now();
         let mut next_wait = keepalive_interval;
+        let mut deadline = Deadline::Keepalive;
+        let mut pacing = false;
         let mut more_audio_pending = false;
 
         for peer in &peers {
@@ -2018,7 +2074,11 @@ fn udp_tx_loop(
                     .map(|prev| (prev + pace).min(oldest + MAX_MOTION_HOLD))
                     .map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
                 if !wait.is_zero() {
-                    next_wait = next_wait.min(wait);
+                    pacing = true;
+                    if wait <= next_wait {
+                        next_wait = wait;
+                        deadline = Deadline::Pace;
+                    }
                 } else {
                     let motion = peer
                         .pending_motion
@@ -2087,8 +2147,9 @@ fn udp_tx_loop(
             if wait.is_zero() {
                 let t_us = peer.conn_start.elapsed().as_micros() as u64;
                 peer.send_immediate(&socket, &UdpPacket::Keepalive { t_us }, fault.block_udp);
-            } else {
-                next_wait = next_wait.min(wait);
+            } else if wait < next_wait {
+                next_wait = wait;
+                deadline = Deadline::Keepalive;
             }
 
         }
@@ -2125,8 +2186,9 @@ fn udp_tx_loop(
                         let _ = socket.send_to(&pkt_buf[..pkt_len], dst);
                     }
                     last_reorder_push = None;
-                } else {
-                    next_wait = next_wait.min(Duration::from_millis(5));
+                } else if next_wait > Duration::from_millis(5) {
+                    next_wait = Duration::from_millis(5);
+                    deadline = Deadline::Other;
                 }
             }
         }
@@ -2158,7 +2220,7 @@ fn udp_tx_loop(
             let requested = next_wait.min(Duration::from_millis(1));
             let before = Instant::now();
             std::thread::sleep(requested);
-            record_wake_late(&tx_late_max_us, before, requested);
+            record_wake_late(tx_wakes.peak(deadline), before, requested);
             #[cfg(all(test, feature = "input-bench"))]
             input_trace::TIMER_WAKES[1].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "input-bench")]
@@ -2167,16 +2229,43 @@ fn udp_tx_loop(
         }
         let requested = next_wait.max(Duration::from_millis(1));
         let before = Instant::now();
-        let (mut guard, result) = cv
-            .wait_timeout(dirty, requested)
-            .unwrap_or_else(|e| e.into_inner());
+        // XNU's tier 3 allows up to 4x the wait in extra slack. In the
+        // opt-in experiment recheck the same deadline in short, signalable
+        // waits. Never send early or slice the idle keepalive timer.
+        #[cfg(target_os = "macos")]
+        let slice = Duration::from_micros(tx_wakes.slice.load(Ordering::Relaxed));
+        #[cfg(not(target_os = "macos"))]
+        let slice = Duration::ZERO;
+        let mut remaining = requested;
+        let (mut guard, result) = loop {
+            // A shorter keepalive timeout can still delay pending motion on
+            // another link. Slice it too, but attribute it to its own deadline.
+            let interval = pace_interval(pacing, remaining, slice);
+            let (guard, result) = cv.wait_timeout(dirty, interval).unwrap_or_else(|e| e.into_inner());
+            if !result.timed_out() || interval == remaining {
+                break (guard, result);
+            }
+            remaining = requested.saturating_sub(before.elapsed());
+            if remaining.is_zero() || *guard || shutdown.load(Ordering::Acquire) {
+                break (guard, result);
+            }
+            dirty = guard;
+        };
         // A signalled wake-up has no deadline to be late for; queue waits cover that case.
         if result.timed_out() {
-            record_wake_late(&tx_late_max_us, before, requested);
+            record_wake_late(tx_wakes.peak(deadline), before, requested);
             #[cfg(all(test, feature = "input-bench"))]
             input_trace::TIMER_WAKES[1].fetch_add(1, Ordering::Relaxed);
         }
         *guard = false;
+    }
+}
+
+fn pace_interval(pacing: bool, remaining: Duration, slice: Duration) -> Duration {
+    if pacing && !slice.is_zero() {
+        remaining.min(slice)
+    } else {
+        remaining
     }
 }
 
@@ -2964,6 +3053,48 @@ mod tests {
         assert_eq!(peer_tx.next_seq(), None);
         assert_eq!(peer_tx.next_audio_seq(), Some(MAX_UDP_SEQ - 1));
         assert_eq!(peer_tx.next_audio_seq(), None);
+    }
+
+    #[test]
+    fn wake_late_separates_deadlines_and_keeps_policy() {
+        let wakes = TxWakes::default();
+        wakes.peak(Deadline::Pace).store(4000, Ordering::Relaxed);
+        wakes.peak(Deadline::Keepalive).store(75000, Ordering::Relaxed);
+        wakes.class.store(33, Ordering::Relaxed);
+        wakes.result.store(-1, Ordering::Relaxed);
+        let first = wakes.drain();
+        assert_eq!(first.udp_qos_result, -1);
+        assert_eq!((first.udp_pace_late_us, first.udp_keepalive_late_us, first.udp_tx_late_max_us), (4000, 75000, 75000));
+        let next = wakes.drain();
+        assert_eq!((next.udp_tx_late_max_us, next.udp_qos_class), (0, 33));
+        let wait = Duration::from_millis(2);
+        let slice = Duration::from_micros(200);
+        assert_eq!(pace_interval(true, wait, Duration::ZERO), wait);
+        assert_eq!(pace_interval(false, wait, slice), wait);
+        assert_eq!(pace_interval(true, wait, slice), slice);
+        assert_eq!(pace_interval(true, slice / 2, slice), slice / 2);
+    }
+
+    #[test]
+    fn pace_slices_bound_simulated_tier_three_slack() {
+        // XNU on macOS: tier 3 adds at most min(4 * wait, 75 ms).
+        let wake = |pacing, requested: Duration, slice| {
+            let mut elapsed = Duration::ZERO;
+            while elapsed < requested {
+                let wait = pace_interval(pacing, requested - elapsed, slice);
+                elapsed += wait + (wait * 4).min(Duration::from_millis(75));
+            }
+            elapsed
+        };
+        let pace = Duration::from_millis(2);
+        let idle = Duration::from_millis(100);
+        let short = Duration::from_micros(200);
+        assert_eq!(wake(true, pace, Duration::ZERO), pace * 5);
+        assert_eq!(wake(true, pace, short), pace);
+        let earlier_keepalive = Duration::from_millis(1);
+        assert_eq!(wake(true, earlier_keepalive, short), earlier_keepalive);
+        assert!(wake(false, earlier_keepalive, short) > pace);
+        assert_eq!(wake(false, idle, short), idle + Duration::from_millis(75));
     }
 
     #[test]

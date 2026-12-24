@@ -15,6 +15,89 @@
 //! Pure logic with no OS calls, so the macOS backend and the simulated operating system of the
 //! crossing bench in `seam-daemon` run the same code.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// One system cursor and tap per process. Only the diagnostics thread drains these counters.
+/// Each update belongs to exactly one sample, even if the drain races a callback.
+#[derive(Default)]
+pub struct TapGauges {
+    reports: AtomicU64,
+    drift: AtomicU64,
+    other: AtomicU64,
+    corrected: AtomicU64,
+    dropped: AtomicU64,
+    gap_us: AtomicU64,
+    callback_us: AtomicU64,
+    repark_us: AtomicU64,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) static TAP: TapGauges = TapGauges {
+    reports: AtomicU64::new(0),
+    drift: AtomicU64::new(0),
+    other: AtomicU64::new(0),
+    corrected: AtomicU64::new(0),
+    dropped: AtomicU64::new(0),
+    gap_us: AtomicU64::new(0),
+    callback_us: AtomicU64::new(0),
+    repark_us: AtomicU64::new(0),
+};
+
+impl TapGauges {
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn report(&self, verdict: GrabbedMove, gap_us: u64) {
+        self.reports.fetch_add(1, Relaxed);
+        match verdict {
+            GrabbedMove::Drop => { self.dropped.fetch_add(1, Relaxed); }
+            GrabbedMove::Corrected { .. } => { self.corrected.fetch_add(1, Relaxed); }
+            GrabbedMove::Hand { .. } => {}
+        }
+        // Longer gaps can simply be a resting hand.
+        if gap_us <= 250_000 {
+            self.gap_us.fetch_max(gap_us, Relaxed);
+        }
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn callback(&self, us: u64) {
+        self.callback_us.fetch_max(us, Relaxed);
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn repark(&self, drift: bool, us: u64) {
+        let counter = if drift { &self.drift } else { &self.other };
+        counter.fetch_add(1, Relaxed);
+        self.repark_us.fetch_max(us, Relaxed);
+    }
+
+    pub fn take(&self) -> [u64; 8] {
+        [
+            &self.reports, &self.drift, &self.other, &self.corrected, &self.dropped,
+            &self.gap_us, &self.callback_us, &self.repark_us,
+        ].map(|value| value.swap(0, Relaxed))
+    }
+}
+
+pub fn take_tap_gauges() -> [u64; 8] {
+    #[cfg(target_os = "macos")]
+    { TAP.take() }
+    #[cfg(not(target_os = "macos"))]
+    { [0; 8] }
+}
+
+#[test]
+fn input_gauges_take_once_and_ignore_long_pauses() {
+    let tap = TapGauges::default();
+    tap.report(GrabbedMove::Drop, 250_000);
+    tap.report(GrabbedMove::Corrected { dx: 1.0, dy: 0.0 }, 250_001);
+    tap.callback(17);
+    tap.callback(9);
+    tap.repark(true, 7);
+    tap.repark(false, 10);
+    assert_eq!(tap.take(), [2, 1, 1, 1, 1, 250_000, 17, 10]);
+    assert_eq!(tap.take(), [0; 8]);
+}
+
 /// A warp shorter than this on both axes is not corrected (points).
 pub const MIN_WARP_JUMP: f64 = 4.0;
 

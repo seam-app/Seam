@@ -6,12 +6,14 @@ pub mod audio;
 pub(crate) mod awdl;
 pub mod clipboard;
 pub mod config;
+pub mod diagnostics;
 pub mod engine;
 pub mod link_profile;
 pub(crate) mod link_diagnostics;
 pub mod mock;
 pub(crate) mod overlay_diagnostics;
 pub(crate) mod cursor_return_diagnostics;
+pub(crate) mod input_gauges;
 mod focus_trace_file;
 pub use focus_trace_file::start_focus_trace_file_if_asked;
 pub mod password_vault;
@@ -19,6 +21,8 @@ pub mod space;
 pub mod types;
 
 pub use audio::{AudioManager, AudioSnapshot, AudioSourceSnapshot, AudioState};
+pub use clipboard::disk_space::{DiskProbe, FAT32_MAX_FILE_BYTES};
+pub use clipboard::file_drag::{DragReason, DragSource, DragView, FileDrags, DRAG_LIFETIME, DRAG_TRANSFER_BIT};
 pub use clipboard::{
     ClipboardManager, TransferTracker, FINISHED_TRANSFER_RETENTION, PROGRESS_EVENT_MIN_INTERVAL,
 };
@@ -32,7 +36,7 @@ pub use password_vault::PasswordVaultKind;
 pub use seam_audio::mock::MockAudioHandle;
 pub use seam_audio::AudioBackend;
 pub use seam_clipboard::{
-    ClipboardBackend, ClipboardContent, MockClipboard, DEFAULT_CLIPBOARD_MAX_FILE_MB,
+    ClipboardBackend, ClipboardContent, DragBackend, DragProbe, MockClipboard, MockDrag, DEFAULT_CLIPBOARD_MAX_FILE_MB,
     MAX_INLINE_CLIPBOARD_BYTES,
 };
 pub use seam_net::{
@@ -3265,6 +3269,7 @@ mod tests {
         std::fs::remove_dir_all(&dir_b).unwrap();
     }
 
+    mod file_drag;
     mod clipboard_history;
     mod combine_focus;
     mod connection_matrix;

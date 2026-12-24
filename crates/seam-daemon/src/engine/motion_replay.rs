@@ -161,7 +161,7 @@ pub(crate) fn tuning_from_env() -> Tuning {
                 phase: phase_from_env(),
                 session_calm,
                 exit_speed_pct,
-                ..Tuning::default()
+                ..Tuning::for_rests(std::env::var("SEAM_MOTION_RESTS").ok().as_deref())
             }
         }
     }
@@ -297,6 +297,10 @@ impl Phase {
 pub(crate) struct Tuning {
     /// Stalls in a row that make an episode.
     pub episode_stalls: u32,
+    /// Ignore crossings and require a larger backlog after a proven rest.
+    pub rest_guard: bool,
+    /// Do not renew a session from a pair on a link that delivers pairs even in normal motion.
+    pub jitter_guard: bool,
     /// Stalls in a row within [`EPISODE_CLOSE`] of each other that make an episode.
     pub episode_close_stalls: u32,
     /// An episode ends when no stall has followed the last one for this long.
@@ -327,10 +331,20 @@ pub(crate) struct Tuning {
 }
 
 impl Tuning {
+    pub(crate) fn for_rests(value: Option<&str>) -> Self {
+        Self {
+            rest_guard: value != Some("off"),
+            jitter_guard: value == Some("round9"),
+            ..Self::default()
+        }
+    }
+
     /// What 0.8.5 shipped.
     pub(crate) const fn v0_8_5() -> Self {
         Self {
             episode_stalls: 3,
+            rest_guard: false,
+            jitter_guard: false,
             episode_close_stalls: u32::MAX,
             episode_quiet: EPISODE_QUIET,
             episode_memory: None,
@@ -348,6 +362,8 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             episode_stalls: EPISODE_STALLS,
+            rest_guard: true,
+            jitter_guard: false,
             episode_close_stalls: EPISODE_CLOSE_STALLS,
             episode_quiet: EPISODE_QUIET,
             episode_memory: Some(EPISODE_MEMORY),
@@ -381,6 +397,8 @@ struct IdleLink {
     /// Punctual keepalives in a row and when the last one arrived.
     punctual: u32,
     last: Option<Instant>,
+    /// When the last sample was due at this link's baseline delay.
+    due: Option<Instant>,
     /// When [`IDLE_CALM_SAMPLES`] punctual keepalives in a row were last complete.
     calm: Option<Instant>,
 }
@@ -407,6 +425,7 @@ impl IdleLink {
         }
         let in_step = self.last.is_some_and(|prev| at.saturating_duration_since(prev) <= IDLE_STEP);
         self.last = Some(at);
+        self.due = at.checked_sub(excess);
         if excess >= IDLE_DISTURBED {
             self.punctual = 0;
             if excess >= IDLE_LATE && self.late[1].is_none_or(|prev| at.saturating_duration_since(prev) >= IDLE_APART) {
@@ -463,6 +482,11 @@ pub(crate) struct MotionReplay {
     bunch: Option<Bunch>,
     queue: VecDeque<(Instant, HostId, Motion)>,
     last_arrival: Option<Instant>,
+    latest_epoch: Option<u64>,
+    last_sender: Option<HostId>,
+    jitter_pairs: [Option<(HostId, Instant)>; 8],
+    crossing_gap: bool,
+    rested: bool,
     last_release: Option<Instant>,
     armed_until: Option<Instant>,
     /// Typical spacing of evenly delivered motion packets from the current source.
@@ -495,6 +519,11 @@ impl MotionReplay {
             bunch: None,
             queue: VecDeque::new(),
             last_arrival: None,
+            latest_epoch: None,
+            last_sender: None,
+            jitter_pairs: [None; 8],
+            crossing_gap: false,
+            rested: false,
             last_release: None,
             armed_until: None,
             natural: Duration::from_millis(3),
@@ -511,6 +540,12 @@ impl MotionReplay {
     pub(crate) fn tuned(mut self, tuning: Tuning) -> Self {
         self.tuning = tuning;
         self
+    }
+
+    fn remembered(&self, at: Instant) -> bool {
+        self.tuning.episode_memory.is_some_and(|memory| {
+            self.last_episode.is_some_and(|prev| at.saturating_duration_since(prev) <= memory)
+        })
     }
 
     /// Enough stalls in a row for an episode.
@@ -544,6 +579,18 @@ impl MotionReplay {
     /// The connection to `from` is new or gone: its keepalives so far tell nothing any more.
     pub(crate) fn forget_link(&mut self, from: HostId) {
         self.idle.retain(|(host, _)| *host != from);
+        for slot in &mut self.jitter_pairs {
+            if slot.is_some_and(|(host, _)| host == from) {
+                *slot = None;
+            }
+        }
+        if self.last_sender == Some(from) {
+            self.last_sender = None;
+        }
+        // Epochs are local to a Space. Its successor can start at one.
+        if self.idle.is_empty() {
+            self.latest_epoch = None;
+        }
     }
 
     /// Take over what the keepalives of `from`'s link showed while it carried no motion.
@@ -578,9 +625,18 @@ impl MotionReplay {
             self.queue.push_back((at, from, motion));
             return;
         };
+        let crossing = self.tuning.rest_guard && self.latest_epoch.is_none_or(|epoch| motion.epoch > epoch);
+        if crossing {
+            self.latest_epoch = Some(motion.epoch);
+        }
         if self.tuning.idle_evidence {
             self.adopt_idle_evidence(from, at);
         }
+        // Did ordinary delivery resume before this pair? A split backlog
+        // arriving within half a stall gap is still evidence of an absence.
+        let resumed = self.tuning.jitter_guard && self.last_arrival.zip(self.armed_until).is_some_and(|(prev, end)| {
+            prev >= end - ARM_WINDOW + STALL_GAP / 2
+        });
         let gap = self.last_arrival.map(|prev| at.saturating_duration_since(prev));
         self.last_arrival = Some(at);
         let armed = self.armed_until.is_some_and(|until| at <= until);
@@ -588,6 +644,17 @@ impl MotionReplay {
             Some(gap) if gap >= STALL_GAP => {
                 self.armed_until = Some(at + ARM_WINDOW);
                 self.stall_gap = Some(gap);
+                // A crossing is no proof of a new session. Preserve the
+                // single-stall playout and already established sessions.
+                self.crossing_gap = crossing && !self.in_chain() && !self.remembered(at);
+                // A keepalive was due less than a stall ago. The whole
+                // gap cannot be a radio absence. Older evidence cost frames
+                // on bursts, where the link can stall again during a rest.
+                self.rested = self.tuning.rest_guard && self.idle.iter().any(|(host, link)| {
+                    *host == from && link.punctual > 0 && link.due.is_some_and(|due| {
+                        at.saturating_duration_since(due) < gap.min(EPISODE_STALL)
+                    })
+                });
             }
             // Learn the source's own rhythm from even delivery only.
             Some(gap) if !armed && self.queue.is_empty() && gap >= Duration::from_millis(2) => {
@@ -595,20 +662,51 @@ impl MotionReplay {
             }
             _ => {}
         }
-        let bunched = armed && gap.is_some_and(|gap| gap < BUNCH_GAP);
+        let close_pair = gap.is_some_and(|gap| gap < BUNCH_GAP);
+        // A pair arriving on its own, or after delivery has resumed
+        // at normal spacing, shows jitter independent of a backlog.
+        // Judge this arrival using only evidence from earlier pairs.
+        let jittery = self.tuning.jitter_guard && close_pair && self.jitter_pairs.iter().flatten().any(|&(host, prev)| {
+            host == from && at.saturating_duration_since(prev) <= EPISODE_LINK
+        });
+        if self.tuning.jitter_guard && self.last_sender == Some(from) && close_pair && self.bunched == 0
+            && (!armed || self.armed_until.is_some_and(|end| at > end - ARM_WINDOW + BUNCH_GAP))
+        {
+            // Replace this sender's mark, an empty slot, or the oldest of eight.
+            let slot = self.jitter_pairs.iter().position(|entry| entry.is_some_and(|(host, _)| host == from))
+                .or_else(|| self.jitter_pairs.iter().position(Option::is_none))
+                .unwrap_or(self.jitter_pairs.len() - 1);
+            self.jitter_pairs[..=slot].rotate_right(1);
+            self.jitter_pairs[0] = Some((from, at));
+        }
+        if self.tuning.jitter_guard {
+            self.last_sender = Some(from);
+        }
+        let bunched = armed && close_pair;
         // The first bunched packet after a delivery gap proves that the gap was a stall.
         // The gap is how long the bunch took to send, and so how long it takes to play out.
         let stall = if bunched { self.stall_gap } else { None };
         self.bunched = if bunched { self.bunched + 1 } else { 0 };
-        // Inside an episode one bunched packet is proof enough, as before. Starting one takes
-        // more: a pause of the hand followed by two packets that a retry or jitter pushed
-        // together looks the same as a stall with one packet in it.
+        // A chain can outlive the playout. Once calm has ended it, one
+        // close pair after a rest should not bring the delay back.
         let chained = self.in_chain()
             && self
                 .last_stall
                 .is_some_and(|prev| at.saturating_duration_since(prev) <= EPISODE_LINK);
-        let need = if chained { 1 } else { self.tuning.episode_bunch };
-        let proven = if self.bunched >= need {
+        // A punctual keepalive inside the gap proves the sender went idle.
+        // A real 50 ms backlog at 125 Hz can still supply six packets.
+        let need = if self.rested {
+            5
+        } else if !chained {
+            self.tuning.episode_bunch
+        } else if self.tuning.jitter_guard && (self.calm >= self.tuning.session_calm
+            || (self.calm >= self.tuning.session_calm / 2 && (jittery || resumed))) {
+            // Require one more packet only while pairs alone are ambiguous.
+            2
+        } else {
+            1
+        };
+        let proven = if !self.crossing_gap && self.bunched >= need {
             self.stall_gap.take()
         } else {
             None
@@ -623,11 +721,7 @@ impl MotionReplay {
                 .is_some_and(|prev| at.saturating_duration_since(prev) <= EPISODE_CLOSE);
             self.close_stalls = if close { self.close_stalls + 1 } else { 1 };
             // A radio that had an episode a moment ago is having the next one.
-            let remembered = self.tuning.episode_memory.is_some_and(|memory| {
-                self.last_episode
-                    .is_some_and(|prev| at.saturating_duration_since(prev) <= memory)
-            });
-            if remembered {
+            if self.remembered(at) {
                 self.stalls = self.stalls.max(self.tuning.episode_stalls);
             }
             self.last_stall = Some(at);
@@ -666,7 +760,10 @@ impl MotionReplay {
         self.was_episode = episode;
         // The session's delay is gone once the pointer has caught up, the hand pauses or a
         // stall comes.
-        self.leaving &= !bunched && gap.is_some_and(|gap| gap < STALL_GAP);
+        // Do not switch from the gentle exit to fast catch-up for a
+        // pair that could not prove another stall.
+        self.leaving &= (!bunched || (self.tuning.jitter_guard && self.bunched < need))
+            && gap.is_some_and(|gap| gap < STALL_GAP);
         if !(episode && bunched) {
             self.bunch = None;
         }
@@ -835,6 +932,207 @@ mod tests {
         }
         collect(replay, start + Duration::from_secs(60));
         released
+    }
+
+    #[test]
+    fn rests_off_selects_beta_four() {
+        assert_eq!(Tuning::for_rests(Some("off")), Tuning {
+            rest_guard: false, jitter_guard: false, ..Tuning::default()
+        });
+    }
+
+    #[test]
+    fn rests_round_one_preserves_pair_renewal() {
+        assert_eq!(Tuning::for_rests(Some("round1")), Tuning {
+            rest_guard: true, jitter_guard: false, ..Tuning::default()
+        });
+        assert_eq!(Tuning::for_rests(None), Tuning::default());
+        assert_eq!(Tuning::for_rests(Some("round1")), Tuning::default());
+        assert!(Tuning::for_rests(Some("round9")).jitter_guard);
+    }
+
+    fn active_replay(start: Instant) -> MotionReplay {
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED)).tuned(Tuning::for_rests(Some("round9")));
+        replay.stalls = EPISODE_STALLS;
+        replay.last_stall = Some(start);
+        replay.push(HostId::from_u128(7), motion(1), start);
+        replay
+    }
+
+    #[test]
+    fn ambiguous_pair_after_long_rest_keeps_gentle_exit() {
+        let start = Instant::now();
+        let mut replay = active_replay(start);
+        let mut times = (2_500_000..=2_910_000).step_by(10_000).collect::<Vec<_>>();
+        times.extend([2_930_000, 2_940_000, 2_950_000, 2_960_000, 2_960_500]);
+        let mut baseline = active_replay(start).tuned(Tuning::for_rests(Some("round1")));
+        run(&mut baseline, start, &times);
+        assert!(!baseline.leaving);
+        run(&mut replay, start, &times);
+        assert!(replay.leaving);
+    }
+
+    #[test]
+    fn split_backlog_does_not_disqualify_itself() {
+        let start = Instant::now();
+        let mut replay = active_replay(start);
+        // Test in the second half of calm, when an earlier mark would count.
+        let mut times = (10_000..=250_000).step_by(10_000).collect::<Vec<_>>();
+        times.extend([320_000, 322_000, 322_500]);
+        run(&mut replay, start, &times);
+        assert_eq!(replay.last_stall, Some(start + Duration::from_micros(322_500)));
+    }
+
+    #[test]
+    fn jitter_evidence_belongs_to_one_sender() {
+        let start = Instant::now();
+        let a = HostId::from_u128(7);
+        let b = HostId::from_u128(8);
+        let mut replay = active_replay(start);
+        replay.push(b, motion(2), start + Duration::from_micros(500));
+        assert!(replay.jitter_pairs.iter().all(Option::is_none));
+        for (i, host) in [a, a, b, b].into_iter().enumerate() {
+            replay.push(host, motion(i as u64 + 3), start + Duration::from_micros([3000, 3500, 6000, 6500][i]));
+        }
+        replay.forget_link(b);
+        assert!(replay.jitter_pairs.iter().flatten().copied().eq([(a, start + Duration::from_micros(3500))]));
+        for i in 10..20 {
+            let host = HostId::from_u128(i);
+            for offset in [0, 500] {
+                replay.push(host, motion(i as u64), start + Duration::from_micros(i as u64 * 3000 + offset));
+            }
+        }
+        assert_eq!(replay.jitter_pairs.iter().flatten().count(), 8);
+        assert!(!replay.jitter_pairs.iter().flatten().any(|&(host, _)| host == a));
+    }
+
+    #[test]
+    fn pause_baseline_has_both_guards_off() {
+        simulate_pauses(false, false, true, 30);
+    }
+
+    fn simulate_pauses(guard: bool, crossing: bool, already_active: bool, idle_age: u64) -> bool {
+        let tuning = Tuning::for_rests(if guard { None } else { Some("off") });
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED)).tuned(tuning);
+        if !guard { assert_eq!(replay.tuning, Tuning::for_rests(Some("off"))); }
+        let start = Instant::now();
+        let host = HostId::from_u128(1);
+        let mut seq = 0;
+        // One real 80 ms stall, then short strokes after rests. A retry
+        // bunches their first packets, despite the link being on time.
+        for stroke in 0..24 {
+            let at = start + Duration::from_millis(stroke * 300);
+            if stroke > 2 && !crossing {
+                replay.link_sample(host, at - Duration::from_millis(idle_age), 0);
+            }
+            let together = match stroke {
+                0 => 1,
+                1 => 24,
+                2 if already_active => 24,
+                2 => 1,
+                _ if crossing => 6,
+                _ if already_active => 2,
+                _ => 4,
+            };
+            for i in 0..30 {
+                let time = at + Duration::from_millis((i + 1_u64).saturating_sub(together) * 3);
+                while replay.pop_due(time).is_some() {}
+                seq += 1;
+                let epoch = if crossing { stroke + 1 } else { 1 };
+                replay.push(host, Motion { epoch, ..motion(seq) }, time);
+                if replay.was_episode && (!already_active || stroke >= 12) {
+                    return true;
+                }
+            }
+            replay.flush().for_each(drop);
+        }
+        false
+    }
+
+    #[test]
+    fn one_stall_then_pauses_do_not_start_a_session() {
+        assert!(simulate_pauses(false, false, false, 30));
+        assert!(!simulate_pauses(true, false, false, 30));
+        // At 100 ms a second real absence may already have occurred.
+        assert!(simulate_pauses(true, false, false, 100));
+    }
+
+    #[test]
+    fn crossings_do_not_start_a_session() {
+        assert!(simulate_pauses(false, true, false, 0));
+        assert!(!simulate_pauses(true, true, false, 0));
+    }
+
+    #[test]
+    fn pairs_after_rests_do_not_start_a_session_again() {
+        assert!(simulate_pauses(false, false, true, 30));
+        assert!(!simulate_pauses(true, false, true, 30));
+    }
+
+    #[test]
+    fn late_keepalive_does_not_shorten_a_real_absence() {
+        let start = Instant::now();
+        let host = HostId::from_u128(7);
+        for jitter in 12..=15 {
+            let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+            replay.link_sample(host, start, 0);
+            replay.push(host, motion(1), start + Duration::from_millis(10));
+            // The sample due at 110 ms arrived 12 to 15 ms late. The
+            // 60 ms absence ends with only four packets of a slow stroke.
+            replay.link_sample(host, start + Duration::from_millis(110 + jitter), jitter as i64 * 1000);
+            for seq in 2..=5 {
+                replay.push(host, motion(seq), start + Duration::from_millis(170));
+            }
+            assert_eq!(replay.stalls, 1);
+        }
+    }
+
+    #[test]
+    fn forgotten_links_allow_a_new_space_to_restart_its_epochs() {
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let host = HostId::from_u128(7);
+        let at = Instant::now();
+        replay.push(host, Motion { epoch: 100, ..motion(1) }, at);
+        replay.forget_link(host);
+        replay.push(host, motion(1), at + Duration::from_secs(1));
+        assert_eq!(replay.latest_epoch, Some(1));
+    }
+
+    fn active_session(start: Instant) -> MotionReplay {
+        let mut replay = MotionReplay::new(Some(DEFAULT_SPEED));
+        let mut arrivals = recurring_stalls(3);
+        arrivals.retain(|&us| us < 700_000);
+        run(&mut replay, start, &arrivals);
+        assert!(replay.was_episode);
+        replay.flush().for_each(drop);
+        replay
+    }
+
+    #[test]
+    fn alternating_senders_preserve_a_running_session() {
+        let start = Instant::now();
+        let mut replay = active_session(start);
+        for seq in 0..20 {
+            replay.push(HostId::from_u128(7 + u128::from(seq % 2)), motion(500 + seq),
+                start + Duration::from_millis(800 + seq * 3));
+            assert!(replay.was_episode);
+        }
+    }
+
+    #[test]
+    fn a_proven_session_survives_a_crossing_and_late_old_packet() {
+        let start = Instant::now();
+        let mut replay = active_session(start);
+        let at = start + Duration::from_millis(850);
+        let stalls = replay.stalls;
+        for (n, epoch) in [2, 1, 2].into_iter().enumerate() {
+            replay.push(HostId::from_u128(7), Motion { epoch, ..motion(n as u64 + 1) },
+                at + Duration::from_millis(n as u64 * 3));
+            assert!(replay.was_episode);
+            assert_eq!(replay.stalls, stalls);
+            assert_eq!(replay.latest_epoch, Some(2));
+        }
+        assert_eq!(replay.next_due(), Some(at + STEADY_DELAY));
     }
 
     #[test]

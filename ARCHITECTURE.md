@@ -123,8 +123,8 @@ owed any more. Behind it the focus session has one more check
 (`FocusSession::without_reverse_lunge`): the first report after this computer's own device took the cursor across a border may not go
 back towards that border by 120 units or more and further than the crossing move reached beyond it. A focus change in between ends the check.
 macOS also keeps the mouse apart from the cursor for a quarter second after a warp, which would hold a cursor that comes home in that
-time at its entry point: `ffi::clear_local_events_suppression` sets the process-wide interval to zero before every park warp and
-before a release (type-checked only).
+time at its entry point. `ffi::set_local_events_suppression` sets the process-wide interval to zero at a release and back to 0.25 s
+before every park (`macos::logic::Suppression`, switch `SEAM_MAC_SUPPRESSION`; type-checked only).
 For one second after such a release the tap also runs `standstill::StandstillRepair` (pure logic in `seam-platform/src/standstill.rs`,
 shared with the bench's simulated macOS): hand reports that keep one location while their deltas point into a display are a
 standing cursor. It associates mouse and cursor again and, if that does not help, sends `CapturedEvent::CarryMove` in place of
@@ -134,6 +134,8 @@ hands the result to `FocusSession::on_local_move_at`, so the border check sees t
 Every such release also gets one row in `cursor-return.tsv` in the config directory (`standstill::ReturnWatch` in the tap,
 `Capture::take_cursor_return_rows`, `seam-daemon/src/cursor_return_diagnostics.rs`; flushed by the safety loop and at shutdown):
 how many reports came, how many left the cursor standing and for how long, and what the repair did. Numbers and fixed words only.
+`input-gauges.tsv` beside it has one row per second in which something happened (`seam-daemon/src/input_gauges.rs`, its own thread): on a Mac what the tap saw while grabbed
+(`warp::TapGauges`, relaxed atomics only), on every computer the travel applied in one step at a grant or a return.
 With `SEAM_TRACE_FOCUS=1` the app writes the `seam_focus` trace to `focus-trace.log` there (`seam-daemon/src/focus_trace_file.rs`).
 On the way in, `MacInject` places the cursor with a posted event. A device report of the Mac right after it makes the injector read
 the cursor from the system; a reading within 30 ms that still shows the place from before the placement is not believed
@@ -341,6 +343,38 @@ received content from overtaking each other. The list is not part of `Snapshot`:
 shown, after the content-free event `clipboard-history`. The hotkey opens the list on the computer with the cursor, through a
 `Motion` note like those of "Stay here" (`cum_dx` 20 and 21).
 
+**Dragging files (experimental, off by default; only the half that needs no crossing).** `options.fileDrag` is not in the UI yet.
+Nothing notices a drag or starts one: the crossing code will call `Engine::file_drag_begin` on the computer that has the files and
+`Engine::file_drag_drop` on the other.
+- **Wire.** Four variants at the end of `Message` (indices 29 to 32, pinned in `seam-proto/tests/message_indices.rs`):
+  `FileDragStart` (input path, behind the grant), `FileDragOffer` (the list of names, in fragments), `FileDragPicture` (at most
+  48 KiB and 288 x 192) and `FileDragNote` (plain numbers). An older Seam would drop the link on any of them, so they go only to a
+  peer whose announcement is live: a `Motion` note with `cum_dx` 30 and the limit in MiB in the payload of a NaN in `cum_dy`
+  (`seam_core::file_drag`). With the option off no note is sent at all; a zero note is sent only to take back one sent on this
+  connection. What a peer announced is forgotten when the connection ends.
+- **The table** (`clipboard/file_drag.rs`, `FileDrags`) has its own lock and is never touched by a copy, an offer or a paste. A
+  drag is bound to one peer, one focus epoch and one random number; it is served once and ends on cancel, on disconnect, when the
+  cursor leaves without a drop, after 10 minutes without a drop, and 30 seconds after a drop if its bytes are still not under way.
+  At most four drags per peer each way. A `FileDragStart` counts only from the computer that sent the grant of the focus this
+  computer holds, within the hand-off window (`engine/file_drag.rs`); the sender's table sends it itself, through the connection
+  whose announcement it holds. The inject thread calls into the table, so its lock is held only for a few map operations: lists
+  are checked, fragments built and headers compared outside it, and nothing those calls do touches a disk on the calling thread.
+- **The transfer slot.** A bulk transfer whose number has the top bit set belongs to a drag: `accept_transfer`, `inbound_cancel` and
+  `on_inbound_finished` hand it to the table before any rule of the clipboard, and only while the option is on. The table takes it
+  only for an accepted drag of that peer that asked for its bytes, with exactly the announced list. Drags have a byte budget of
+  their own. The clipboard is never written.
+- **Receiving.** Up to 32 MiB is fetched when the drag is accepted, more only at the drop. The bytes are staged in
+  `Downloads/Seam/.seam-incoming-*` and moved in by `commit_staged_roots` (the same code a paste uses) only after the drop. Before
+  accepting, `DiskProbe` (`clipboard/disk_space.rs`) is asked for free space and for the FAT32 limit of 4 GiB per file.
+- **Limit.** `clipboard_max_file_mb`, the smaller of the two computers; refusals carry a reason (`DragReason`).
+- **Origin mark** (`seam-clipboard/src/origin.rs`, drags only): a received program gets `Zone.Identifier` with `ZoneId=3` on
+  Windows (run in tests) or `com.apple.quarantine` on macOS (type-checked only) when its staged file is created, before it has its
+  final name, and again under its final name (an identical file that already lay in the folder is reused, and gets the mark too).
+  What counts as a program is a list of extensions and bundle folders, judged as the system reads the name, also when the name is
+  nothing but the extension. A disk that keeps no marks does not fail the copy. No error of a drag names a file.
+- **`DragBackend`** (`seam-clipboard/src/drag.rs`): probe, reading paths, ending the source drag. `MockDrag` for tests; the native
+  backends answer "nothing" for now.
+
 ## Audio
 ```
 WASAPI loopback / Core Audio process tap / sink monitor (Linux) → 10 ms frames → Opus + FEC → UDP → jitter buffer → mixer → device FIFO → cpal output (Linux: sound server stream)
@@ -382,6 +416,11 @@ hotkeys live in `options.hotkeys` of `config.json` and are local. UI: `ui/hotkey
 six hours, installs only a strictly newer, signed version from allowlisted GitHub hosts, and stops the engine through the normal shutdown path before restarting.
 State reaches the UI as `snapshot.update`; commands are `check_update`, `install_update` and `set_update_channel`; `ui/update.js` renders it. Releases are built by
 `.github/workflows/release.yml` on a `v*` tag.
+
+**Save logs (0.8.6).** `app/src-tauri/src/diagnostics.rs`, used by `ui/diagnostics.js`. `save_diagnostics` (no arguments) copies the numeric logs named in one constant list into one file
+`Seam-logs/Seam-logs-<UTC>.txt` in Downloads and answers `{path, files, bytes}` with `path` relative to Downloads; `show_diagnostics_folder` opens that folder and never creates it. Both
+reject with a bare string: `busy`, `too-soon`, `nothing`, `no-folder`, `no-access`, `disk-full`, `too-many`, `failed`. Every field is checked against its column before it is copied; a new log
+or column must be added to that list and pass its tests.
 
 **A failed update (0.8.6).** On Windows `install_on_windows` (`updater.rs`) starts the installer itself. It writes the verified bytes
 to a temp folder and holds the file against replacement, then creates the installer as a **suspended** process with the plug-in's

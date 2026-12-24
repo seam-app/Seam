@@ -5,6 +5,7 @@
 
 pub mod cue;
 pub mod feel;
+pub mod file_drag;
 pub mod focus;
 pub mod layout;
 pub mod hotkeys;

@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod bridge;
+mod diagnostics;
 mod update_attempt;
 mod updater;
 
@@ -385,6 +386,8 @@ fn main() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            diagnostics::save_diagnostics,
+            diagnostics::show_diagnostics_folder,
             bridge::get_snapshot,
             bridge::create_space,
             bridge::join_space,

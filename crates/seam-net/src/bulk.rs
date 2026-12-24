@@ -1787,7 +1787,13 @@ async fn receive_accepted(
                 };
                 let actual_hash = *hasher.finalize().as_bytes();
                 if !ct_eq_32(&actual_hash, &trailer.blake3) {
-                    file_err = Some(format!("BLAKE3 mismatch for {}", entry.rel_path));
+                    // A transfer with the top bit of its number set (a file drag) never has a
+                    // file name in an error: errors are logged.
+                    file_err = Some(if transfer_id >> 63 == 1 {
+                        format!("BLAKE3 mismatch for entry {idx}")
+                    } else {
+                        format!("BLAKE3 mismatch for {}", entry.rel_path)
+                    });
                     break 'entries;
                 }
                 if let Err(e) = sink.finish_entry(idx, actual_hash) {

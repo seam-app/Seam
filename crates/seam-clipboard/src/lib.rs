@@ -5,10 +5,12 @@ mod promise;
 pub use promise::FilePromise;
 pub use seam_proto::PromisedEntry;
 
+pub mod drag;
 pub mod formats;
 pub mod history;
 pub mod marks;
 pub mod mock;
+pub mod origin;
 pub mod sanitize;
 pub mod x11_formats;
 
@@ -29,6 +31,7 @@ pub use formats::{
     decode_dropfiles_wide, dib_to_png, encode_dropfiles_wide, format_cf_html, parse_cf_html,
     png_to_dib, validate_png_bytes,
 };
+pub use drag::{native_drag_backend, DragBackend, DragProbe, MockDrag, NoDrag};
 pub use mock::MockClipboard;
 pub use sanitize::{
     commit_staged_dir_dedup, commit_staged_entry, commit_staged_file_dedup, default_downloads_dir,

@@ -369,7 +369,7 @@ impl ClipboardManager {
     }
 }
 
-fn valid_tree(entries: &[PromisedEntry], meta: &ClipboardMeta) -> bool {
+pub(super) fn valid_tree(entries: &[PromisedEntry], meta: &ClipboardMeta) -> bool {
     let mut seen = HashMap::new();
     let mut total = 0u64;
     let mut count = 0;

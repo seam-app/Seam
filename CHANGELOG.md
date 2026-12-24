@@ -10,6 +10,24 @@ notice in the app show, so it must be readable in fifteen seconds:
 - No Markdown beyond the bullets (no bold, code or links): the app shows this text as it is.
 - Everything else, with every number and caveat, goes under `### Details` in the same section.
 
+## 0.8.6-beta.5 (2026-12-24, protocol 8)
+- Better: on a Mac, takes back a change of beta.4 that may have disturbed the pointer while it moves on another computer.
+- Fixed: with three computers, a fast move back across a Mac with two screens could lose part of the way.
+- New: a Save logs button. Press it right after a glitch; it saves one file of numbers to Downloads and sends nothing anywhere.
+
+Still open: after a sharp move back to a Mac the pointer can stand still at the border until the finger stops.
+Tested by machine only, not yet on real computers. Please press Save logs if the pointer still glitches.
+Works with 0.8.0 and newer. Every computer should update to get all the fixes.
+
+### Details
+Only what is new since 0.8.6-beta.4. The full list for 0.8.6, with details, is further down.
+- On a Mac, macOS may hold the pointer still for a quarter of a second after Seam moves it. Beta.4 switched that off for good. Now it is off only when the pointer comes home; at all other times it works as before beta.4. In simulation the beta.4 setting parked the hidden pointer more often and could push the pointer back over the border; whether that is what was seen on real computers is not proven.
+- A fast move that crossed both screens of a Mac in one step lost its last part on the third computer. It is kept now (simulated). A move that arrives late is still shown in one step.
+- A short pause of the hand, or a move from one computer to another, is less often taken for a dropout of the network. Many pauses still are, above all with a Mac as the sender, and the pointer can then still run about 60 ms late for seconds. A stronger rule is built in but off, because it made some weak links slightly less even in simulation (SEAM_MOTION_RESTS=round9 on the computer being controlled).
+- Save logs (Settings, Diagnostics, and a button in the side bar) writes one text file to Downloads, Seam-logs: numbers, times and fixed words only, at most 16 MB. No names, addresses, screen positions, keys or clipboard. Nothing is sent. Seam keeps at most 20 such files and never deletes one.
+- A new small file, input-gauges.tsv, in the settings folder counts once a second how the pointer's reports arrive on a Mac and how far the pointer is moved in one step at a crossing. The connection log has six new columns about the send timer.
+- In a low window the list of computers scrolls instead of pushing the buttons out.
+
 ## 0.8.6-beta.4 (2026-12-23, protocol 8)
 - Better: an attempt to stop the pointer freezing at the border when it comes back to a Mac on a sharp move. Not proven yet.
 - Fixed: the pointer could bounce straight back over the border it had just crossed.

@@ -537,6 +537,19 @@ kbd{min-width:24px;height:22px;padding:0 6px;display:inline-grid;place-items:cen
 #ver-beta{color:var(--text-1);border-color:var(--border-hover)}
 #channel-note:empty{display:none}
 
+/* Settings → Diagnostics (diagnostics.js). The idle status row stays in the page, so that it is read out later. */
+#diag-status[data-k="idle"]{min-height:0;padding:0;border:0}
+#diag-status{padding-top:var(--s-3);padding-bottom:var(--s-3)}
+#diag-status .at{white-space:normal}
+#diag-status[data-k="saved"] .at{color:var(--text-1)}
+#diag-status .path{user-select:text}
+/* In a low window the lists scroll; the rows and the buttons under them keep their height. */
+.sidebar > :not(.sb-spacer),.peer{flex:none}
+.sidebar > #peers{flex:0 1 auto;min-height:0;overflow-y:auto}
+@media (max-height:560px){#xfers{max-height:88px}}
+#diag-quick{margin-bottom:var(--s-2)}
+#diag-quick:disabled{border-color:transparent}
+
 /* Hotkeys: a row's keys are a button; while it waits for new keys the row is outlined. */
 #hotkeys-group .list + .list{margin-top:var(--s-2)}
 .hk-set{min-width:96px;height:30px;padding:0 var(--s-2);display:inline-flex;align-items:center;justify-content:flex-end;gap:4px;border:1px solid transparent;border-radius:var(--r-md);background:transparent;transition:border-color var(--t-fast),background var(--t-fast)}

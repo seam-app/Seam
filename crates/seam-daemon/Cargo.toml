@@ -17,6 +17,7 @@ base64 = "0.23"
 blake3 = { version = "1", features = ["no_neon"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+time = "0.3"
 flume = "0.11"
 hostname = "0.4"
 seam-audio.workspace = true
@@ -36,7 +37,11 @@ zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 libloading = { version = "0.7", optional = true }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+
+[target.'cfg(unix)'.dependencies]
+# Free space and the kind of file system, asked before a dragged file is accepted.
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
@@ -47,6 +52,7 @@ security-framework = "3"
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
+tempfile = "3"
 # The fault link of the connection matrix binds its outgoing connections to a chosen loopback address.
 socket2 = "0.5"
 seam-net = { workspace = true, features = ["test-links"] }

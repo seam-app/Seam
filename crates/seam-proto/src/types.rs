@@ -606,7 +606,35 @@ pub enum Message {
     },
     /// Input-worker status and the last invalidated focus epoch.
     Availability { serial: u64, status: InputAvailability, fence: Option<u64> },
+
+    // --- dragging files between computers (0.8.6). An older computer cannot decode these four
+    // and ends the link, so they are sent only to a peer that announced the feature
+    // (`seam_core::file_drag::beacon`). See "Dragging files" in ARCHITECTURE.md. ---
+    /// A file drag crossed with the grant of `epoch`: from the computer that has the files, on
+    /// the input path, right behind that `FocusGrant`. Small on purpose: nothing waits for it.
+    FileDragStart {
+        drag_id: u64,
+        epoch: u64,
+        button: Button,
+        total_bytes: u64,
+        file_count: u32,
+    },
+    /// Fragments of the manifest of a drag, as for [`Message::ClipboardFileOffer`].
+    FileDragOffer {
+        drag_id: u64,
+        transfer_id: u64,
+        offset: u32,
+        last: bool,
+        entries: Vec<crate::PromisedEntry>,
+    },
+    /// Optional picture of what is dragged: PNG, at most [`MAX_FILE_DRAG_PICTURE_BYTES`].
+    FileDragPicture { drag_id: u64, png: Vec<u8> },
+    /// What happened to a drag, either way. Plain numbers, so a later value still decodes.
+    FileDragNote { drag_id: u64, kind: u8, detail: u8 },
 }
+
+/// Largest picture a [`Message::FileDragPicture`] may carry. A larger one is dropped unread.
+pub const MAX_FILE_DRAG_PICTURE_BYTES: usize = 48 * 1024;
 
 impl std::fmt::Debug for Message {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -801,6 +829,33 @@ impl std::fmt::Debug for Message {
                 .finish(),
             Self::Availability { serial, status, fence } => f.debug_tuple("Availability")
                 .field(serial).field(status).field(fence).finish(),
+            // Never the names of files or the picture: a `Message` may be logged.
+            Self::FileDragStart { drag_id, epoch, button, total_bytes, file_count } => f
+                .debug_struct("FileDragStart")
+                .field("drag_id", drag_id)
+                .field("epoch", epoch)
+                .field("button", button)
+                .field("total_bytes", total_bytes)
+                .field("file_count", file_count)
+                .finish(),
+            Self::FileDragOffer { drag_id, offset, last, entries, .. } => f
+                .debug_struct("FileDragOffer")
+                .field("drag_id", drag_id)
+                .field("offset", offset)
+                .field("last", last)
+                .field("entries", &entries.len())
+                .finish(),
+            Self::FileDragPicture { drag_id, png } => f
+                .debug_struct("FileDragPicture")
+                .field("drag_id", drag_id)
+                .field("len", &png.len())
+                .finish(),
+            Self::FileDragNote { drag_id, kind, detail } => f
+                .debug_struct("FileDragNote")
+                .field("drag_id", drag_id)
+                .field("kind", kind)
+                .field("detail", detail)
+                .finish(),
             Self::ClipboardFileRequest { seq, transfer_id } => f
                 .debug_tuple("ClipboardFileRequest")
                 .field(seq)

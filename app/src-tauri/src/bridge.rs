@@ -33,6 +33,22 @@ mod backend {
         clips: Mutex<Vec<Value>>,
     }
 
+    #[test]
+    fn page_cannot_change_file_drag() {
+        let bridge = Bridge::start().unwrap();
+        for stored in [false, true] {
+            bridge.state.lock().unwrap()["options"]["fileDrag"] = json!(stored);
+            bridge.state.lock().unwrap()["options"]["clipboardSync"] = json!(!stored);
+            let mut options = bridge.snapshot().unwrap()["options"].take();
+            options["fileDrag"] = json!(!stored);
+            options["clipboardSync"] = json!(stored);
+            bridge.options(options).unwrap();
+            let saved = bridge.snapshot().unwrap();
+            assert_eq!(saved["options"]["clipboardSync"], stored);
+            assert_eq!(saved["options"]["fileDrag"], stored);
+        }
+    }
+
     fn sample_clips() -> Vec<Value> {
         serde_json::from_str(include_str!("mock-clipboard.json")).expect("valid sample clips")
     }
@@ -530,6 +546,10 @@ mod backend {
                 }
                 // As in the engine: hotkeys change only through `set_hotkey`.
                 options["hotkeys"] = s["options"]["hotkeys"].clone();
+                options["fileDrag"] = json!(s["options"]["fileDrag"].as_bool().unwrap_or(false));
+                if let Some(fields) = options.as_object_mut() {
+                    fields.remove("file_drag");
+                }
                 s["options"] = options;
                 Ok(())
             })
@@ -626,6 +646,36 @@ mod backend {
     use seam_daemon::{Engine, EngineEvent, EventRecvError};
 
     pub struct Bridge(Engine);
+
+    #[test]
+    fn page_cannot_change_file_drag() {
+        let dir = std::env::temp_dir().join(format!("seam-options-{}", uuid::Uuid::new_v4()));
+        let (_, mut backend) = seam_daemon::mock::MockPlatform::new(Vec::new());
+        backend.clipboard_downloads_dir = Some(dir.join("downloads"));
+        let start = seam_daemon::EngineStartOptions {
+            enable_mdns: false,
+            host_name: Some("test".into()),
+            ..Default::default()
+        };
+        let bridge = Bridge(Engine::start_with_backend(dir.clone(), backend, start).unwrap());
+        let mut results = Vec::new();
+        for stored in [false, true] {
+            let mut opts = bridge.0.snapshot().options;
+            opts.file_drag = stored;
+            opts.clipboard_sync = !stored;
+            bridge.0.set_options(opts);
+            let mut page = bridge.0.snapshot().options;
+            page.file_drag = !stored;
+            page.clipboard_sync = stored;
+            bridge.options(serde_json::to_value(page).unwrap()).unwrap();
+            let saved = bridge.0.snapshot().options;
+            results.push((saved.file_drag, bridge.0.file_drags().is_on(), saved.clipboard_sync));
+        }
+        bridge.0.shutdown();
+        drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(results, [(false, false, false), (true, true, true)]);
+    }
 
     impl Bridge {
         pub fn start() -> Reply<Self> {
@@ -783,7 +833,8 @@ mod backend {
 
         pub fn options(&self, value: Value) -> Reply<()> {
             let opts = serde_json::from_value(value).map_err(|e| e.to_string())?;
-            self.0.set_options(opts);
+            // Preserve file_drag under the same lock that replaces the stored options.
+            self.0.set_page_options(opts);
             Ok(())
         }
 

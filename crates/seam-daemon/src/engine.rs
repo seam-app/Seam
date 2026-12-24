@@ -12,7 +12,7 @@ use anyhow::{anyhow, Context, Result};
 use seam_audio::AudioBackend;
 use seam_clipboard::ClipboardBackend;
 use seam_core::{
-    auto_layout, blocked_remainder, find_display_at_host_point, host_display_set_matches,
+    auto_layout, find_display_at_host_point, host_display_set_matches,
     host_relative_arrangement_matches, host_relative_positions, layout_precedes, migrate_v2_layout,
     next_wire_counter, snap_disconnected_hosts, space_options_precedes, sync_host_displays,
     validate_layout, wire_counter_valid, Edge, FocusAction, FocusSession, PendingLocalEvent,
@@ -63,6 +63,7 @@ mod availability;
 mod clipboard_history;
 mod focus_cue;
 mod feel;
+mod file_drag;
 mod jump_stay;
 mod motion_replay;
 mod shortcuts;
@@ -214,6 +215,8 @@ pub struct PlatformBackend {
     pub clipboard: Arc<dyn ClipboardBackend>,
     pub clipboard_downloads_dir: Option<PathBuf>,
     pub audio: Arc<dyn AudioBackend>,
+    /// What the hand is dragging on this computer. The native ones say "nothing" for now.
+    pub drag: Arc<dyn seam_clipboard::DragBackend>,
 }
 
 impl PlatformBackend {
@@ -237,6 +240,7 @@ impl PlatformBackend {
             clipboard: Arc::from(seam_clipboard::native_backend()),
             clipboard_downloads_dir: None,
             audio: seam_audio::native_backend(),
+            drag: Arc::from(seam_clipboard::native_drag_backend()),
         }
     }
 }
@@ -1044,6 +1048,7 @@ struct SharedEngine {
     audio: Arc<AudioManager>,
     link_log: crate::link_diagnostics::LinkLog,
     overlay_log: crate::overlay_diagnostics::OverlayLog,
+    input_gauges: crate::input_gauges::InputGauges,
     return_log: crate::cursor_return_diagnostics::ReturnLog,
     state: Mutex<EngineState>,
     hot: Mutex<HotState>,
@@ -1334,6 +1339,8 @@ impl Engine {
             events_tx.clone(),
         );
         clipboard.set_history(config.options.clipboard_history);
+        clipboard.file_drags().set_backend(backend.drag);
+        clipboard.set_file_drag(config.options.file_drag);
         let audio = AudioManager::with_diagnostics(
             local_id,
             backend.audio,
@@ -1369,6 +1376,7 @@ impl Engine {
             audio,
             link_log,
             overlay_log,
+            input_gauges: crate::input_gauges::InputGauges::new(persister.config_dir.clone()),
             return_log: crate::cursor_return_diagnostics::ReturnLog::new(persister.config_dir.clone()),
             state: Mutex::new(EngineState {
                 config,
@@ -2623,6 +2631,15 @@ impl Engine {
     /// Update runtime options, apply them immediately, replicate Space-wide options
     /// (`combine_devices`, `modifier_layout`), and schedule debounced persistence to `config.json`.
     pub fn set_options(&self, opts: Options) {
+        self.apply_options(opts, false);
+    }
+
+    /// The page cannot change the hidden drag setting, even through a stale snapshot.
+    pub fn set_page_options(&self, opts: Options) {
+        self.apply_options(opts, true);
+    }
+
+    fn apply_options(&self, opts: Options, preserve_file_drag: bool) {
         let shortcut_translation = opts.shortcut_translation;
         focus_cue::set_enabled(&self.shared, opts.focus_cue);
         self.shared.feel.set(opts.feel, self.shared.inject.as_ref());
@@ -2630,6 +2647,9 @@ impl Engine {
             .clipboard
             .set_options(opts.clipboard_sync, opts.clipboard_max_file_mb);
         self.shared.clipboard.set_history(opts.clipboard_history);
+        if !preserve_file_drag {
+            self.shared.clipboard.set_file_drag(opts.file_drag);
+        }
 
         let (restart_membership, save_snap) = {
             let mut state = self.shared.state.lock().expect("state lock");
@@ -2637,6 +2657,9 @@ impl Engine {
             // Hotkeys change only through `set_hotkey`, which checks them.
             let mut opts = opts;
             opts.hotkeys = prev.hotkeys.clone();
+            if preserve_file_drag {
+                opts.file_drag = prev.file_drag;
+            }
             state.config.options = opts.clone();
             if prev.corner_deadzone != opts.corner_deadzone
                 && !seam_core::layout::layout_is_reachable(&state.layout, opts.corner_deadzone)
@@ -3051,6 +3074,7 @@ impl Engine {
         self.shared.clipboard.shutdown();
         self.shared.link_log.shutdown();
         self.shared.overlay_log.shutdown();
+        self.shared.input_gauges.shutdown();
         self.shared.return_log.shutdown();
 
         // 4. Signal `seam-inject` to release all locally-held remote inputs and exit synchronously.
@@ -3446,6 +3470,9 @@ fn make_capture_sink(
                         now_ms,
                         |p| hot.peer_routes.contains_key(&p),
                     );
+                    if local_pos.is_some() && hot.session.entry_report_doubted() {
+                        shared.input_gauges.note_doubted();
+                    }
                     let r = if prev_focus.host == hot.session.local_host() {
                         "crossing_local"
                     } else {
@@ -3931,6 +3958,8 @@ fn run_inject_job(
             }
             // A new connection stamps its keepalives with a new clock.
             replay.forget_link(peer_id);
+            // Before `hot` is taken: the table of drags has a lock of its own.
+            file_drag::greet(shared, peer_id, &sender);
             let mut hot = shared.hot.lock().expect("hot lock");
             hot.session.forget_echo_peer(peer_id);
             hot.session.forget_stay_peer(peer_id);
@@ -3945,6 +3974,7 @@ fn run_inject_job(
             hot.session.forget_stay_peer(peer_id);
             hot.history_peers.remove(&peer_id);
             drop(hot);
+            file_drag::forget(shared, peer_id);
             let releases = receiver.on_peer_release_or_disconnect(peer_id);
             release_for_peer(shared, peer_id, releases, true);
         }
@@ -4094,8 +4124,13 @@ fn handle_remote_motion(
         shared.note_peer_platform(from, platform);
         return;
     }
+    #[cfg(test)]
+    shared.clipboard.file_drags().record(&Message::Motion(motion));
+    if file_drag::receive_note(shared, from, &motion) {
+        return;
+    }
     let now_ms = shared.monotonic_ms();
-    let (is_focus, focus_epoch, accepts_remote, echoed) = {
+    let (is_focus, focus_epoch, accepts_remote, echoed, at_grant) = {
         let mut hot = shared.hot.lock().expect("hot lock");
         if seam_core::is_handoff_echo_beacon(&motion) {
             hot.session.note_echo_peer(from);
@@ -4123,12 +4158,14 @@ fn handle_remote_motion(
                 && (hot.session.accepts_remote_input(from)
                     || hot.session.accepts_handoff_motion(from, now_ms)),
             echoed.map(|travel| (hot.session.local_host(), travel)),
+            hot.session.accepts_handoff_motion(from, now_ms)
+                && (hot.session.at_granted_entry() || hot.session.returns_own_travel(from, now_ms)),
         )
     };
     if let Some((local_host, (dx, dy))) = echoed {
         if is_focus {
             // This host's own travel, applied as if its device had made it here.
-            apply_injected_motion_and_check_crossing(shared, receiver, local_host, dx, dy);
+            apply_injected_motion_and_check_crossing(shared, receiver, local_host, dx, dy, true);
         } else {
             // The cursor has already moved on: the travel follows it.
             let effects = {
@@ -4152,7 +4189,7 @@ fn handle_remote_motion(
     if is_focus {
         if motion.epoch == focus_epoch {
             if let Some((dx, dy)) = receiver.apply_motion(from, motion, focus_epoch) {
-                apply_injected_motion_and_check_crossing(shared, receiver, from, dx, dy);
+                apply_injected_motion_and_check_crossing(shared, receiver, from, dx, dy, at_grant);
             }
         }
         return;
@@ -4179,6 +4216,7 @@ fn apply_injected_motion_and_check_crossing(
     from: HostId,
     dx: f64,
     dy: f64,
+    at_grant: bool,
 ) {
     if !can_inject_local(shared) {
         return;
@@ -4219,7 +4257,9 @@ fn apply_injected_motion_and_check_crossing(
                     // this move, and what the driver still sends for the old epoch.
                     receiver.begin_handoff(prev_focus.epoch, now_focus.epoch, now_ms);
                     let after = (outcome.display_id, outcome.x, outcome.y);
-                    let (rest_dx, rest_dy) = blocked_remainder(before, after, dx, dy, edge);
+                    let (rest_dx, rest_dy) = seam_core::focus::injected_remainder(
+                        &hot.local_displays, before, after, dx, dy, edge,
+                    );
                     let (rest_dx, rest_dy) = (speed.to_hand(rest_dx), speed.to_hand(rest_dy));
                     if trace_focus_enabled() {
                         // The move from another computer that took the cursor over a border.
@@ -4270,6 +4310,9 @@ fn apply_injected_motion_and_check_crossing(
         }
     };
 
+    if at_grant {
+        shared.input_gauges.note_travel_step(dx.hypot(dy), effects.is_some());
+    }
     if let Some(effects) = effects {
         effects.execute_on_inject_thread(shared);
     }
@@ -4281,9 +4324,16 @@ fn handle_inject_message(
     from: HostId,
     message: Message,
 ) {
+    #[cfg(test)]
+    if !matches!(message, Message::Motion(_)) {
+        shared.clipboard.file_drags().record(&message);
+    }
     match message {
         Message::Availability { serial, status, fence } => {
             availability::receive(shared, receiver, from, serial, status, fence);
+        }
+        Message::FileDragStart { drag_id, epoch, button, total_bytes, file_count } => {
+            file_drag::receive_start(shared, from, drag_id, epoch, button, total_bytes, file_count);
         }
         Message::FocusGrant {
             driver,
@@ -4821,7 +4871,7 @@ fn maybe_catch_up_motion(
     if let Some((dx, dy)) =
         receiver.catch_up_motion(from, epoch, motion_seq, cum_dx, cum_dy, focus_epoch)
     {
-        apply_injected_motion_and_check_crossing(shared, receiver, from, dx, dy);
+        apply_injected_motion_and_check_crossing(shared, receiver, from, dx, dy, false);
     }
 }
 
@@ -4935,7 +4985,11 @@ fn inject_pending_local(shared: &SharedEngine, event: PendingLocalEvent) {
 
 fn handle_net_event(shared: &Arc<SharedEngine>, event: NetEvent) {
     match event {
-        NetEvent::Message { from, message } => handle_remote_message(shared, from, message),
+        NetEvent::Message { from, message } => {
+            #[cfg(test)]
+            shared.clipboard.file_drags().record(&message);
+            handle_remote_message(shared, from, message)
+        }
         NetEvent::Datagram {
             from,
             lane,
@@ -5244,7 +5298,8 @@ fn handle_remote_message(shared: &Arc<SharedEngine>, from: HostId, message: Mess
         | Message::MouseButton { .. }
         | Message::Scroll { .. }
         | Message::Key { .. }
-        | Message::KeyRepeat { .. }) => {
+        | Message::KeyRepeat { .. }
+        | Message::FileDragStart { .. }) => {
             enqueue_inject(&shared.inject_tx, InjectJob::Message { from, message: msg });
         }
         Message::Displays { displays } => {
@@ -5478,7 +5533,10 @@ fn handle_remote_message(shared: &Arc<SharedEngine>, from: HostId, message: Mess
         | Message::ClipboardFileUnavailable { .. }
         | Message::ClipboardFileOffer { .. }
         | Message::ClipboardFileRequest { .. }
-        | Message::ClipboardCancel { .. }) => {
+        | Message::ClipboardCancel { .. }
+        | Message::FileDragOffer { .. }
+        | Message::FileDragPicture { .. }
+        | Message::FileDragNote { .. }) => {
             shared.clipboard.on_message(from, msg);
         }
         Message::LayoutApplyError {

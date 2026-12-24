@@ -19,4 +19,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+serde.workspace = true
+postcard.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "io-util"] }

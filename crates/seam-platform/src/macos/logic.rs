@@ -13,6 +13,72 @@ use seam_proto::{Button, DisplayInfo, MomentumPhase, PointerDevice, ScrollEvent,
 use crate::remainder::whole_steps;
 use crate::{BlockedEdge, CapturedEvent, DisplayPosition, MoveOutcome};
 
+pub(crate) fn report_gap_us(previous: Option<(u64, Instant)>, epoch: u64, at: Instant) -> u64 {
+    // A jump or bounce can start a new grab without any local motion in between.
+    previous
+        .filter(|(last_epoch, _)| *last_epoch == epoch)
+        .map_or(0, |(_, prev)| at.duration_since(prev).as_micros() as u64)
+}
+
+#[test]
+fn input_gauges_gap_stays_within_one_grab() {
+    let first = Instant::now();
+    let next = first + Duration::from_millis(40);
+    assert_eq!(report_gap_us(None, 1, first), 0);
+    assert_eq!(report_gap_us(Some((1, first)), 1, next), 40_000);
+    assert_eq!(report_gap_us(Some((1, first)), 3, next), 0);
+}
+
+/// Process-wide setting for warps, separate from the injector's event source.
+#[derive(Clone, Copy)]
+pub(crate) enum Suppression {
+    Return,
+    Always,
+    Off,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CursorAction {
+    Park,
+    Release,
+    Repair,
+}
+
+impl Suppression {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("always") => Self::Always,
+            Some("off") => Self::Off,
+            _ => Self::Return,
+        }
+    }
+
+    pub(crate) fn seconds(self, action: CursorAction) -> Option<f64> {
+        match (self, action) {
+            (Self::Off, _) => None,
+            // A previous release can have left this process at zero. Restore before
+            // every warp, including one made by drift, the watchdog or a system event.
+            (Self::Return, CursorAction::Park) => Some(0.25),
+            _ => Some(0.0),
+        }
+    }
+}
+
+#[test]
+fn input_gauges_suppression_is_restored_on_every_park() {
+    use CursorAction::*;
+    let cycle = |value| {
+        let mode = Suppression::parse(value);
+        [Park, Release, Repair, Park, Park].map(|action| mode.seconds(action))
+    };
+    let normal = [Some(0.25), Some(0.0), Some(0.0), Some(0.25), Some(0.25)];
+    assert_eq!(cycle(None), normal);
+    assert_eq!(cycle(Some("return")), normal);
+    assert_eq!(cycle(Some("unknown")), normal);
+    assert_eq!(cycle(Some("always")), [Some(0.0); 5]);
+    assert_eq!(cycle(Some("off")), [None; 5]);
+}
+
 // Device-dependent modifier flag bitmasks from `<IOKit/hidsystem/IOLLEvent.h>`.
 pub(crate) const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
 pub(crate) const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;

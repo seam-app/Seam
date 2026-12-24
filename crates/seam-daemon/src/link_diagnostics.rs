@@ -26,7 +26,7 @@ const LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Column names, in row order. `unix_s` is written by the logger thread; the rest mirror
 /// [`LinkSample::values`].
-pub(crate) const COLUMNS: [&str; 34] = [
+pub(crate) const COLUMNS: [&str; 40] = [
     "unix_s",
     "conn",
     "transport",
@@ -61,6 +61,12 @@ pub(crate) const COLUMNS: [&str; 34] = [
     "awdl_rhythm",
     "awdl_period_us",
     "awdl_session",
+    "udp_pace_late_us",
+    "udp_keepalive_late_us",
+    "udp_qos_result",
+    "udp_qos_class",
+    "udp_latency_policy",
+    "udp_pace_slice_us",
 ];
 
 /// One row. Counts and bytes are per second; `*_us` values are the peak of that second.
@@ -122,6 +128,12 @@ pub(crate) struct LinkSample {
     /// AWDL session recognised in this second: 0 = no, 1 = by this link's rhythm, the peer
     /// being a Mac, 2 = by this Mac's `awdl0` counter together with held-up seconds.
     pub awdl_session: u8,
+    pub udp_pace_late_us: u64,
+    pub udp_keepalive_late_us: u64,
+    pub udp_qos_result: i32,
+    pub udp_qos_class: u64,
+    pub udp_latency_policy: u64,
+    pub udp_pace_slice_us: u64,
 }
 
 impl LinkSample {
@@ -160,6 +172,12 @@ impl LinkSample {
             self.awdl_rhythm.into(),
             self.awdl_period_us.into(),
             self.awdl_session.into(),
+            self.udp_pace_late_us.into(),
+            self.udp_keepalive_late_us.into(),
+            self.udp_qos_result.into(),
+            self.udp_qos_class.into(),
+            self.udp_latency_policy.into(),
+            self.udp_pace_slice_us.into(),
         ]
     }
 }
@@ -328,6 +346,12 @@ impl LinkSampler {
                 awdl_rhythm: link_awdl.contrast_pct.into(),
                 awdl_period_us: link_awdl.period_us.into(),
                 awdl_session: link_awdl.session,
+                udp_pace_late_us: telemetry.udp_pace_late_us,
+                udp_keepalive_late_us: telemetry.udp_keepalive_late_us,
+                udp_qos_result: telemetry.udp_qos_result,
+                udp_qos_class: telemetry.udp_qos_class,
+                udp_latency_policy: telemetry.udp_latency_policy,
+                udp_pace_slice_us: telemetry.udp_pace_slice_us,
             });
             self.prev.insert(
                 p.conn_id,
@@ -585,6 +609,12 @@ mod tests {
         };
         let telemetry = LinkTelemetry {
             udp_tx_late_max_us: 10_500,
+            udp_pace_late_us: 2200,
+            udp_keepalive_late_us: 10500,
+            udp_qos_result: -1,
+            udp_qos_class: 33,
+            udp_latency_policy: 4,
+            udp_pace_slice_us: 200,
             udp_rx_busy_max_us: 35,
             peers: vec![first],
         };
@@ -617,6 +647,12 @@ mod tests {
                 udp_loss_pkts: 1,
                 tx_drops: 2,
                 udp_tx_late_us: 10_500,
+                udp_pace_late_us: 2200,
+                udp_keepalive_late_us: 10500,
+                udp_qos_result: -1,
+                udp_qos_class: 33,
+                udp_latency_policy: 4,
+                udp_pace_slice_us: 200,
                 udp_rx_busy_us: 35,
                 net_wake_late_us: 400,
                 ctl_wake_late_us: 120,

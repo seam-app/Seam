@@ -11,6 +11,7 @@
 <script src="hotkeys.js" defer></script>
 <script src="audio.js" defer></script>
 <script src="update.js" defer></script>
+<script src="diagnostics.js" defer></script>
 <script src="shortcuts.js" defer></script>
 <script src="clipboard.js" defer></script>
 <script src="feel.js" defer></script>
@@ -109,6 +110,10 @@
         <span id="code"></span>
         <button class="icon-btn copy" aria-label="Copy join code"></button>
       </div>
+      <button class="btn btn-ghost leave" id="diag-quick" type="button">
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M7 2v6.5M4 5.8l3 3 3-3M2.5 9.5v2.5h9V9.5"/></svg>
+        Save logs
+      </button>
       <button class="btn btn-ghost leave" id="leave">
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M5.5 2.5h-3v9h3M9 4.5L11.5 7 9 9.5M11.5 7H5"/></svg>
         Leave space
@@ -253,6 +258,21 @@
             <div class="row"><span class="lbl">Connection tips</span><button class="switch" role="switch" aria-checked="true" aria-label="Connection tips" data-option="connectionTips"></button></div>
           </div>
           <p class="note">Closing the window keeps Seam running in the <span class="k-win">tray</span><span class="k-mac">menu bar</span>.</p>
+        </div>
+
+        <div class="group" id="diag-group" tabindex="-1" role="group" aria-labelledby="diag-title">
+          <h2 id="diag-title">Diagnostics</h2>
+          <div class="list">
+            <div class="row">
+              <span class="lbl">Did the cursor glitch?<small>Press right after the cursor freezes or jumps</small></span>
+              <button class="btn btn-secondary" id="diag-save" type="button" aria-describedby="diag-note">Save logs</button>
+            </div>
+            <div class="row astat" id="diag-status" role="status" aria-live="polite" data-k="idle">
+              <span class="at" id="diag-text"></span>
+              <button class="btn btn-secondary" id="diag-show" type="button" hidden>Show in folder</button>
+            </div>
+          </div>
+          <p class="note" id="diag-note">Saves one file in Downloads / Seam-logs. Numbers and times only, stays on this computer.</p>
         </div>
 
         <div class="group" id="version-group">

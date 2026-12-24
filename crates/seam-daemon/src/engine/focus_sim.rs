@@ -215,9 +215,13 @@ impl Sim {
                 gx += d.width as i32;
             }
         }
+        self.place_on(&placements);
+    }
+
+    fn place_on(&self, placements: &[seam_proto::Placement]) {
         for node in &self.nodes {
             let mut state = node.shared().state.lock().unwrap();
-            state.layout.placements.clone_from(&placements);
+            placements.clone_into(&mut state.layout.placements);
             state.layout.version += 1;
             let mut hot = node.hot();
             hot.set_space(&state);
@@ -871,3 +875,5 @@ fn a_new_connection_hears_the_monitors_of_now() {
         .collect();
     assert_eq!(said.last(), Some(&screen(0, 1)));
 }
+
+mod border_hand;

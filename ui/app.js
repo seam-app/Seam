@@ -854,7 +854,7 @@ document.addEventListener('keydown',e => {
 });
 new ResizeObserver(() => { if (!drag && snapshot) { refit(); renderCanvas(); } }).observe(canvas);
 async function start() {
-  wireArrange(); wireAudio(); wireUpdate();
+  wireArrange(); wireAudio(); wireUpdate(); wireDiagnostics();
   const {event, window:desktop} = window.__TAURI__;
   const shell = desktop.getCurrentWindow();
   const actions = [() => shell.minimize(), () => shell.toggleMaximize(), () => shell.close()];
