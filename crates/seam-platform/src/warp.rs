@@ -15,7 +15,88 @@
 //! Pure logic with no OS calls, so the macOS backend and the simulated operating system of the
 //! crossing bench in `seam-daemon` run the same code.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
+
+/// The diagnostic writer establishes the clock. A capture callback never
+/// initializes it, takes a lock or samples a settings file.
+static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static GAPS: CaptureGaps = CaptureGaps {
+    active: AtomicU64::new(0),
+    reported: AtomicU64::new(0),
+    last: AtomicU64::new(0),
+    longest: AtomicU64::new(0),
+    long: AtomicU64::new(0),
+    reports: AtomicU64::new(0),
+};
+
+#[derive(Default)]
+struct CaptureGaps {
+    active: AtomicU64,
+    reported: AtomicU64,
+    last: AtomicU64,
+    longest: AtomicU64,
+    long: AtomicU64,
+    reports: AtomicU64,
+}
+
+impl CaptureGaps {
+    #[cfg(any(test, windows, target_os = "macos"))]
+    fn begin(&self, generation: u64) {
+        self.reported.store(0, Relaxed);
+        self.active.store(generation, Ordering::Release);
+    }
+
+    #[cfg(any(test, windows, target_os = "macos"))]
+    fn observe_for(&self, generation: u64, now: u64) {
+        if generation == 0 || self.active.load(Ordering::Acquire) != generation {
+            return;
+        }
+        // One callback thread owns the timestamp. If release races the write below,
+        // the old tag cannot open a gap on a released or newly grabbed cursor.
+        let last = self.last.swap(now, Relaxed);
+        let previous = self.reported.swap(generation, Ordering::Release);
+        self.reports.fetch_add(1, Relaxed);
+        if previous == generation {
+            let gap = now.saturating_sub(last);
+            self.longest.fetch_max(gap + 1, Relaxed);
+            if gap > 250_000 { self.long.fetch_add(1, Relaxed); }
+        }
+    }
+
+    #[cfg(any(test, windows, target_os = "macos"))]
+    fn reset(&self) { self.active.store(0, Ordering::Release); }
+
+    fn take(&self, now: u64) -> [i64; 4] {
+        let generation = self.reported.load(Ordering::Acquire);
+        let last = self.last.load(Relaxed);
+        let live = generation != 0 && self.active.load(Ordering::Acquire) == generation;
+        [
+            self.longest.swap(0, Relaxed) as i64 - 1,
+            self.long.swap(0, Relaxed) as i64,
+            if live { now.saturating_sub(last) as i64 } else { -1 },
+            self.reports.swap(0, Relaxed) as i64,
+        ]
+    }
+}
+
+pub fn start_gap_clock() { CLOCK.get_or_init(std::time::Instant::now); }
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn begin_gap(generation: u64) { GAPS.begin(generation); }
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn end_gap() { GAPS.reset(); }
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn grabbed_move(generation: u64, at: std::time::Instant) {
+    if let Some(base) = CLOCK.get() {
+        GAPS.observe_for(generation, at.saturating_duration_since(*base).as_micros() as u64 + 1);
+    }
+}
+
+pub fn take_capture_gaps() -> [i64; 4] {
+    GAPS.take(CLOCK.get().map_or(0, |base| base.elapsed().as_micros() as u64 + 1))
+}
 
 /// One system cursor and tap per process. Only the diagnostics thread drains these counters.
 /// Each update belongs to exactly one sample, even if the drain races a callback.
@@ -513,4 +594,61 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn gauge_released_generation_cannot_reopen_or_extend_a_capture_gap() {
+    let gaps = CaptureGaps::default();
+    gaps.begin(1);
+    gaps.observe_for(1, 100);
+    assert_eq!(gaps.take(150), [-1, 0, 50, 1]);
+    gaps.reset();
+    gaps.observe_for(1, 200);
+    assert_eq!(gaps.take(3_000_000), [-1, 0, -1, 0]);
+    gaps.begin(3);
+    gaps.observe_for(1, 3_000_001);
+    gaps.observe_for(3, 3_100_000);
+    gaps.observe_for(1, 3_500_000);
+    assert_eq!(gaps.take(4_000_000), [-1, 0, 900_000, 1]);
+}
+
+#[test]
+fn gauge_open_and_completed_gaps_preserve_rest_and_reset_on_release() {
+    let gaps = CaptureGaps::default();
+    assert_eq!(gaps.take(1), [-1, 0, -1, 0]);
+    gaps.begin(1);
+    gaps.observe_for(1, 1);
+    for (ms, count) in [(249, 0), (250, 0), (251, 1)] {
+        let t = gaps.last.load(Relaxed) + ms * 1000;
+        gaps.observe_for(1, t);
+        assert_eq!(gaps.take(t + 2_000_000), [(ms * 1000) as i64, count, 2_000_000, if ms == 249 {2} else {1}]);
+    }
+    gaps.reset();
+    assert_eq!(gaps.take(9_000_000), [-1, 0, -1, 0]);
+}
+
+#[test]
+#[ignore = "manual observer cost, no capture hooks"]
+fn cost_of_motion_gauges() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    let gaps = CaptureGaps::default();
+    gaps.begin(1);
+    let base = Instant::now();
+    let run = |on: bool| {
+        let begin = Instant::now();
+        for _ in 0..100_000 {
+            let now = black_box(Instant::now());
+            if on {
+                gaps.observe_for(1, now.saturating_duration_since(base).as_micros() as u64 + 1);
+            }
+        }
+        begin.elapsed().as_nanos() as i64 / 100_000
+    };
+    let _ = run(true);
+    let pairs: Vec<_> = (0..9).map(|i| {
+        if i % 2 == 0 { let off = run(false); run(true) - off }
+        else { let on = run(true); on - run(false) }
+    }).collect();
+    println!("capture extra ns/report {pairs:?}, bytes {}", size_of::<CaptureGaps>());
 }

@@ -42,6 +42,7 @@ use zeroize::Zeroize;
 #[cfg(feature = "input-bench")]
 use crate::input_trace::{self, Stage};
 use crate::datagram::{DatagramHandler, DatagramLane, MAX_DATAGRAM_PAYLOAD};
+use crate::gauges::{Outbound, Reject};
 use crate::membership::IpBackoffTracker;
 use crate::multipath::{self, MultipathConfig, PathSet, ReliableRx, ReliableTx};
 use crate::priority::UdpThreadPriority;
@@ -580,15 +581,27 @@ pub(crate) fn decrypt_input_datagram(
     datagram: &[u8],
     multipath: bool,
 ) -> Option<(u64, InputDatagram)> {
+    open_input(cipher, replay, datagram, multipath).ok()
+}
+
+fn open_input(
+    cipher: &ChaCha20Poly1305,
+    replay: &mut ReplayWindow,
+    datagram: &[u8],
+    multipath: bool,
+) -> Result<(u64, InputDatagram), Reject> {
     let max_plaintext = if multipath { MAX_MULTIPATH_PLAINTEXT } else { MAX_INPUT_PLAINTEXT };
     let max_input_wire = UDP_HEADER_LEN + max_plaintext + UDP_TAG_LEN;
     if datagram.len() < UDP_HEADER_LEN + 1 + UDP_TAG_LEN || datagram.len() > max_input_wire {
-        return None;
+        return Err(Reject::Format);
     }
 
-    let (_sid, lane_byte, seq) = decode_header(datagram)?;
-    if lane_byte != WIRE_LANE_INPUT || !replay.check(seq) {
-        return None;
+    let (_sid, lane_byte, seq) = decode_header(datagram).ok_or(Reject::Format)?;
+    if lane_byte != WIRE_LANE_INPUT {
+        return Err(Reject::Format);
+    }
+    if !replay.check(seq) {
+        return Err(Reject::Replay);
     }
 
     let pt_len = datagram.len() - UDP_HEADER_LEN - UDP_TAG_LEN;
@@ -600,13 +613,17 @@ pub(crate) fn decrypt_input_datagram(
 
     cipher
         .decrypt_in_place_detached(&nonce, aad, &mut pt_buf[..pt_len], tag)
-        .ok()?;
+        .map_err(|_| Reject::Auth)?;
 
     // Authenticate first, advance replay window only after tag verification succeeds!
     if !replay.accept(seq) {
-        return None;
+        return Err(Reject::Replay);
     }
+    parse_input(seq, &pt_buf[..pt_len], multipath).ok_or(Reject::Format)
+}
 
+fn parse_input(seq: u64, pt_buf: &[u8], multipath: bool) -> Option<(u64, InputDatagram)> {
+    let pt_len = pt_buf.len();
     let packet = match pt_buf[0] {
         KIND_MOTION_COMPACT if pt_len == 17 => {
             let cum_dx = f64::from(f32::from_le_bytes(pt_buf[9..13].try_into().ok()?));
@@ -870,6 +887,7 @@ pub struct UdpPeerTx {
     pub peer_id: HostId,
     pub conn_id: u64,
     target_addr: RwLock<Option<SocketAddr>>,
+    announced_port: Option<u16>,
     tx_session_id: u32,
     tx_cipher: ChaCha20Poly1305,
     tx_seq: AtomicU64,
@@ -975,7 +993,7 @@ impl UdpPeerTx {
         let mut buf = [0u8; MAX_UDP_PACKET];
         let len =
             encrypt_path_packet(&self.tx_cipher, self.tx_session_id, seq, kind, token, &mut buf);
-        if socket.send_to(&buf[..len], addr).is_ok() {
+        if self.metrics.gauges.sent(Outbound::Probe, socket.send_to(&buf[..len], addr)) {
             self.record_path_tx(len);
         }
     }
@@ -1008,13 +1026,13 @@ impl UdpPeerTx {
         else {
             return;
         };
-        if socket.send_to(&buf[..len], addr).is_ok() {
+        if note_payload_send(&self.metrics.gauges, kind, socket.send_to(&buf[..len], addr)) {
             self.record_tx(len, Instant::now());
         } else {
             self.metrics.record_tx_drop();
         }
         for extra in also {
-            if socket.send_to(&buf[..len], *extra).is_ok() {
+            if note_payload_send(&self.metrics.gauges, kind, socket.send_to(&buf[..len], *extra)) {
                 self.record_path_tx(len);
             }
         }
@@ -1180,6 +1198,7 @@ impl UdpPeerTx {
         let was_seen = self.peer_udp_rx_seen.swap(seen, Ordering::AcqRel);
         if seen || was_seen {
             self.udp_fallback.store(!seen, Ordering::Release);
+            self.observe_transport();
         }
     }
 
@@ -1191,6 +1210,18 @@ impl UdpPeerTx {
     #[inline]
     pub fn set_fallback_active(&self, fallback: bool) {
         self.udp_fallback.store(fallback, Ordering::Release);
+        self.observe_transport();
+    }
+
+    fn observe_transport(&self) {
+        // Timestamp before reading so a paused heartbeat cannot supersede a later fallback stamp.
+        let at = Instant::now();
+        let state = if self.is_udp_active() { 1 } else if self.is_fallback_active() { 2 } else { 0 };
+        #[cfg(test)]
+        if let Some(hook) = tests::AFTER_TRANSPORT_READ.take() {
+            hook(self);
+        }
+        self.metrics.gauges.transport(state, at);
     }
 
     /// Returns `true` when the peer has confirmed receiving our UDP datagrams and TCP fallback
@@ -1243,7 +1274,12 @@ impl UdpPeerTx {
         };
         let mut buf = [0u8; MAX_UDP_PACKET];
         let len = encrypt_udp_packet(&self.tx_cipher, self.tx_session_id, seq, pkt, &mut buf);
-        if socket.send_to(&buf[..len], addr).is_ok() {
+        let kind = match pkt {
+            UdpPacket::Keepalive { .. } => Outbound::Keepalive,
+            UdpPacket::Motion(_) => Outbound::Motion,
+            _ => Outbound::Probe,
+        };
+        if self.metrics.gauges.sent(kind, socket.send_to(&buf[..len], addr)) {
             self.record_tx(len, Instant::now());
         } else {
             self.metrics.record_tx_drop();
@@ -1404,9 +1440,13 @@ fn peer_pair(
         .checked_sub(Duration::from_secs(10))
         .unwrap_or_else(Instant::now);
 
+    if target_addr.is_some() {
+        metrics.gauges.port_changed(false);
+    }
     let peer_tx = Arc::new(UdpPeerTx {
         peer_id,
         conn_id,
+        announced_port: target_addr.map(|a| a.port()),
         target_addr: RwLock::new(target_addr),
         tx_session_id: keys.tx_session_id,
         tx_cipher,
@@ -1472,7 +1512,7 @@ fn peer_pair(
 }
 
 /// Tests: the two halves of a session that belongs to no socket.
-#[cfg(feature = "test-links")]
+#[cfg(any(test, feature = "test-links"))]
 pub(crate) fn unconnected_pair(
     peer_id: HostId,
     conn_id: u64,
@@ -1640,11 +1680,15 @@ pub struct UdpChannel {
     multipath: bool,
     tx_wakes: Arc<TxWakes>,
     rx_busy_max_us: Arc<AtomicU64>,
+    unassigned: Arc<AtomicU64>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     tx_thread: Mutex<Option<JoinHandle<()>>>,
     rx_thread: Mutex<Option<JoinHandle<()>>>,
 }
+
+type TimedMotion = Arc<dyn Fn(HostId, Motion, Option<crate::gauges::Receipt>) + Send + Sync>;
+pub(crate) type TimedReliable = Arc<dyn Fn(HostId, seam_proto::Message, Option<crate::gauges::Receipt>) + Send + Sync>;
 
 impl UdpChannel {
     pub fn start(
@@ -1654,6 +1698,21 @@ impl UdpChannel {
         fault: UdpFaultConfig,
         on_motion: UdpMotionCallback,
         on_reliable: Option<UdpReliableCallback>,
+        default_datagram_handler: Option<DatagramHandler>,
+    ) -> Result<Self, NetError> {
+        Self::start_timed(tcp_local_addr, bind_addr, keepalive_interval, fault,
+            Arc::new(move |from, m, _| on_motion(from, m)),
+            on_reliable.map(|cb| Arc::new(move |from, m, _| cb(from, m)) as TimedReliable),
+            default_datagram_handler)
+    }
+
+    pub(crate) fn start_timed(
+        tcp_local_addr: SocketAddr,
+        bind_addr: Option<SocketAddr>,
+        keepalive_interval: Duration,
+        fault: UdpFaultConfig,
+        on_motion: TimedMotion,
+        on_reliable: Option<TimedReliable>,
         default_datagram_handler: Option<DatagramHandler>,
     ) -> Result<Self, NetError> {
         let rx_socket = bind_udp_socket(tcp_local_addr, bind_addr)?;
@@ -1734,6 +1793,8 @@ impl UdpChannel {
         let keepalive_handler: Arc<RwLock<Option<UdpKeepaliveCallback>>> = Arc::default();
         let rx_keepalive_handler = Arc::clone(&keepalive_handler);
         let rx_busy_c = Arc::clone(&rx_busy_max_us);
+        let unassigned = Arc::new(AtomicU64::new(0));
+        let unassigned_c = Arc::clone(&unassigned);
         let rx_thread = std::thread::Builder::new()
             .name("seam-udp-rx".into())
             .spawn(move || {
@@ -1746,6 +1807,7 @@ impl UdpChannel {
                     on_motion,
                     rx_dg_handler,
                     rx_busy_c,
+                    unassigned_c,
                     multipath,
                     on_reliable,
                     rx_keepalive_handler,
@@ -1765,6 +1827,7 @@ impl UdpChannel {
             multipath,
             tx_wakes,
             rx_busy_max_us,
+            unassigned,
             wake,
             shutdown,
             tx_thread: Mutex::new(Some(tx_thread)),
@@ -1797,6 +1860,10 @@ impl UdpChannel {
             udp_rx_busy_max_us: self.rx_busy_max_us.swap(0, Ordering::Relaxed),
             ..self.tx_wakes.drain()
         }
+    }
+
+    pub(crate) fn take_unassigned(&self) -> i64 {
+        self.unassigned.swap(0, Ordering::Relaxed) as i64
     }
 
     pub fn take_loop_peaks_us(&self) -> (u64, u64) {
@@ -2119,7 +2186,9 @@ fn udp_tx_loop(
                                         }
                                         last_reorder_push = None;
                                     }
-                                } else if socket.send_to(&buf[..len], addr).is_ok() {
+                                } else if peer.metrics.gauges.sent(
+                                    Outbound::Motion, socket.send_to(&buf[..len], addr),
+                                ) {
                                     peer.record_tx(len, now);
                                 } else {
                                     peer.metrics.record_tx_drop();
@@ -2127,7 +2196,7 @@ fn udp_tx_loop(
                                 // Multipath: the same datagram to every further live path.
                                 // The receiver's replay window keeps whichever comes first.
                                 for extra in &live_paths {
-                                    if socket.send_to(&buf[..len], *extra).is_ok() {
+                                    if peer.metrics.gauges.sent(Outbound::Motion, socket.send_to(&buf[..len], *extra)) {
                                         peer.record_path_tx(len);
                                     }
                                 }
@@ -2276,6 +2345,17 @@ fn record_wake_late(peak_us: &AtomicU64, before: Instant, requested: Duration) {
     peak_us.fetch_max(late.as_micros() as u64, Ordering::Relaxed);
 }
 
+fn note_payload_send(g: &crate::gauges::Gauges, kind: u8, result: io::Result<usize>) -> bool {
+    // Reliable copies can reveal the number of key events, including via errors.
+    if kind == KIND_RELIABLE { result.is_ok() } else { g.sent(Outbound::Auxiliary, result) }
+}
+
+fn note_input_accept(g: &crate::gauges::Gauges, packet: &InputDatagram, at: Instant) {
+    if !matches!(packet, InputDatagram::Reliable(_)) {
+        g.accepted(at);
+    }
+}
+
 fn is_transient_udp_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -2309,11 +2389,12 @@ fn udp_rx_loop(
     rx_table: Arc<RwLock<HashMap<u32, Arc<UdpPeerRx>>>>,
     shutdown: Arc<AtomicBool>,
     block_udp: bool,
-    on_motion: UdpMotionCallback,
+    on_motion: TimedMotion,
     datagram_handler: Arc<RwLock<Option<DatagramHandler>>>,
     rx_busy_max_us: Arc<AtomicU64>,
+    unassigned: Arc<AtomicU64>,
     multipath: bool,
-    on_reliable: Option<UdpReliableCallback>,
+    on_reliable: Option<TimedReliable>,
     keepalive_handler: Arc<RwLock<Option<UdpKeepaliveCallback>>>,
 ) {
     let local_addr = socket.local_addr().ok();
@@ -2346,10 +2427,12 @@ fn udp_rx_loop(
         }
         let received_at = Instant::now();
         if !(UDP_HEADER_LEN + 1 + UDP_TAG_LEN..=MAX_UDP_PACKET).contains(&len) {
+            unassigned.fetch_add(1, Ordering::Relaxed);
             continue;
         }
 
         let Some((session_id, lane_byte, _hdr_seq)) = decode_header(&buf[..len]) else {
+            unassigned.fetch_add(1, Ordering::Relaxed);
             continue;
         };
         let peer_rx = {
@@ -2357,6 +2440,7 @@ fn udp_rx_loop(
             tbl.get(&session_id).cloned()
         };
         let Some(peer_rx) = peer_rx else {
+            unassigned.fetch_add(1, Ordering::Relaxed);
             continue;
         };
         // Multipath: the peer's datagrams may also come from its other addresses. They are
@@ -2369,6 +2453,9 @@ fn udp_rx_loop(
                 peer_rx.tx_peer.paths.lock().unwrap_or_else(|e| e.into_inner()).is_peer_capable()
             })
         {
+            if lane_byte == WIRE_LANE_INPUT {
+                peer_rx.metrics.gauges.rejected(Reject::Source);
+            }
             continue;
         }
 
@@ -2376,17 +2463,26 @@ fn udp_rx_loop(
             let decrypted = {
                 let mut replay = peer_rx.replay.lock().unwrap_or_else(|e| e.into_inner());
                 let res =
-                    decrypt_input_datagram(&peer_rx.rx_cipher, &mut replay, &buf[..len], multipath);
-                if res.is_some() {
+                    open_input(&peer_rx.rx_cipher, &mut replay, &buf[..len], multipath);
+                if res.is_ok() {
                     peer_rx
                         .input_lost_total
                         .store(replay.lost_packets(), Ordering::Relaxed);
                 }
                 res
             };
-            let Some((seq, datagram)) = decrypted else {
-                continue;
+            let (seq, datagram) = match decrypted {
+                Ok(packet) => packet,
+                Err(reason) => {
+                    // A duplicate is rejected before authentication, so its kind is
+                    // unknown. Counting these on multipath can count key copies.
+                    if !multipath || !matches!(reason, Reject::Replay) {
+                        peer_rx.metrics.gauges.rejected(reason);
+                    }
+                    continue;
+                }
             };
+            note_input_accept(&peer_rx.metrics.gauges, &datagram, received_at);
             // Multipath: a datagram that came over a further path delivers what it carries and
             // nothing else. Whether the link is alive, and where to send, stay tied to the
             // first path, as without multipath.
@@ -2430,6 +2526,9 @@ fn udp_rx_loop(
                     .unwrap_or_else(|e| e.into_inner());
                 if *target != Some(src_addr) {
                     *target = Some(src_addr);
+                    if let Some(port) = peer_rx.tx_peer.announced_port {
+                        peer_rx.metrics.gauges.port_changed(port != src_addr.port());
+                    }
                 }
             }
 
@@ -2494,7 +2593,10 @@ fn udp_rx_loop(
                                 .reliable_rx
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .take_datagram(&payload, |msg| on_reliable(peer_rx.peer_id, msg));
+                                .take_datagram(&payload, |msg| {
+                                    let receipt = peer_rx.metrics.gauges.for_message(received_at, &msg);
+                                    on_reliable(peer_rx.peer_id, msg, receipt)
+                                });
                         }
                     }
                     continue;
@@ -2511,7 +2613,12 @@ fn udp_rx_loop(
                     }
                     let alive_guard = peer_rx.alive.lock().unwrap_or_else(|e| e.into_inner());
                     if *alive_guard {
-                        on_motion(peer_rx.peer_id, motion);
+                        if motion.seq != 0 && motion.epoch != 0 {
+                            peer_rx.metrics.gauges.motion(false, received_at);
+                        }
+                        let receipt = (motion.seq != 0 && motion.epoch != 0)
+                            .then(|| peer_rx.metrics.gauges.receive(received_at));
+                        on_motion(peer_rx.peer_id, motion, receipt);
                     }
                 }
                 UdpPacket::Keepalive { t_us } => {
@@ -2625,6 +2732,8 @@ fn udp_rx_loop(
             }
             drop(alive);
             rx_busy_max_us.fetch_max(received_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        } else {
+            peer_rx.metrics.gauges.rejected(Reject::Format);
         }
     }
 }
@@ -2632,6 +2741,47 @@ fn udp_rx_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static AFTER_TRANSPORT_READ: std::cell::Cell<Option<fn(&UdpPeerTx)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn gauge_transport_late_udp_observation_cannot_undo_fallback() {
+        let metrics = Arc::new(PeerLinkMetrics::new());
+        let (tx, _) = unconnected_pair(HostId::from_u128(1), 1, metrics.clone());
+        tx.udp_fallback.store(true, Ordering::Release); // First half of set_fallback_active.
+        tx.set_peer_udp_rx_seen(true);
+        metrics.gauges.take(Instant::now());
+
+        // The reader has confirmed UDP between the heartbeat's fallback store
+        // and its observation. Suspend that observation after the read until
+        // the reader has recorded TCP in a distinct microsecond.
+        AFTER_TRANSPORT_READ.set(Some(|tx| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    tx.set_peer_udp_rx_seen(false);
+                });
+            });
+        }));
+        tx.observe_transport();
+        tx.set_peer_udp_rx_seen(false); // Repeated negative reports do not refresh the copy.
+        assert!(tx.is_fallback_active());
+        let (state, row) = metrics.gauges.take_with_transport(Instant::now());
+        assert_eq!((state, row.transport_switch_n), (2, 1));
+    }
+
+    #[test]
+    fn gauge_transport_keeps_sequential_changes_in_one_microsecond() {
+        let metrics = PeerLinkMetrics::new();
+        let at = Instant::now();
+        metrics.gauges.transport(1, at);
+        metrics.gauges.transport(2, at);
+        let (state, row) = metrics.gauges.take_with_transport(at);
+        assert_eq!((state, row.transport_switch_n), (2, 2));
+    }
 
     /// SEAM-09-01. Which datagrams are tried against the session key, by source address.
     #[test]
@@ -2682,6 +2832,26 @@ mod tests {
     }
 
     #[test]
+    fn gauge_rejects_do_not_change_authentication_or_replay() {
+        let cipher = ChaCha20Poly1305::new_from_slice(&[7u8; 32]).unwrap();
+        let mut replay = ReplayWindow::new();
+        let mut bytes = [0; MAX_UDP_PACKET];
+        let n = encrypt_udp_packet(&cipher, 1, 1, &UdpPacket::Keepalive { t_us: 8 }, &mut bytes);
+        let g = crate::gauges::Gauges::default();
+        let mut check = |data: &[u8]| {
+            open_input(&cipher, &mut replay, data, false).map_err(|cause| g.rejected(cause)).is_ok()
+        };
+        assert!(!check(&bytes[..1]));
+        bytes[n - 1] ^= 1;
+        assert!(!check(&bytes[..n]));
+        bytes[n - 1] ^= 1;
+        assert!(check(&bytes[..n]));
+        assert!(!check(&bytes[..n]));
+        let s = g.take(Instant::now());
+        assert_eq!((s.udp_format_n, s.udp_auth_n, s.udp_replay_n), (1, 1, 1));
+    }
+
+    #[test]
     fn keepalive_deadline_follows_last_datagram() {
         let start = Instant::now();
         let interval = Duration::from_millis(100);
@@ -2690,6 +2860,80 @@ mod tests {
         let idle_deadline = last + interval;
         assert_eq!(keepalive_wait(&mut last, idle_deadline, interval), Duration::ZERO);
         assert_eq!(keepalive_wait(&mut last, idle_deadline, interval), interval);
+    }
+
+    #[test]
+    fn gauge_loopback_reliable_key_and_its_extra_copy_leave_udp_observations_unchanged() {
+        let addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        let primary = UdpSocket::bind(addr).unwrap();
+        let extra = UdpSocket::bind(addr).unwrap();
+        extra.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Block background transmissions by the receiving channel, including its
+        // own keepalives. The sender below uses the real payload and socket paths.
+        let channel = UdpChannel::start_timed(
+            addr, Some(addr), DEFAULT_UDP_KEEPALIVE_INTERVAL,
+            UdpFaultConfig {
+                block_udp: true,
+                multipath: MultipathConfig { enabled: Some(true), announce: Some(addr) },
+                ..Default::default()
+            },
+            Arc::new(|_, _, _| {}),
+            Some(Arc::new(move |_, msg, receipt| tx.send((msg, receipt.is_some())).unwrap())),
+            None,
+        ).unwrap();
+        let id = HostId::from_u128(1);
+        let keys = |outgoing| UdpSessionKeys::derive(&[1; 32], &[2; 32], &[3; 32], outgoing);
+        let (receiver, _) = channel.register_peer(
+            id, 1, keys(false), addr.ip(), Some(primary.local_addr().unwrap()), Instant::now(),
+            Arc::default(), Arc::new(Mutex::new(true)), Arc::new(PeerLinkMetrics::new()),
+        ).unwrap();
+        let (sender, _) = peer_pair(
+            id, 1, keys(true), addr.ip(), Some(channel.local_addr()), Instant::now(),
+            Arc::default(), Arc::new(Mutex::new(true)), Arc::new(PeerLinkMetrics::new()),
+            (false, true, Arc::default()),
+        );
+        let now = Instant::now();
+        let before_rx = receiver.metrics.gauges.take(now);
+        let before_tx = sender.metrics.gauges.take(now);
+        let key = seam_proto::Message::Key {
+            epoch: 1, motion_seq: 5, cum_dx: 1.0, cum_dy: 0.0, usage: 4, down: true, hops: 1,
+        };
+        let mut lane = multipath::ReliableTx::default();
+        let payload = lane.queued(&key, lane.classify(&key), Some(seam_proto::encode_message(&key).unwrap())).unwrap();
+        sender.send_payload(&primary, KIND_RELIABLE, &payload, &[extra.local_addr().unwrap()], false);
+        let (delivered, timed) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(delivered, seam_proto::Message::Key { down: true, .. }) && !timed);
+        let mut buf = [0; MAX_UDP_PACKET];
+        let (n, _) = extra.recv_from(&mut buf).unwrap();
+        extra.send_to(&buf[..n], channel.local_addr()).unwrap();
+        // A marker on the same loopback socket follows the duplicate in the receive queue.
+        extra.send_to(&[0], channel.local_addr()).unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        while channel.take_unassigned() == 0 {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        channel.shutdown();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sender.metrics.gauges.take(now), before_tx);
+        assert_eq!(receiver.metrics.gauges.take(now), before_rx);
+    }
+
+    #[test]
+    fn gauge_multipath_reliable_deliveries_do_not_count_as_input_evidence() {
+        let g = crate::gauges::Gauges::default();
+        let now = Instant::now();
+        let baseline = g.take(now);
+        assert!(note_payload_send(&g, KIND_RELIABLE, Ok(80)));
+        assert!(!note_payload_send(&g, KIND_RELIABLE, Err(io::ErrorKind::WouldBlock.into())));
+        note_input_accept(&g, &InputDatagram::Reliable(vec![1]), now);
+        assert_eq!(g.take(now), baseline);
+
+        assert!(note_payload_send(&g, KIND_PATH_OFFER, Ok(80)));
+        note_input_accept(&g, &InputDatagram::PathOffer(vec![]), now);
+        let row = g.take(now);
+        assert_eq!((row.udp_aux_tx_n, row.udp_accept_n, row.last_udp_input_us), (1, 1, 0));
     }
 
     #[test]
@@ -2730,6 +2974,7 @@ mod tests {
             first.set_peer_udp_rx_seen(false);
             assert!(first.is_fallback_active());
         }
+        assert_eq!(first.metrics.gauges.take(Instant::now()).transport_switch_n, 4);
         assert!(register(2).is_err());
         assert_eq!(channel.rx_table.read().unwrap()[&keys.rx_session_id].conn_id, 1);
         channel.unregister_peer(keys.rx_session_id, &first);
@@ -3013,6 +3258,7 @@ mod tests {
         let peer_tx = UdpPeerTx {
             peer_id: HostId::from_u128(1),
             conn_id: 1,
+            announced_port: None,
             target_addr: RwLock::new(None),
             tx_session_id: init.tx_session_id,
             tx_cipher,

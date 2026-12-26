@@ -120,6 +120,26 @@ pub enum LinkHint {
     LocalAwdl,
 }
 
+/// Outgoing transport is observed directly. Incoming fallback is an estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlowDirection {
+    Out,
+    In,
+    Both,
+}
+
+/// Local observation of sustained fallback on this connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlowChannel {
+    /// Unix milliseconds when the episode began, before the display delay.
+    pub since_ms: u64,
+    /// Absent during outgoing recovery with no incoming episode, or in older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<SlowDirection>,
+}
+
 /// Known peer summary in [`Snapshot`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,6 +164,9 @@ pub struct PeerSnapshot {
     /// AWDL session was recognised on it. Absent on a steady link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_hint: Option<LinkHint>,
+    /// Sustained fallback in either direction, independent of tips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_channel: Option<SlowChannel>,
     pub displays: Vec<DisplayInfo>,
     /// Whether this peer's OS display arrangement is locked (`true` = rigid block).
     #[serde(default = "default_true")]

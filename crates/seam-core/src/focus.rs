@@ -3360,15 +3360,15 @@ impl PeerHeld {
 /// - Per-peer cumulative motion sequence & sums so UDP loss/reordering self-heal and TCP
 ///   button/key/scroll messages catch up outstanding motion without ever rewinding.
 #[derive(Debug, Default)]
-pub struct ReceiverTracker {
+pub struct ReceiverTracker<T = ()> {
     held_by_peer: HashMap<HostId, PeerHeld>,
     relayed_keys: HashMap<(HostId, u16), HostId>,
     relayed_buttons: HashMap<(HostId, Button), HostId>,
     peer_motion: HashMap<HostId, PeerMotionCursor>,
     handoff: Option<Handoff>,
     /// Motion samples per peer for one epoch this host has not reached, oldest first, each with
-    /// its arrival. See [`Self::hold_early_motion`].
-    early_motion: HashMap<HostId, VecDeque<(Motion, u64)>>,
+    /// its arrival. See [`Self::hold_early_with`].
+    early_motion: HashMap<HostId, VecDeque<(Motion, u64, T)>>,
 }
 
 /// A hand-off this host made after injected motion crossed an edge. See
@@ -3388,6 +3388,42 @@ impl ReceiverTracker {
         Self::default()
     }
 
+    pub fn hold_early_motion(&mut self, from: HostId, motion: Motion, epoch: u64, now_ms: u64) -> bool {
+        self.hold_early_with(from, motion, epoch, now_ms, ())
+    }
+
+    pub fn take_early_motion(&mut self, epoch: u64, now_ms: u64) -> Vec<(HostId, Motion)> {
+        self.take_early_with(epoch, now_ms).into_iter().map(|(from, m, ())| (from, m)).collect()
+    }
+}
+
+impl FocusSession {
+    /// Unknown outside the current, established local focus.
+    pub fn local_input_held_at(&self, epoch: u64) -> Option<bool> {
+        (self.is_focus() && self.focus.epoch == epoch && self.capture_active
+            && !self.emergency_released && !self.screen_locked)
+            .then(|| !self.local_held.is_empty()
+                || !self.pending_local_keys.is_empty() || !self.forwarded_keys.is_empty()
+                || !self.released_keys_awaiting_up.is_empty()
+                || !self.pending_local_buttons.is_empty() || !self.forwarded_buttons.is_empty()
+                || !self.released_buttons_awaiting_up.is_empty())
+    }
+}
+
+impl<T> ReceiverTracker<T> {
+    /// A run cannot start while a key or button is held on any input path, or until a
+    /// reconnected sender has established whether it restarted its sequence.
+    pub fn unheld_baseline(&self, from: HostId, epoch: u64) -> Option<Motion> {
+        let p = self.peer_motion.get(&from)?;
+        if p.epoch != epoch || p.reconnecting || p.last_seq == 0
+            || !self.relayed_buttons.is_empty() || !self.relayed_keys.is_empty()
+            || self.held_by_peer.values().any(|h| !h.own.is_empty() || !h.behind.is_empty())
+        {
+            return None;
+        }
+        Some(Motion { epoch, seq: p.last_seq, cum_dx: p.last_cum_dx, cum_dy: p.last_cum_dy })
+    }
+
     /// Apply a cumulative [`Motion`] sample from `from` for `current_focus_epoch`.
     ///
     /// Returns `Some((dx, dy))` to inject if `motion.epoch == current_focus_epoch` and
@@ -3398,12 +3434,19 @@ impl ReceiverTracker {
         motion: Motion,
         current_focus_epoch: u64,
     ) -> Option<(f64, f64)> {
+        self.apply_observed(from, motion, current_focus_epoch).0
+    }
+
+    /// The flag distinguishes a newly accepted zero step from stale or invalid input.
+    pub fn apply_observed(&mut self, from: HostId, motion: Motion, current_focus_epoch: u64)
+        -> (Option<(f64, f64)>, bool)
+    {
         if motion.epoch != current_focus_epoch
             || motion.seq == 0
             || !motion.cum_dx.is_finite()
             || !motion.cum_dy.is_finite()
         {
-            return None;
+            return (None, false);
         }
 
         let cursor = self
@@ -3439,7 +3482,7 @@ impl ReceiverTracker {
             // as a giant teleport delta!
         }
         if motion.seq <= cursor.last_seq {
-            return None;
+            return (None, false);
         }
 
         let dx = motion.cum_dx - cursor.last_cum_dx;
@@ -3449,9 +3492,9 @@ impl ReceiverTracker {
         cursor.last_cum_dy = motion.cum_dy;
 
         if dx == 0.0 && dy == 0.0 {
-            None
+            (None, true)
         } else {
-            Some((dx, dy))
+            (Some((dx, dy)), false)
         }
     }
 
@@ -3490,7 +3533,7 @@ impl ReceiverTracker {
         self.peer_motion
             .retain(|_, c| c.epoch == current_focus_epoch || Some(c.epoch) == carried_epoch);
         self.early_motion
-            .retain(|_, held| held.back().is_some_and(|(m, _)| m.epoch >= current_focus_epoch));
+            .retain(|_, held| held.back().is_some_and(|(m, _, _)| m.epoch >= current_focus_epoch));
     }
 
     /// Keep a motion sample that names a focus epoch newer than this host's. It left its sender
@@ -3504,12 +3547,13 @@ impl ReceiverTracker {
     /// guard refuses, and the travel would be lost. Motion gets that far ahead of a grant when
     /// it travels another way (the multipath prototype with a cable beside a radio that is
     /// away) or when the grant waits for a retransmission.
-    pub fn hold_early_motion(
+    pub fn hold_early_with(
         &mut self,
         from: HostId,
         motion: Motion,
         current_focus_epoch: u64,
         now_ms: u64,
+        metadata: T,
     ) -> bool {
         if motion.epoch <= current_focus_epoch
             || !wire_counter_valid(motion.epoch, current_focus_epoch, MAX_WIRE_EPOCH)
@@ -3521,31 +3565,31 @@ impl ReceiverTracker {
         }
         let held = self.early_motion.entry(from).or_default();
         match held.back() {
-            Some((last, _)) if (last.epoch, last.seq) >= (motion.epoch, motion.seq) => return false,
-            Some((last, _)) if last.epoch != motion.epoch => held.clear(),
+            Some((last, _, _)) if (last.epoch, last.seq) >= (motion.epoch, motion.seq) => return false,
+            Some((last, _, _)) if last.epoch != motion.epoch => held.clear(),
             _ => {}
         }
         if held.len() == EARLY_MOTION_MAX_SAMPLES {
             held.pop_front();
         }
-        held.push_back((motion, now_ms));
+        held.push_back((motion, now_ms, metadata));
         true
     }
 
-    /// The samples held by [`Self::hold_early_motion`] for `epoch`, now that this host has become
+    /// The samples held by [`Self::hold_early_with`] for `epoch`, now that this host has become
     /// its focus host, each peer's in the order they arrived. A peer's samples are dropped when
     /// its newest is older than [`EARLY_MOTION_WINDOW_MS`] or their epoch has passed.
-    pub fn take_early_motion(&mut self, epoch: u64, now_ms: u64) -> Vec<(HostId, Motion)> {
+    pub fn take_early_with(&mut self, epoch: u64, now_ms: u64) -> Vec<(HostId, Motion, T)> {
         let mut due = Vec::new();
         self.early_motion.retain(|from, held| {
-            let Some(&(newest, at_ms)) = held.back() else {
+            let Some(&(newest, at_ms, _)) = held.back() else {
                 return false;
             };
             if newest.epoch > epoch {
                 return true;
             }
             if newest.epoch == epoch && now_ms.saturating_sub(at_ms) <= EARLY_MOTION_WINDOW_MS {
-                due.extend(held.iter().map(|(motion, _)| (*from, *motion)));
+                due.extend(held.drain(..).map(|(motion, _, meta)| (*from, motion, meta)));
             }
             false
         });
@@ -3814,7 +3858,16 @@ impl ReceiverTracker {
     pub fn on_peer_release_or_disconnect(
         &mut self,
         from: HostId,
-    ) -> (Vec<ReleaseEvent>, Vec<(HostId, ReleaseEvent)>) {
+    ) -> (Vec<ReleaseEvent>, Vec<(HostId, ReleaseEvent)>)
+    where
+        T: Default,
+    {
+        // Preserve the path for a late grant, but release connection-owned telemetry.
+        if let Some(held) = self.early_motion.get_mut(&from) {
+            for (_, _, metadata) in held {
+                *metadata = T::default();
+            }
+        }
         if let Some(cursor) = self.peer_motion.get_mut(&from) {
             cursor.reconnecting = true;
         }
@@ -5087,6 +5140,60 @@ mod tests {
             sup && !acts.is_empty() && !sb.is_focus(),
             "legitimate quick return after accelerated/coalesced inward move must not be held back"
         );
+    }
+
+    #[test]
+    fn skip_refuses_local_peer_and_relayed_modifiers() {
+        let mut s = FocusSession::new(h(1), Os::Windows);
+        let mut rx = ReceiverTracker::new();
+        let m = Motion { epoch: 7, seq: 3, cum_dx: 0.0, cum_dy: 1.0 };
+        rx.apply_motion(h(2), m, 7);
+        for key in [hid::KEY_A, 0xe1] {
+            for (focus, hops) in [(true, 0), (true, 1), (false, 0)] {
+                rx.on_key(h(3), key, true, focus, h(1), hops);
+                assert!(rx.unheld_baseline(h(2), 7).is_none());
+                rx.on_key(h(3), key, false, focus, h(1), hops);
+                assert_eq!(rx.unheld_baseline(h(2), 7), Some(m));
+            }
+            s.on_local_key(key, true, |_| Some(Os::Windows));
+            assert_eq!(s.local_input_held_at(s.focus().epoch), Some(true));
+            s.on_local_key(key, false, |_| Some(Os::Windows));
+            assert_eq!(s.local_input_held_at(s.focus().epoch), Some(false));
+        }
+    }
+
+    #[test]
+    fn skip_local_button_and_epoch_are_checked_before_a_run() {
+        let mut session = FocusSession::new(h(1), Os::Windows);
+        let epoch = session.focus().epoch;
+        assert_eq!(session.local_input_held_at(epoch), Some(false));
+        session.on_local_button(Button::Left, true, |_| true);
+        // The first local press calls the devices into a new focus epoch.
+        assert_eq!(session.local_input_held_at(epoch), None);
+        let epoch = session.focus().epoch;
+        assert_eq!(session.local_input_held_at(epoch), Some(true));
+        assert_eq!(session.local_input_held_at(epoch + 1), None);
+        session.on_local_button(Button::Left, false, |_| true);
+        assert_eq!(session.local_input_held_at(epoch), Some(false));
+    }
+
+    #[test]
+    fn skip_baseline_requires_known_stream_and_no_peer_or_relay_button() {
+        let mut rx = ReceiverTracker::new();
+        let from = h(2);
+        let m = Motion { epoch: 7, seq: 3, cum_dx: 3.0, cum_dy: -1.0 };
+        assert!(rx.unheld_baseline(from, 7).is_none());
+        rx.apply_motion(from, m, 7);
+        assert_eq!(rx.unheld_baseline(from, 7), Some(m));
+        assert!(rx.unheld_baseline(from, 8).is_none());
+        for (focus, hops) in [(true, 0), (true, 1), (false, 0)] {
+            rx.on_button(h(3), Button::Right, true, focus, h(1), hops);
+            assert!(rx.unheld_baseline(from, 7).is_none());
+            rx.on_button(h(3), Button::Right, false, focus, h(1), hops);
+            assert_eq!(rx.unheld_baseline(from, 7), Some(m));
+        }
+        rx.on_peer_release_or_disconnect(from);
+        assert!(rx.unheld_baseline(from, 7).is_none());
     }
 
     #[test]

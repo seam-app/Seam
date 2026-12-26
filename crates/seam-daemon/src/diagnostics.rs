@@ -42,7 +42,7 @@ const SOURCES: &[(&str, Schema)] = &[
 impl Schema {
     fn header(self) -> String {
         match self {
-            Link => crate::link_diagnostics::COLUMNS.join("\t"),
+            Link => crate::link_diagnostics::header().trim_end().into(),
             Overlay => crate::overlay_diagnostics::COLUMNS.join("\t"),
             Return => seam_platform::standstill::ReturnRow::COLUMNS.join("\t"),
             Audio => "unix_s\trole\tcapture_us\tencode_us\thalf_rtt_us\texcess_transit_us\tqueue_us\tmix_us\tfifo_us\tdevice_us\tstale_frames\tfifo_expired_pairs\tgap_frames\trequest_pairs\treserve_ms".into(),
@@ -71,7 +71,37 @@ fn version(s: &str) -> bool {
     core.split('.').count() == 3 && core.split('.').all(digits)
 }
 
+// The Windows updater has always formatted non-OS errors as io-<ErrorKind Debug>.
+// Unknown future kinds stay private until added here.
+const IO_ERROR_KINDS: &[&str] = &[
+    "NotFound", "PermissionDenied", "ConnectionRefused", "ConnectionReset",
+    "HostUnreachable", "NetworkUnreachable", "ConnectionAborted", "NotConnected",
+    "AddrInUse", "AddrNotAvailable", "NetworkDown", "BrokenPipe",
+    "AlreadyExists", "WouldBlock", "NotADirectory", "IsADirectory",
+    "DirectoryNotEmpty", "ReadOnlyFilesystem", "FilesystemLoop", "StaleNetworkFileHandle",
+    "InvalidInput", "InvalidData", "TimedOut", "WriteZero",
+    "StorageFull", "NotSeekable", "QuotaExceeded", "FileTooLarge",
+    "ResourceBusy", "ExecutableFileBusy", "Deadlock", "CrossesDevices",
+    "TooManyLinks", "InvalidFilename", "ArgumentListTooLong", "Interrupted",
+    "Unsupported", "UnexpectedEof", "OutOfMemory", "InProgress",
+    "TooManyOpenFiles", "InputOutputError", "Other", "Uncategorized",
+];
+
 fn valid(schema: Schema, key: &str, s: &str) -> bool {
+    if matches!(schema, Link) {
+        match key {
+            "peer_udp_report" => return matches!(s, "0" | "1" | "2"),
+            "udp_port_changed" => return matches!(s, "-1" | "0" | "1"),
+            "if_kind" => return s == "-1" || matches!(s.as_bytes(), [b'1'..=b'8']),
+            "tcp_kind" | "udp_kind" => return s == "-1" || matches!(s.as_bytes(), [b'1'..=b'9']),
+            _ => {}
+        }
+    }
+    if (matches!(schema, Link) && seam_net::gauges::COLUMNS.contains(&key))
+        || (matches!(schema, Input) && matches!(key, "gap_max_us_all" | "gap_over_250ms_n" | "open_gap_us" | "grab_reports_n"))
+    {
+        return s == "-1" || (digits(s) && s.parse::<u64>().is_ok());
+    }
     if s == "-" {
         return true;
     }
@@ -82,8 +112,7 @@ fn valid(schema: Schema, key: &str, s: &str) -> bool {
                 || s.strip_prefix("os-error-").is_some_and(|n| {
                     digits(n.strip_prefix('-').unwrap_or(n)) && n.parse::<i32>().is_ok()
                 })
-                || s.strip_prefix("io-")
-                    .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphabetic()))
+                || s.strip_prefix("io-").is_some_and(|kind| IO_ERROR_KINDS.contains(&kind))
         }
         (Update, "exe") => matches!(
             s,
@@ -268,6 +297,12 @@ fn folder(downloads: Option<&Path>, create: bool) -> Reply<PathBuf> {
     Ok(dir)
 }
 
+// Allow all current link counters to reach their widest 64-bit decimal
+// representation at once. Only the trusted schema determines the bound.
+const LINK_ROW_LIMIT: usize =
+    (crate::link_diagnostics::COLUMNS.len() + seam_net::gauges::COLUMNS.len()) * 21 - 1;
+const _: () = assert!(LINK_ROW_LIMIT <= 4096);
+
 // Only retain one bounded line, even when a damaged writer never adds a newline.
 fn line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<Option<u64>> {
     bytes.clear();
@@ -279,12 +314,12 @@ fn line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<Option<u64
         } // Ignore a torn tail.
         let end = buf.iter().position(|&b| b == b'\n');
         let n = end.unwrap_or(buf.len());
-        let keep = n.min(1025 - bytes.len());
+        let keep = n.min(4097 - bytes.len());
         bytes.extend_from_slice(&buf[..keep]);
         reader.consume(n + usize::from(end.is_some()));
         size += n as u64;
         if end.is_some() {
-            if size <= 1025 && bytes.last() == Some(&b'\r') {
+            if size <= 4097 && bytes.last() == Some(&b'\r') {
                 bytes.pop();
             }
             return Ok(Some(size + 1));
@@ -307,7 +342,7 @@ fn section(
     out: &mut impl Write,
 ) -> io::Result<Counts> {
     let mut reader = BufReader::with_capacity(65536, source.take(size));
-    let mut bytes = Vec::with_capacity(1025);
+    let mut bytes = Vec::with_capacity(4097);
     let mut counts = Counts::default();
     let Some(mut offset) = line(&mut reader, &mut bytes)? else {
         return Ok(counts);
@@ -316,7 +351,10 @@ fn section(
     let mut keys = Vec::new();
     if let Some(header) = std::str::from_utf8(&bytes)
         .ok()
-        .filter(|s| !s.is_empty() && s.len() <= 1024)
+        .filter(|s| {
+            !s.is_empty() && (s.len() <= 1024 || (matches!(schema, Link) && s.len() <= 4096
+                && known.strip_prefix(*s).is_some_and(|rest| rest.is_empty() || rest.starts_with('\t'))))
+        })
     {
         for (i, key) in header.split('\t').enumerate() {
             let safe = known
@@ -330,11 +368,12 @@ fn section(
     } else {
         counts.dropped += 1;
     }
-    let mut clean = String::with_capacity(2048);
+    let row_limit = if matches!(schema, Link) { LINK_ROW_LIMIT } else { 1024 };
+    let mut clean = String::with_capacity(row_limit);
     while let Some(n) = line(&mut reader, &mut bytes)? {
         let remaining = size - offset;
         offset += n;
-        let Some(row) = std::str::from_utf8(&bytes).ok().filter(|s| s.len() <= 1024) else {
+        let Some(row) = std::str::from_utf8(&bytes).ok().filter(|s| s.len() <= row_limit) else {
             counts.dropped += 1;
             continue;
         };
@@ -351,11 +390,16 @@ fn section(
             if i > 0 {
                 clean.push('\t');
             }
-            clean.push_str(if valid(schema, key, field) {
-                field
-            } else {
-                "?"
-            });
+            // An audio stream can bring an idle link within one key of a rounding boundary.
+            // Withhold mixed totals in every exported schema, including rotated files.
+            let withheld = matches!(schema, Link)
+                && (key.starts_with("col_")
+                    || matches!(key.as_str(), "tx_pkts" | "rx_pkts" | "tx_ctrl_bytes"));
+            if withheld || !valid(schema, key, field) {
+                clean.push('?');
+                continue;
+            }
+            clean.push_str(field);
         }
         writeln!(out, "{clean}")?;
         counts.rows += 1;
@@ -389,6 +433,8 @@ fn render(out: &mut impl Write, sources: Vec<Snapshot>, stamp: &str) -> Reply<us
         stamp
     )
     .map_err(code)?;
+    writeln!(out, "# Withheld: tx_pkts, rx_pkts, tx_ctrl_bytes and unidentified link columns (col_N). ? in these columns is not a fault.")
+        .map_err(code)?;
     // Reserve 16 KiB per file for the worst expanded header and counts.
     // Share spare room among oversized logs, keeping each log's tail.
     let mut room = LIMIT - (SOURCES.len() as u64 * 16384);
@@ -617,13 +663,34 @@ mod tests {
         assert_eq!(result.path, format!("{DIR}/Seam-logs-{STAMP}.txt"));
         assert_eq!(result.files, 2);
         assert!(
-            text.contains("unix_s\tcol_2\n1\t-2\n3\t?\n4\t?\n# link-quality.tsv rows=3 dropped=3")
+            text.contains("unix_s\tcol_2\n1\t?\n3\t?\n4\t?\n# link-quality.tsv rows=3 dropped=3")
         );
         assert!(text.contains("1\t?\t?\t?\t0.8.6\t?\t-\t?\n"));
         assert!(text.contains("# cursor-return.tsv absent rows=0 dropped=0"));
         for secret in ["127.0.0.1", "somename", "unknown", "https://"] {
             assert!(!text.contains(secret));
         }
+    }
+
+    #[test]
+    fn gauge_missing_link_header_withholds_every_unidentified_field() {
+        let tmp = TempDir::new().unwrap();
+        for name in ["link-quality.tsv", "link-quality.previous.tsv"] {
+            fs::write(tmp.path().join(name), "123\t456\t789\n124\t457\t790\n").unwrap();
+        }
+        let (_, text) = export(tmp.path());
+        assert_eq!(text.matches("col_1\tcol_2\tcol_3\n?\t?\t?\n").count(), 2);
+    }
+
+    #[test]
+    fn gauge_damaged_link_header_withholds_unknown_fields_only_on_links() {
+        let tmp = TempDir::new().unwrap();
+        for name in ["link-quality.tsv", "link-quality.previous.tsv", "audio-delay.tsv"] {
+            fs::write(tmp.path().join(name), "unix_s\ttx_pktx\tcol_3\n5\t457\t790\n").unwrap();
+        }
+        let (_, text) = export(tmp.path());
+        assert_eq!(text.matches("unix_s\tcol_2\tcol_3\n5\t?\t?\n").count(), 2);
+        assert!(text.contains("unix_s\tcol_2\tcol_3\n5\t457\t790\n"));
     }
 
     #[test]
@@ -938,6 +1005,207 @@ mod tests {
     }
 
     #[test]
+    fn gauge_exports_preserve_only_the_new_numeric_columns() {
+        for (schema, key) in [(Link, "late_rtt_max_us"), (Input, "gap_max_us_all")] {
+            assert!(schema.header().split('\t').any(|k| k == key));
+            assert!(valid(schema, key, "-1"));
+            assert!(valid(schema, key, "2000000"));
+            for bad in ["-2", "1.3", "text", "42 ", "-", "18446744073709551616"] {
+                assert!(!valid(schema, key, bad));
+            }
+        }
+    }
+
+    #[test]
+    fn gauge_udp_export_only_allows_counts_and_flags() {
+        for key in ["udp_ka_tx_n", "udp_replay_n", "transport_age_us", "tx_pong_no_n"] {
+            assert!(Link.header().split('\t').any(|k| k == key));
+            assert!(valid(Link, key, "2000000"));
+            assert!(!valid(Link, key, "2e6"));
+        }
+        for s in ["0", "1", "-1"] {
+            assert!(valid(Link, "udp_port_changed", s));
+        }
+        assert!(!valid(Link, "udp_port_changed", "2"));
+    }
+
+    #[test]
+    fn gauge_path_export_rejects_addresses_and_unassigned_codes() {
+        for (key, limit) in [("tcp_kind",9), ("udp_kind",9), ("if_kind",8)] {
+            assert!(Link.header().split('\t').any(|k| k == key));
+            assert!(valid(Link,key,"-1"));
+            assert!(valid(Link,key,&limit.to_string()));
+            assert!(!valid(Link,key,&(limit+1).to_string()));
+            for bad in ["0", "127.0.0.1", "::1", "wifi", "001", "4294967295"] {
+                assert!(!valid(Link,key,bad));
+            }
+        }
+    }
+
+    #[test]
+    fn gauge_wide_link_rows_keep_numbers_and_report_oversize_drops() {
+        let tmp = TempDir::new().unwrap();
+        let header = Link.header();
+        assert!(header.len() > 1024 && header.len() <= 4096);
+        // Allow long durations, ten digits for ordinary counters and narrower flags.
+        let row = header
+            .split('\t')
+            .map(|key| match key {
+                "transport" | "tcp_kind" | "udp_kind" | "if_kind" | "peer_udp_report" => "2",
+                "awdl_rhythm" | "awdl_session" | "udp_port_changed" => "1",
+                "udp_qos_result" => "-1",
+                "udp_qos_class" => "33",
+                "udp_latency_policy" => "4",
+                key if key.ends_with("_us") => "123456789012",
+                _ => "1234567890",
+            })
+            .collect::<Vec<_>>()
+            .join("\t");
+        assert!(row.len() > 1024);
+        let full = format!("{}{row}", "0".repeat(LINK_ROW_LIMIT - row.len()));
+        let over = format!("0{full}");
+        let invalid = row.replacen("1234567890", MARK, 1);
+        let timestamp = |schema: Schema| schema.header().split('\t').next().unwrap().to_owned();
+        for &(name, schema) in SOURCES {
+            let data = if matches!(schema, Link) {
+                format!("{header}\n{row}\n{full}\n{over}\n{invalid}\n")
+            } else {
+                format!("{}\n{}\n{}\n", timestamp(schema), "1".repeat(1024), "1".repeat(1025))
+            };
+            fs::write(tmp.path().join(name), data).unwrap();
+        }
+        let (_, text) = export(tmp.path());
+        let row = saved_link_row(&header, &row);
+        let full = saved_link_row(&header, &full);
+        let filtered = row.replacen("1234567890", "?", 1);
+        for &(name, schema) in SOURCES {
+            let expected = if matches!(schema, Link) {
+                format!("{header}\n{row}\n{full}\n{filtered}\n# {name} rows=3 dropped=1")
+            } else {
+                format!("{}\n{}\n# {name} rows=1 dropped=1", timestamp(schema), "1".repeat(1024))
+            };
+            assert!(text.contains(&expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn gauge_link_columns_are_motion_only_and_append_the_retirement_count() {
+        let header = Link.header();
+        assert!(!header.contains("checkpoint_") && !header.contains("queue_peak"));
+        assert!(header.ends_with("\tretired_ping_n\tpeer_udp_report\tcall_duration_sum_us"));
+        assert!(valid(Link, "retired_ping_n", "12"));
+        assert!(!valid(Link, "retired_ping_n", "text"));
+    }
+
+    #[test]
+    fn gauge_export_accepts_only_complete_long_header_prefixes() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("prefix.tsv");
+        let known = Link.header();
+        let prefix = known.rsplit_once('\t').unwrap().0;
+        assert!(prefix.len() > 1024);
+        for (header, accepted) in [
+            (prefix.to_string(), true),
+            (prefix[..prefix.len() - 1].to_string(), false),
+            (format!("{prefix}\tunknown"), false),
+            (format!("{prefix}\t"), false),
+        ] {
+            let data = format!("{header}\n{}\n", sample(Link, &header));
+            fs::write(&path, &data).unwrap();
+            let mut out = Vec::new();
+            let counts = section(File::open(&path).unwrap(), data.len() as u64, Link, u64::MAX, &mut out).unwrap();
+            assert_eq!(counts.rows, u64::from(accepted));
+            if accepted {
+                let row = saved_link_row(&header, &sample(Link, &header));
+                assert_eq!(out, format!("{header}\n{row}\n").as_bytes());
+            } else {
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn gauge_update_detail_refuses_free_text_after_io_prefix() {
+        assert!(!valid(Update, "detail", "io-UnknownWord"));
+        for kind in IO_ERROR_KINDS {
+            assert!(valid(Update, "detail", &format!("io-{kind}")));
+        }
+        for kind in [io::ErrorKind::InvalidData, io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied,
+                     io::ErrorKind::WriteZero, io::ErrorKind::Other] {
+            assert!(valid(Update, "detail", &format!("io-{kind:?}")));
+        }
+    }
+
+    fn saved_link_row(header: &str, row: &str) -> String {
+        header.split('\t').zip(row.split('\t')).map(|(key, value)| match key {
+            "tx_pkts" | "rx_pkts" | "tx_ctrl_bytes" => "?",
+            _ => value,
+        }).collect::<Vec<_>>().join("\t")
+    }
+
+    #[test]
+    fn gauge_export_withholds_key_counts_with_or_without_audio_in_both_link_schemas() {
+        let dir = TempDir::new().unwrap();
+        let current = Link.header();
+        let beta5 = crate::link_diagnostics::COLUMNS.join("\t");
+        let mut files = Vec::new();
+        for (name, header) in [("link-quality.tsv", &current), ("link-quality.previous.tsv", &beta5)] {
+            let example = sample(Link, header);
+            let mut data = format!("{header}\n");
+            let mut expected = data.clone();
+            for base in [18, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127] {
+                let mut reference = None;
+                for count in [0, 1, 10, 20, 40, 60] {
+                    let row = header.split('\t').zip(example.split('\t')).map(|(key, value)| match key {
+                        "tx_pkts" | "rx_pkts" => (base + count).to_string(),
+                        "tx_ctrl_bytes" => (256 + count * 48).to_string(),
+                        "tx_audio_bytes" if base >= 118 => "32000".to_owned(),
+                        "tx_input_bytes" | "rx_udp_bytes" => "360".to_owned(),
+                        _ => value.to_owned(),
+                    }).collect::<Vec<_>>().join("\t");
+                    data.push_str(&format!("{row}\n"));
+                    let saved = reference.get_or_insert_with(|| saved_link_row(header, &row));
+                    expected.push_str(&format!("{saved}\n"));
+                }
+            }
+            let path = dir.path().join(name);
+            fs::write(&path, &data).unwrap();
+            files.push((path, data, expected));
+        }
+        let (_, text) = export(dir.path());
+        for (path, original, expected) in files {
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+            assert!(text.contains(&expected), "exported counts differed");
+        }
+        assert!(text.contains("# Withheld: tx_pkts, rx_pkts, tx_ctrl_bytes and unidentified link columns (col_N). ? in these columns is not a fault."));
+    }
+
+    #[test]
+    fn gauge_export_withholds_even_negative_missing_and_invalid_link_totals() {
+        let dir = TempDir::new().unwrap();
+        let header = "tx_ctrl_bytes\trx_pkts\ttx_pkts\ttx_input_bytes\trx_udp_bytes";
+        let data = format!("{header}\n-\t-1\tbad\t123\t456\n4200\t255\t129\t123\t456\n");
+        fs::write(dir.path().join("link-quality.previous.tsv"), data).unwrap();
+        let (_, text) = export(dir.path());
+        assert!(text.contains(&format!("{header}\n?\t?\t?\t123\t456\n?\t?\t?\t123\t456\n")));
+    }
+
+    #[test]
+    fn gauge_peer_udp_report_and_call_duration_sum_have_fixed_formats() {
+        assert!(Link.header().ends_with("\tretired_ping_n\tpeer_udp_report\tcall_duration_sum_us"));
+        assert!(valid(Link, "call_duration_sum_us", "450"));
+        assert!(!valid(Link, "call_duration_sum_us", "other"));
+        for s in ["0", "1", "2"] { assert!(valid(Link, "peer_udp_report", s)); }
+        for s in ["3", "-1", "text", "01"] { assert!(!valid(Link, "peer_udp_report", s)); }
+    }
+
+    #[test]
+    fn gauge_exports_include_age() {
+        assert!(Link.header().split('\t').any(|k| k == "rx_to_call_max_us"));
+        assert!(!valid(Link, "rx_to_call_max_us", "name"));
+    }
+
+    #[test]
     fn all_writers_and_older_link_header_round_trip() {
         // These two writers keep private string literals in other modules.
         for (schema, writer) in [
@@ -959,7 +1227,12 @@ mod tests {
             }
             let data = format!("{header}\n{}\n", sample(schema, &header));
             fs::write(root.join(name), &data).unwrap();
-            expected.push(data);
+            if matches!(schema, Link) {
+                let row = saved_link_row(&header, &sample(schema, &header));
+                expected.push(format!("{header}\n{row}\n"));
+            } else {
+                expected.push(data);
+            }
         }
         let (_, text) = export(root);
         for data in expected {

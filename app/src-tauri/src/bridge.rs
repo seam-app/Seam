@@ -49,6 +49,82 @@ mod backend {
         }
     }
 
+    fn mock_link(state: &mut Value, hint: Option<&str>, slow: Option<&str>, now_ms: u64) {
+        let hint = hint.filter(|h| !h.is_empty());
+        let slow = match slow {
+            Some("1" | "out") => Some("out"),
+            Some("in") => Some("in"),
+            Some("both") => Some("both"),
+            _ => None,
+        };
+        if hint.is_none() && slow.is_none() {
+            return;
+        }
+        let local_id = state["local"]["id"].clone();
+        let Some(peers) = state["peers"].as_array_mut() else { return };
+        let other = |p: &Value| p["id"] != local_id && p["online"] == json!(true);
+        let at = peers
+            .iter()
+            .position(|p| other(p) && p["os"].as_str().is_some_and(|os| os.eq_ignore_ascii_case("macos")))
+            .or_else(|| peers.iter().position(other));
+        if let Some(at) = at {
+            if let Some(hint) = hint {
+                peers[at]["linkHint"] = json!(hint);
+            }
+            if let Some(direction) = slow {
+                peers[at]["slowChannel"] = json!({"sinceMs": now_ms.saturating_sub(6_000), "direction": direction});
+                peers[at]["link"]["transport"] = json!(if direction == "in" { "udp" } else { "tcp-fallback" });
+            }
+        }
+    }
+
+    #[test]
+    fn slow_channel_mock_direction_and_live_transport_agree() {
+        for (value, direction, transport) in [
+            ("1", "out", "tcp-fallback"), ("out", "out", "tcp-fallback"),
+            ("in", "in", "udp"), ("both", "both", "tcp-fallback"),
+        ] {
+            let mut state = json!({"local":{"id":1},"peers":[{"id":2,"online":true}]});
+            mock_link(&mut state, None, Some(value), 20_000);
+            assert_eq!(state["peers"][0]["slowChannel"], json!({"sinceMs":14000,"direction":direction}));
+            assert_eq!(state["peers"][0]["link"]["transport"], transport);
+        }
+        for value in ["0", "", "IN", "unknown"] {
+            let mut state = demo();
+            mock_link(&mut state, None, Some(value), 20_000);
+            assert_eq!(state, demo());
+        }
+    }
+
+    #[test]
+    fn slow_channel_mock_marks_one_online_remote_and_preserves_the_default_demo() {
+        let mut state = demo();
+        mock_link(&mut state, None, None, 20_000);
+        mock_link(&mut state, None, Some("0"), 20_000);
+        assert_eq!(state, demo());
+
+        let mut state = json!({"local":{"id":1},"peers":[
+            {"id":1,"online":true,"os":"macos"},
+            {"id":2,"online":false,"os":"macos"},
+            {"id":3,"online":true},
+            {"id":4,"online":true,"os":"macos","link":{"rttMs":7}}
+        ]});
+        let before = state.clone();
+        mock_link(&mut state, Some("peerAwdl"), Some("1"), 20_000);
+        let peers = state["peers"].as_array().unwrap();
+        assert_eq!(&peers[..3], &before["peers"].as_array().unwrap()[..3]);
+        assert_eq!(peers[3]["linkHint"], "peerAwdl");
+        assert_eq!(peers[3]["link"], json!({"rttMs":7,"transport":"tcp-fallback"}));
+        assert_eq!(peers[3]["slowChannel"], json!({"sinceMs":14_000,"direction":"out"}));
+
+        let mut state = before;
+        state["peers"][3]["online"] = json!(false);
+        mock_link(&mut state, None, Some("1"), 20_000);
+        assert_eq!(state["peers"][2]["link"]["transport"], "tcp-fallback");
+        assert_eq!(state["peers"][2]["slowChannel"]["sinceMs"], 14_000);
+        assert!(state["peers"][2].get("linkHint").is_none());
+    }
+
     fn sample_clips() -> Vec<Value> {
         serde_json::from_str(include_str!("mock-clipboard.json")).expect("valid sample clips")
     }
@@ -81,19 +157,14 @@ mod backend {
             // `SEAM_MOCK_LINK_HINT=peerAwdl` (or `localAwdl`, `peerUnstable`, `localUnstable`,
             // `unstable`) puts that hint on a connected computer, a Mac when there is one, so
             // its connection popover can be looked at.
-            if let Some(hint) = std::env::var("SEAM_MOCK_LINK_HINT").ok().filter(|h| !h.is_empty()) {
-                let local_id = state["local"]["id"].clone();
-                if let Some(peers) = state["peers"].as_array_mut() {
-                    let other = |p: &Value| p["id"] != local_id && p["online"] == json!(true);
-                    let at = peers
-                        .iter()
-                        .position(|p| other(p) && p["os"].as_str().is_some_and(|os| os.eq_ignore_ascii_case("macos")))
-                        .or_else(|| peers.iter().position(other));
-                    if let Some(at) = at {
-                        peers[at]["linkHint"] = json!(hint);
-                    }
-                }
-            }
+            // SEAM_MOCK_SLOW_CHANNEL=1 shows six seconds of fallback on that same peer.
+            mock_link(
+                &mut state,
+                std::env::var("SEAM_MOCK_LINK_HINT").ok().as_deref(),
+                std::env::var("SEAM_MOCK_SLOW_CHANNEL").ok().as_deref(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_millis() as u64,
+            );
             let (changes, rx) = mpsc::channel();
             // Install the receiver during setup, before the webview sends any commands.
             Ok(Self {

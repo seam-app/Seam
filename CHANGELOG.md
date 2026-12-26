@@ -10,6 +10,23 @@ notice in the app show, so it must be readable in fifteen seconds:
 - No Markdown beyond the bullets (no bold, code or links): the app shows this text as it is.
 - Everything else, with every number and caveat, goes under `### Details` in the same section.
 
+## 0.8.6-beta.6 (2026-12-26, protocol 8)
+- New: Seam says so when a computer has been on the slower connection for more than a few seconds, and in which direction.
+- New: Seam records more numbers about the connection, such as long gaps and how long received movement waited on this computer.
+- Better: Save logs includes these numbers and hides totals that could hint at typing.
+
+This is a diagnosis release: it helps to find the cause of the lag and does not make the pointer faster. Movement works as in beta.5 (checked by simulation and by reading the code).
+Two experiments are built in and switched off: SEAM_MOTION_SKIP and SEAM_DIAL_LAN.
+If the pointer lags, please press Save logs on both computers right after it.
+Works with 0.8.0 and newer, no protocol change. Update every computer: only updated ones record the extra numbers.
+
+### Details
+The logs keep numbers for the kind of connection and interface. Addresses, interface names, pointer positions and message contents stay out of the logs. This change measures local delay. By simulation and code reading, motion delivery and replay keep the order and timing of beta.5.
+Motion timing excludes key, button and scroll checkpoints. A later reply clears older outstanding heartbeats in the diagnostic log. Save logs filters update errors by known kind. It hides sent and received packet totals and TCP control byte counts with `?` to protect typing activity. Local logs keep exact counts.
+The local snapshot reports five seconds of TCP fallback in either direction. For incoming motion this is an estimate from the last UDP status sent to the other computer. Each indication clears after three seconds of recovery or when the link ends.
+An experimental switch, off by default (`SEAM_DIAL_LAN=on`), lets a reconnect through a tunnel also try a local address that worked earlier in the same run. Tested on one computer only, never on a real link.
+A second experimental switch, off by default (`SEAM_MOTION_SKIP=on` on the computer being controlled), can jump over movement that piled up during a long network hole when moving the pointer is slow there. Simulated only, with known faults: do not use it for everyday work.
+
 ## 0.8.6-beta.5 (2026-12-24, protocol 8)
 - Better: on a Mac, takes back a change of beta.4 that may have disturbed the pointer while it moves on another computer.
 - Fixed: with three computers, a fast move back across a Mac with two screens could lose part of the way.

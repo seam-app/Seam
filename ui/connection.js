@@ -9,6 +9,26 @@ const MKS = [
 const linkSamples=new Map(), reportedMismatches=new Set(), reportedErrors=new Map(), dismissedHints=new Set();
 let popHost=null, popTimer, popHover=false, tipEl=null;
 const compatMismatch = compat => compat === 'older' || compat === 'newer';
+// The link has been on its TCP fall-back for a while (`slowChannel` of a peer in the snapshot).
+// Returns the words for it, or '' when there is no such state. An unusable time is left out,
+// and so is one over 30 days ago: that is a wrong clock, not a slow link.
+function slowChannelText(slow,now) {
+  if (!slow || typeof slow!=='object' || Array.isArray(slow)) return '';
+  const since=slow.sinceMs;
+  if (!Number.isFinite(since) || since<=0 || since>now || now-since>30*86400000) return 'Slow channel';
+  const minutes=Math.floor((now-since)/60000), hours=Math.floor(minutes/60), days=Math.floor(hours/24);
+  return 'Slow channel for '+(minutes<1?'less than a minute':hours<1?minutes+' min'
+    :days<1?hours+' h'+(minutes%60?' '+minutes%60+' min':''):days===1?'1 day':days+' days');
+}
+// Only a computer this one can talk to has a channel.
+const slowChannelOf = h => h.id!==snapshot.local.id && h.online && !compatMismatch(h.compat) ? slowChannelText(h.slowChannel,Date.now()) : '';
+// Which way is slow. This computer knows how it sends itself; the other direction is an estimate,
+// hence "probably". Compared one by one: a lookup would also accept ['in'] or 'constructor'.
+function slowDirectionText(h) {
+  const way=slowChannelOf(h) && h.slowChannel.direction;
+  if (way!=='out' && way!=='in' && way!=='both') return '';
+  return 'From this computer: '+(way==='in'?'fast (UDP)':'slow (TCP)')+'. From '+h.name+': probably '+(way==='out'?'fast (UDP)':'slow (TCP)')+'.';
+}
 function marker(h) {
   const el=node('span','mk'+(h.online?'':' hollow'));
   el.setAttribute('aria-hidden','true'); el.innerHTML=MKS[h.index%4]; return el;
@@ -92,6 +112,9 @@ function renderPeers() {
       bars.append(node('i'),node('i'),node('i')); row.append(bars);
     }
     row.append(marker(h));
+    const slow=slowChannelOf(h);
+    row.classList.toggle('slow',!!slow);
+    if (slow) row.append(node('small','',slow));
     if (ul.children[i]!==row) ul.insertBefore(row,ul.children[i]||null);
   });
   if (popHost) openPop(popHost);
@@ -150,9 +173,11 @@ function openPop(id) {
     const fmt=v=>Number.isFinite(v)?(v<10?v.toFixed(1):Math.round(v))+' ms':'—';
     const grid=node('dl');
     const rtt=q.rttMs??h.latencyMs;
+    const slow=slowChannelOf(h), way=slowDirectionText(h);
     const fields={'Input (est. one-way)':fmt(Number.isFinite(rtt)?rtt/2:null),'Round trip':fmt(rtt),
       'RTT jitter':fmt(q.jitterMs),'UDP loss (in)':Number.isFinite(q.lossPct) && (q.transport==='udp' || q.lossPct>0)?q.lossPct.toFixed(2)+' %':'—',
-      Transport:({udp:'UDP','tcp-fallback':'TCP fallback',connecting:'Connecting'})[q.transport]||'—',Address:h.address||'—'};
+      // This computer's own sending; the label says so when the text below names both ways.
+      [way?'Transport (out)':'Transport']:({udp:'UDP','tcp-fallback':'TCP fallback',connecting:'Connecting'})[q.transport]||'—',Address:h.address||'—'};
     for (const [label,value] of Object.entries(fields)) grid.append(node('dt','',label),node('dd','',value));
     title.after(chart.firstChild,grid);
     // Repeated latency bursts: say calmly whose connection they come from.
@@ -162,7 +187,11 @@ function openPop(id) {
     if (hint) grid.after(node('p','',hint));
     // Motion on the control connection: it works, but every lost packet is a visible pause.
     // Seam keeps trying the fast route and returns to it by itself.
-    if (q.transport==='tcp-fallback') grid.after(node('p','','Seam is on its slower route to '+h.name+': its fast packets (UDP) are not getting through. A firewall or a VPN on one of the two computers usually blocks them.'));
+    // Once that has lasted, `slowChannel` says since when, and a newer engine also which way.
+    if (slow) grid.after(node('p','slow',slow),...(way?[node('p','',way)]:[]),
+      node('p','','Fast packets between this computer and '+h.name+' are not getting through, so the cursor may lag.'),
+      node('p','','Usually a firewall, a VPN or the network blocks UDP between the two computers. Seam returns to the fast path by itself once UDP gets through again.'));
+    else if (q.transport==='tcp-fallback') grid.after(node('p','','Seam is on its slower route to '+h.name+': its fast packets (UDP) are not getting through. A firewall or a VPN on one of the two computers usually blocks them.'));
     if (tipEl && !tipEl.isConnected) pop.append(tipEl);
   }
   pop.classList.add('open');

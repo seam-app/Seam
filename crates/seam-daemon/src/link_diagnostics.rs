@@ -21,7 +21,7 @@ use seam_proto::HostId;
 
 pub(crate) const FILE_NAME: &str = "link-quality.tsv";
 pub(crate) const PREVIOUS_FILE_NAME: &str = "link-quality.previous.tsv";
-/// About nine hours of rows for one peer per file, so about 9 to 18 hours are kept.
+/// About 3 to 3.5 hours for one peer per file, depending on row width.
 const LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Column names, in row order. `unix_s` is written by the logger thread; the rest mirror
@@ -72,6 +72,8 @@ pub(crate) const COLUMNS: [&str; 40] = [
 /// One row. Counts and bytes are per second; `*_us` values are the peak of that second.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct LinkSample {
+    endpoints: seam_net::path::Endpoints,
+    gauges: seam_net::gauges::Sample,
     /// Connection generation: changes when the link to the peer is re-established.
     pub conn: u64,
     /// Motion transport: 0 = not confirmed yet, 1 = UDP, 2 = TCP fallback.
@@ -217,7 +219,9 @@ impl LinkLog {
                 .name("seam-link-log".into())
                 .spawn(move || {
                     let mut file = None;
-                    for item in rx {
+                    let mut paths = seam_net::path::PathCache::default();
+                    for mut item in rx {
+                        paths.enrich(item.conn, item.endpoints, &mut item.gauges);
                         if append(&dir, &mut file, item, LIMIT).is_err() {
                             file = None;
                         }
@@ -272,6 +276,7 @@ struct PrevCounters {
 #[derive(Debug, Default)]
 pub(crate) struct LinkSampler {
     prev: HashMap<u64, PrevCounters>,
+    generations: HashMap<HostId, (u64, i64)>,
 }
 
 impl LinkSampler {
@@ -298,6 +303,18 @@ impl LinkSampler {
             .retain(|conn_id, _| peers.iter().any(|p| p.conn_id == *conn_id));
 
         for p in peers {
+            // Counts observed generations only. Bound historical peers even
+            // when membership changes repeatedly during a long session.
+            if self.generations.len() >= seam_net::MAX_SPACE_MEMBERS
+                && !self.generations.contains_key(&p.host_id)
+            {
+                self.generations.retain(|id, _| peers.iter().any(|p| p.host_id == *id));
+            }
+            let (conn, reconnects) = self.generations.entry(p.host_id).or_insert((p.conn_id, 0));
+            if *conn != p.conn_id {
+                *conn = p.conn_id;
+                *reconnects += 1;
+            }
             let known = self.prev.get(&p.conn_id).copied();
             let prev = known.unwrap_or_default();
             let bulk_total = bulk_tx_bytes(p.host_id).unwrap_or(prev.tx_bulk_bytes);
@@ -351,6 +368,8 @@ impl LinkSampler {
                 udp_qos_result: telemetry.udp_qos_result,
                 udp_qos_class: telemetry.udp_qos_class,
                 udp_latency_policy: telemetry.udp_latency_policy,
+                endpoints: p.endpoints,
+                gauges: seam_net::gauges::Sample { reconnects: *reconnects, ..p.gauges },
                 udp_pace_slice_us: telemetry.udp_pace_slice_us,
             });
             self.prev.insert(
@@ -432,13 +451,15 @@ impl LinkStability {
 
 pub(crate) fn header() -> String {
     let mut line = COLUMNS.join("\t");
+    line.push('\t');
+    line.push_str(&seam_net::gauges::COLUMNS.join("\t"));
     line.push('\n');
     line
 }
 
 fn format_row(timestamp: u64, sample: LinkSample) -> String {
     let mut line = timestamp.to_string();
-    for value in sample.values() {
+    for value in sample.values().into_iter().chain(sample.gauges.values().map(i128::from)) {
         line.push('\t');
         line.push_str(&value.to_string());
     }
@@ -512,7 +533,7 @@ mod tests {
         for row in lines {
             rows += 1;
             let cols: Vec<&str> = row.split('\t').collect();
-            assert_eq!(cols.len(), COLUMNS.len());
+            assert_eq!(cols.len(), COLUMNS.len() + seam_net::gauges::COLUMNS.len());
             for field in cols {
                 assert!(field.parse::<i64>().is_ok(), "non-numeric field {field:?}");
             }
@@ -581,6 +602,8 @@ mod tests {
         let mut out = Vec::new();
 
         let first = PeerLinkTelemetrySnapshot {
+            endpoints: Default::default(),
+            gauges: Default::default(),
             host_id: peer_id,
             conn_id: 1,
             transport: 1,
@@ -632,6 +655,8 @@ mod tests {
         assert_eq!(
             out[0],
             LinkSample {
+                endpoints: Default::default(),
+                gauges: Default::default(),
                 conn: 1,
                 transport: 1,
                 rtt_n: 4,
@@ -726,6 +751,7 @@ mod tests {
 
         // A new connection to the same peer starts from its own totals.
         let reconnected = PeerLinkTelemetrySnapshot {
+            host_id: peer_id,
             conn_id: 2,
             transport: 2,
             tx_packets_total: 10,
@@ -748,6 +774,9 @@ mod tests {
         // Its counter then restarts from zero for the new connection.
         sampler.sample(&telemetry, 0, (0, 0), &awdl, |_| Some(500), |s| out.push(s));
         assert_eq!(out[4].tx_bulk_bytes, 500);
+        assert_eq!(out[0].gauges.reconnects, 0);
+        assert_eq!(out[3].gauges.reconnects, 1);
+        assert_eq!(out[4].gauges.reconnects, 1);
     }
 
     #[test]

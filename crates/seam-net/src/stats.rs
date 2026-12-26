@@ -367,6 +367,9 @@ pub struct LinkTelemetry {
 /// previous drain.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeerLinkTelemetrySnapshot {
+    /// Opaque in-memory context for the link writer. Never serialized.
+    pub endpoints: crate::path::Endpoints,
+    pub gauges: crate::gauges::Sample,
     pub host_id: HostId,
     pub conn_id: u64,
     /// Motion transport: `0` = not confirmed yet, `1` = UDP, `2` = TCP fallback.
@@ -508,6 +511,7 @@ pub(crate) struct PeerLinkPeaks {
 /// four times a second by the heartbeat reader and once a second by the drain.
 #[derive(Debug)]
 pub(crate) struct PeerLinkMetrics {
+    pub(crate) gauges: std::sync::Arc<crate::gauges::Gauges>,
     rtt_window: Mutex<RttWindow>,
     delay_samples: Mutex<DelaySamples>,
     tcp_tx_packets: AtomicU64,
@@ -527,6 +531,7 @@ pub(crate) struct PeerLinkMetrics {
 impl Default for PeerLinkMetrics {
     fn default() -> Self {
         Self {
+            gauges: Default::default(),
             rtt_window: Mutex::default(),
             delay_samples: Mutex::default(),
             tcp_tx_packets: AtomicU64::new(0),

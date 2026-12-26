@@ -8,11 +8,15 @@ pub mod error;
 #[cfg(feature = "input-bench")]
 pub mod input_trace;
 pub mod membership;
+#[cfg(any(test, feature = "test-links"))]
+pub mod motion_gate;
 pub mod multipath;
 pub mod node;
+pub mod path;
 pub mod priority;
 pub mod qos;
 pub mod secret;
+pub mod gauges;
 pub mod stats;
 pub mod transport;
 pub mod udp;

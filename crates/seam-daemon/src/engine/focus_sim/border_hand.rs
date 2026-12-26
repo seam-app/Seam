@@ -125,6 +125,7 @@ impl Wire {
                             &node.shared().inject_tx,
                             InjectJob::Message {
                                 from,
+                                receipt: None,
                                 message: *message,
                             },
                         );
@@ -138,6 +139,7 @@ impl Wire {
                             &node.shared().inject_tx,
                             InjectJob::Motion {
                                 from,
+                                receipt: None,
                                 motion,
                                 at: Instant::now(),
                             },
@@ -338,12 +340,15 @@ fn a_delayed_return_across_both_displays_keeps_the_end_of_the_stroke() {
     let mac = &run.sim.nodes[B];
     mac.shared().input_gauges.shutdown();
     let rows = std::fs::read_to_string(mac.dir.join(crate::input_gauges::FILE_NAME)).unwrap();
+    let mut lines = rows.lines();
+    let names: Vec<_> = lines.next().unwrap().split('\t').collect();
+    let col = |name: &str| names.iter().position(|c| *c == name).unwrap();
     assert!(
-        rows.lines().skip(1).any(|row| {
-            let mut tail = row.split('\t').rev();
-            tail.next() == Some("1")
-                && tail.next().is_some_and(|count| count != "0")
-                && tail.next() == Some("3920")
+        lines.any(|row| {
+            let fields: Vec<_> = row.split('\t').collect();
+            fields[col("left_again")] == "1"
+                && fields[col("travel_steps")] != "0"
+                && fields[col("travel_max_units")] == "3920"
         }),
         "{rows}"
     );

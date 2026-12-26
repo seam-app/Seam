@@ -60,8 +60,8 @@ impl InboundLink {
                             std::thread::sleep(wait);
                         }
                         let job = match job {
-                            InjectJob::Motion { from, motion, .. } => {
-                                InjectJob::Motion { from, motion, at: Instant::now() }
+                            InjectJob::Motion { from, motion, receipt, .. } => {
+                                InjectJob::Motion { from, motion, receipt, at: Instant::now() }
                             }
                             other => other,
                         };

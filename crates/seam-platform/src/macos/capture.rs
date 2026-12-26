@@ -169,6 +169,7 @@ impl Drop for CaptureThreadGuard {
     fn drop(&mut self) {
         self.control.active.store(false, Ordering::Release);
         self.control.grab_requested.store(false, Ordering::Release);
+        crate::warp::end_gap();
         self.control.grab_epoch.fetch_add(1, Ordering::AcqRel);
         ffi::force_ungrab_os();
     }
@@ -265,6 +266,7 @@ impl TapContext {
         let epoch = self.control.grab_epoch.load(Ordering::Acquire);
         self.emergency_bypass.trigger(epoch);
         self.control.grab_requested.store(false, Ordering::Release);
+        crate::warp::end_gap();
         if let Some(ref timer) = self.watchdog_timer {
             timer.set_next_fire_date(DISTANT_FUTURE_FIRE_DATE);
         }
@@ -524,6 +526,7 @@ impl Capture for MacCapture {
         RETURN_ROWS.lock().unwrap_or_else(|e| e.into_inner()).reserve(MAX_RETURN_ROWS);
         self.control.active.store(false, Ordering::Release);
         self.control.grab_requested.store(false, Ordering::Release);
+        crate::warp::end_gap();
         self.control.degraded.store(false, Ordering::Release);
 
         let control = Arc::clone(&self.control);
@@ -773,6 +776,7 @@ impl Capture for MacCapture {
             self.control.grab_requested.store(true, Ordering::Release);
             self.control.repair_release.store(0, Ordering::Release);
             let grab_epoch = self.control.grab_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            crate::warp::begin_gap(grab_epoch);
 
             let park_pt = current_park_point();
             if crate::trace_focus_enabled() {
@@ -799,6 +803,7 @@ impl Capture for MacCapture {
         // Ungrabbing must always restore OS cursor visibility & association even if inactive or
         // degraded.
         self.control.grab_requested.store(false, Ordering::Release);
+        crate::warp::end_gap();
         let grab_epoch = self.control.grab_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let released = ffi::set_grab_os(false, None);
         if crate::trace_focus_enabled() {
@@ -1019,6 +1024,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
             ctx.control.active.store(false, Ordering::Release);
             ctx.control.degraded.store(true, Ordering::Release);
             ctx.control.grab_requested.store(false, Ordering::Release);
+            crate::warp::end_gap();
             if let Some(ref timer) = ctx.watchdog_timer {
                 timer.set_next_fire_date(DISTANT_FUTURE_FIRE_DATE);
             }
@@ -1140,6 +1146,7 @@ fn handle_tap_event(
             let (dx, dy) = if let Some(epoch) = grab_epoch {
                 // The event after the park warp carries the warp's displacement on top of the
                 // hand's motion. Only the hand's part may reach the other computer.
+                if let Some(at) = start { crate::warp::grabbed_move(epoch, at); }
                 let gap_us = start.map_or(0, |at| super::logic::report_gap_us(ctx.last_report, epoch, at));
                 *measured = start;
                 ctx.last_report = start.map(|at| (epoch, at));

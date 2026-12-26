@@ -53,7 +53,7 @@ pub use tokio::sync::broadcast::Receiver as EventReceiver;
 pub use types::{
     LinkHint,
     ArrangementNotice, ClipboardHistoryItem, ClipboardHistorySource, CodeAdvice, EngineDiagnostics, EngineEvent, EngineNotice, JoinsAutoClosed,
-    LocalHostSnapshot, PeerCompatibility, PeerSnapshot,
+    LocalHostSnapshot, PeerCompatibility, PeerSnapshot, SlowChannel, SlowDirection,
     PermissionsSnapshot, Snapshot, SpaceMemberSnapshot, SpaceSnapshot, TransferDirection,
     TransferSnapshot, TransferState,
 };
@@ -3169,6 +3169,69 @@ mod tests {
         assert_eq!(msg, protocol_version_mismatch_message(PROTOCOL_VERSION, 5));
     }
 
+    /// Measurement only. Prints loopback totals at normal heartbeat and keepalive intervals.
+    /// It guards no export property. The assertions on saved rows live in diagnostics.rs.
+    #[test]
+    #[ignore = "manual aggregate privacy check, two loopback mock engines"]
+    fn gauge_export_packet_margins() {
+        let start = |id, os| {
+            let dir = temp_config_dir("packet-margins");
+            let (mock, backend) = MockPlatform::with_os(os, vec![display(id, 1920, 1080)]);
+            let opts = EngineStartOptions {
+                bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                enable_mdns: false,
+                host_name: Some(format!("Mock{id}")),
+                ..Default::default()
+            };
+            let engine = Engine::start_with_backend(dir.clone(), backend, opts).unwrap();
+            (engine, mock, dir)
+        };
+        let (receiver, sink, rx_dir) = start(1, Os::Windows);
+        let (sender, input, tx_dir) = start(2, Os::MacOs);
+        let code = receiver.create_space("Mock", None).unwrap();
+        sender.join_space_at(&code, None, &[receiver.listen_addr().unwrap()]).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || input.is_grabbed()));
+        let read = |dir: &std::path::Path| {
+            let log = std::fs::read_to_string(dir.join(crate::link_diagnostics::FILE_NAME)).unwrap_or_default();
+            let mut lines = log.lines();
+            let header: Vec<_> = lines.next().unwrap_or_default().split('\t').collect();
+            lines.filter_map(|line| {
+                let fields: Vec<_> = line.split('\t').collect();
+                if fields.len() != header.len() { return None; }
+                let value = |name| fields[header.iter().position(|&c| c == name).unwrap()].parse::<u64>().unwrap();
+                Some([value("tx_pkts"), value("rx_pkts"), value("tx_ctrl_bytes"),
+                      value("tx_input_bytes"), value("rx_udp_bytes")])
+            }).collect::<Vec<_>>()
+        };
+        let await_row = |index| {
+            assert!(wait_until(Duration::from_secs(4), || {
+                read(&tx_dir).len() > index && read(&rx_dir).len() > index
+            }));
+        };
+        await_row(1);
+        for (row, count) in (2..).zip([0_usize, 0, 1, 1, 20, 20, 20, 20, 40, 60, 0]) {
+            for i in 0..count {
+                // One press, zero or more repeats, then release. The two one-message
+                // windows split one stroke. All other windows end with a release.
+                let down = if count == 1 { row == 4 } else { i + 1 < count };
+                assert!(input.emit(CapturedEvent::Key { usage: hid::KEY_D, down }));
+            }
+            await_row(row);
+            let tx = read(&tx_dir)[row];
+            let rx = read(&rx_dir)[row];
+            println!("mock messages={count} tx_pkts={} rx_pkts={} tx_ctrl_bytes={} tx_input_bytes={} rx_udp_bytes={}",
+                tx[0], rx[1], tx[2], tx[3], rx[4]);
+        }
+        let events = sink.injected();
+        assert!(events.contains(&InjectedEvent::KeyRepeat { usage: hid::KEY_D }));
+        for down in [true, false] {
+            assert!(events.contains(&InjectedEvent::Key { usage: hid::KEY_D, down }));
+        }
+        sender.shutdown();
+        receiver.shutdown();
+        for dir in [tx_dir, rx_dir] { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
     #[test]
     fn connected_engines_write_numeric_link_quality_log() {
         let dir_a = temp_config_dir("link-log-a");
@@ -3211,13 +3274,9 @@ mod tests {
         // Wait for a row of a link that is confirmed on UDP and measured in both directions.
         let header = crate::link_diagnostics::header();
         let expected_header = header.trim_end();
-        let expected_cols = crate::link_diagnostics::COLUMNS.len();
-        let col = |name: &str| {
-            crate::link_diagnostics::COLUMNS
-                .iter()
-                .position(|c| *c == name)
-                .unwrap()
-        };
+        let names: Vec<_> = expected_header.split('\t').collect();
+        let expected_cols = names.len();
+        let col = |name: &str| names.iter().position(|c| *c == name).unwrap();
         for log in [&log_a, &log_b] {
             assert!(
                 wait_until(Duration::from_secs(8), || {
@@ -3229,6 +3288,12 @@ mod tests {
                             line.split('\t').filter_map(|f| f.parse().ok()).collect();
                         cols.len() == expected_cols
                             && cols[col("transport")] == 1
+                            && cols[col("tcp_kind")] == 8
+                            && cols[col("udp_kind")] == 8
+                            && cols[col("if_kind")] == 4
+                            && cols[col("udp_accept_n")] > 0
+                            && cols[col("last_udp_input_us")] >= 0
+                            && cols[col("transport_age_us")] >= 0
                             && cols[col("rtt_n")] > 0
                             && cols[col("rtt_min_us")] > 0
                             && cols[col("rtt_min_us")] <= cols[col("rtt_avg_us")]

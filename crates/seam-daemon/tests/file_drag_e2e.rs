@@ -351,8 +351,14 @@ fn a_drag_and_a_paste_run_side_by_side_and_neither_ends_the_other() {
     assert!(wait_until(WAIT, || rig.landed(40)), "the dragged files are in the folder: {:?}", visible(&rig.dl_b));
     assert!(wait_until(WAIT, || rig.no_drag_left() && staging(&rig.dl_b) == 0));
     assert_eq!(visible(&rig.dl_b), ["film.bin", "pasted.bin", "run.exe"]);
-    let transfers = rig.engine_b.snapshot().transfers;
-    assert_eq!(transfers.iter().filter(|t| t.state == TransferState::Done).count(), 2, "{transfers:?}");
+    // The paste resolves its paths before it publishes the final transfer state.
+    assert!(
+        wait_until(WAIT, || {
+            rig.engine_b.snapshot().transfers.iter().filter(|t| t.state == TransferState::Done).count() == 2
+        }),
+        "{:?}",
+        rig.engine_b.snapshot().transfers
+    );
 
     // And the other way round: the drag is dropped first, a paste begins while its copy runs.
     rig.cross_b_to_a();

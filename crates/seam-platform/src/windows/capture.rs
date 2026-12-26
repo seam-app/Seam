@@ -674,6 +674,7 @@ impl HookState {
     /// switch away. A later crossing can request a fresh grab.
     fn on_session_suspend(&mut self) -> ScrollTimerAction {
         self.control.desired_grab.store(false, Ordering::Release);
+        crate::warp::end_gap();
         self.held_mods = 0;
         self.passthrough.clear();
         let timer_act = self.scroll_synth.reset();
@@ -1075,6 +1076,7 @@ impl HookState {
                 let guard = control.cursor_effect.lock().unwrap_or_else(|e| e.into_inner());
                 let restore = self.is_parked_for_current_grab();
                 self.control.desired_grab.store(false, Ordering::Release);
+                crate::warp::end_gap();
                 self.control.grab_gen.fetch_add(1, Ordering::AcqRel);
                 self.control
                     .emergency_released
@@ -1378,6 +1380,7 @@ fn recover_from_sink_panic() {
         if let Ok(borrow) = cell.try_borrow() {
             if let Some(state) = borrow.as_ref() {
                 state.control.desired_grab.store(false, Ordering::Release);
+                crate::warp::end_gap();
                 state.control.grab_gen.fetch_add(1, Ordering::AcqRel);
                 state
                     .control
@@ -1475,6 +1478,10 @@ unsafe extern "system" fn low_level_mouse_proc(
             }
 
             if msg == WM_MOUSEMOVE {
+                let generation = state.control.grab_gen.load(Ordering::Acquire);
+                if !is_seam_magic && !is_injected && state.is_effectively_grabbed() {
+                    crate::warp::grabbed_move(generation, std::time::Instant::now());
+                }
                 let cur_os_pt = if !is_seam_magic && state.is_parked_for_current_grab() {
                     current_cursor_pos()
                 } else {
@@ -1723,7 +1730,10 @@ fn environment_change(reason: InputBlock, blocked: bool) {
             }
             return None;
         }
-        if blocked { state.control.desired_grab.store(false, Ordering::Release); }
+        if blocked {
+            state.control.desired_grab.store(false, Ordering::Release);
+            crate::warp::end_gap();
+        }
         if let Some(sink) = state.control.environment.get() { sink(reason, blocked); }
         Some(state.control.blocks.load(Ordering::Acquire) != 0)
     });
@@ -2191,6 +2201,7 @@ impl Capture for WindowsCapture {
         }
 
         self.control.desired_grab.store(false, Ordering::Release);
+        crate::warp::end_gap();
         self.control
             .emergency_released
             .store(false, Ordering::Release);
@@ -2231,6 +2242,7 @@ impl Capture for WindowsCapture {
                     s.stop();
                 }
                 self.control.desired_grab.store(false, Ordering::Release);
+                crate::warp::end_gap();
                 cursor::emergency_restore_cursor_and_clip();
                 Err(err)
             }
@@ -2240,6 +2252,7 @@ impl Capture for WindowsCapture {
                     s.stop();
                 }
                 self.control.desired_grab.store(false, Ordering::Release);
+                crate::warp::end_gap();
                 cursor::emergency_restore_cursor_and_clip();
                 Err(anyhow!("capture thread exited before completing startup"))
             }
@@ -2264,6 +2277,7 @@ impl Capture for WindowsCapture {
                 .store(false, Ordering::Release);
             self.control.desired_grab.store(true, Ordering::Release);
             let grab_gen = self.control.grab_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            crate::warp::begin_gap(grab_gen);
             if crate::trace_focus_enabled() {
                 let cur = current_cursor_pos();
                 tracing::info!(
@@ -2283,6 +2297,7 @@ impl Capture for WindowsCapture {
         }
 
         self.control.desired_grab.store(false, Ordering::Release);
+        crate::warp::end_gap();
         let grab_gen = self.control.grab_gen.fetch_add(1, Ordering::AcqRel) + 1;
         drop(_guard);
         if crate::trace_focus_enabled() {
@@ -2313,6 +2328,7 @@ impl Capture for WindowsCapture {
 
     fn stop(&mut self) {
         self.control.desired_grab.store(false, Ordering::Release);
+        crate::warp::end_gap();
         self.control.grab_gen.fetch_add(1, Ordering::AcqRel);
         self.control.shield.hide();
 

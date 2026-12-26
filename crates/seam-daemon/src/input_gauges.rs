@@ -15,7 +15,8 @@ const LIMIT: u64 = 1024 * 1024;
 pub(crate) const HEADER: &str = concat!(
     "unix_s\treports\tdrift_reparks\tother_reparks\tcorrected\tdropped",
     "\tgap_max_us_le_250ms\ttap_max_us\trepark_max_us\tdoubted",
-    "\ttravel_max_units\ttravel_steps\tleft_again\n"
+    "\ttravel_max_units\ttravel_steps\tleft_again",
+    "\tgap_max_us_all\tgap_over_250ms_n\topen_gap_us\tgrab_reports_n\n"
 );
 
 #[derive(Default)]
@@ -27,17 +28,23 @@ struct Steps {
 }
 
 impl Steps {
+    #[cfg(test)]
     fn take(&self, unix_s: u64, tap: [u64; 8]) -> Option<String> {
+        self.take_with_gaps(unix_s, tap, [-1, 0, -1, 0])
+    }
+
+    fn take_with_gaps(&self, unix_s: u64, tap: [u64; 8], gaps: [i64; 4]) -> Option<String> {
         let doubted = self.doubted.swap(0, Relaxed);
         let travel = self.travel.swap(0, Relaxed);
         let count = travel >> 32;
         let largest = travel & u64::from(u32::MAX);
-        if tap == [0; 8] && doubted == 0 && count == 0 && largest == 0 {
+        if gaps == [-1, 0, -1, 0] && tap == [0; 8] && doubted == 0 && count == 0 && largest == 0 {
             return None;
         }
         let [reports, drift, other, corrected, dropped, gap, callback, repark] = tap;
+        let [all, over, open, grabbed] = gaps;
         Some(format!(
-            "{unix_s}\t{reports}\t{drift}\t{other}\t{corrected}\t{dropped}\t{gap}\t{callback}\t{repark}\t{doubted}\t{}\t{count}\t{}\n",
+            "{unix_s}\t{reports}\t{drift}\t{other}\t{corrected}\t{dropped}\t{gap}\t{callback}\t{repark}\t{doubted}\t{}\t{count}\t{}\t{all}\t{over}\t{open}\t{grabbed}\n",
             largest >> 1, largest & 1
         ))
     }
@@ -55,6 +62,7 @@ pub(crate) struct InputGauges {
 
 impl InputGauges {
     pub(crate) fn new(dir: PathBuf) -> Self {
+        seam_platform::warp::start_gap_clock();
         let steps = Arc::new(Steps::default());
         let source = steps.clone();
         let (stop, rx) = flume::bounded(1);
@@ -71,7 +79,7 @@ impl InputGauges {
                     let done =
                         !matches!(rx.recv_timeout(wait), Err(flume::RecvTimeoutError::Timeout));
                     if let Some(line) =
-                        source.take(now.as_secs(), seam_platform::warp::take_tap_gauges())
+                        source.take_with_gaps(now.as_secs(), seam_platform::warp::take_tap_gauges(), seam_platform::warp::take_capture_gaps())
                     {
                         if append(&dir, &mut file, &line, LIMIT).is_err() {
                             file = None;
@@ -220,12 +228,12 @@ mod tests {
         log.note_travel_step(12.0, false);
         log.note_travel_step(11.0, true);
         log.note_doubted();
-        assert!(log.steps.take(1, [0; 8]).unwrap().ends_with("\t1\t12\t2\t0\n"));
+        assert!(log.steps.take(1, [0; 8]).unwrap().ends_with("\t1\t12\t2\t0\t-1\t0\t-1\t0\n"));
         assert_eq!(log.steps.take(2, [0; 8]), None);
     }
 
     #[test]
-    fn writer_flushes_unsigned_numbers_and_skips_idle_seconds() {
+    fn writer_flushes_numbers_and_skips_idle_seconds() {
         let dir = temp_dir("writer");
         InputGauges::new(dir.clone()).shutdown();
         assert!(!dir.join(FILE_NAME).exists());
@@ -238,8 +246,8 @@ mod tests {
             row.split('\t').count(),
             HEADER.trim_end().split('\t').count()
         );
-        assert!(row.split('\t').all(|n| n.parse::<u64>().is_ok()));
-        assert!(row.ends_with("\t92\t1\t1"));
+        assert!(row.split('\t').all(|n| n.parse::<i64>().is_ok()));
+        assert!(row.ends_with("\t92\t1\t1\t-1\t0\t-1\t0"));
         fs::remove_dir_all(dir).unwrap();
     }
 

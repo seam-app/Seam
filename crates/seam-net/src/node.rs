@@ -39,6 +39,8 @@ use crate::udp::{
 };
 use crate::NetError;
 
+mod lan;
+
 #[cfg(all(test, feature = "input-bench"))]
 pub(crate) mod connection_bench;
 
@@ -82,13 +84,14 @@ const MAX_OUTSTANDING_PINGS: usize = 8;
 /// cannot poison peer RTT, `BulkPacer`, or `udp_rx_seen` state (SEAM-08-15).
 #[derive(Default)]
 struct PendingPings {
+    shadow: crate::gauges::Shadow,
     entries: [Option<(u64, Instant)>; MAX_OUTSTANDING_PINGS],
     next_slot: usize,
     last_t: Option<u64>,
 }
 
 impl PendingPings {
-    fn record_ping(&mut self, conn_start: Instant) -> u64 {
+    fn record_ping(&mut self, conn_start: Instant, g: &crate::gauges::Gauges) -> u64 {
         let now = Instant::now();
         let mut t = now.saturating_duration_since(conn_start).as_micros() as u64;
         if let Some(prev) = self.last_t {
@@ -97,9 +100,16 @@ impl PendingPings {
             }
         }
         self.last_t = Some(t);
+        self.shadow.sent(t, now, g);
         self.entries[self.next_slot] = Some((t, now));
         self.next_slot = (self.next_slot + 1) % MAX_OUTSTANDING_PINGS;
         t
+    }
+
+    fn observe_pong(&mut self, t: u64, at: Instant, g: &crate::gauges::Gauges) -> Option<Instant> {
+        let matched = self.consume_pong(t);
+        self.shadow.reply(t, at, matched.is_some(), g);
+        matched
     }
 
     fn consume_pong(&mut self, t: u64) -> Option<Instant> {
@@ -249,7 +259,7 @@ pub enum NetInputEvent {
     ControlSilent,
 }
 
-type InputHandler = Arc<dyn Fn(HostId, NetInputEvent) + Send + Sync>;
+type InputHandler = Arc<dyn Fn(HostId, NetInputEvent, Option<crate::gauges::Receipt>) + Send + Sync>;
 
 /// Cheap, cloneable, lock-free handle for sending messages (TCP reliable + UDP coalesced motion)
 /// to a single connected peer and reading its live EWMA latency. Safe to call directly from
@@ -591,6 +601,7 @@ struct ActivePeer {
     conn_id: u64,
     is_canonical: bool,
     is_outbound: bool,
+    local_endpoint: Option<(IpAddr, u32)>,
     remote_ip: IpAddr,
     remote_port: u16,
     host: HostInfo,
@@ -646,7 +657,7 @@ impl ActivePeer {
         }
         self.abort(udp);
         if let Some(handler) = input_handler {
-            handler(self.host.id, NetInputEvent::ConnectionLost);
+            handler(self.host.id, NetInputEvent::ConnectionLost, None);
         }
     }
 
@@ -666,7 +677,7 @@ impl ActivePeer {
         self.reader_task.abort();
         self.ping_task.abort();
         if let Some(handler) = input_handler {
-            handler(self.host.id, NetInputEvent::ConnectionLost);
+            handler(self.host.id, NetInputEvent::ConnectionLost, None);
         }
         if let Some(msg) = final_msg {
             *self.evict_msg.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
@@ -722,6 +733,7 @@ struct SharedState {
     held_key_guard: Option<Duration>,
     /// The head start each address of a peer gets over the next one when it is dialled.
     dial_stagger: Option<Duration>,
+    dial_lan: Option<lan::Registry>,
     udp_fallback_timeout: Duration,
     udp: Arc<UdpChannel>,
     events_tx: mpsc::Sender<NetEvent>,
@@ -896,6 +908,17 @@ impl NetNode {
     where
         F: Fn(HostId, NetInputEvent) + Send + Sync + 'static,
     {
+        Self::start_with_timed_input_handler(config, move |from, event, _| on_input(from, event)).await
+    }
+
+    /// Like start_with_input_handler, passing local timing separately from wire messages.
+    pub async fn start_with_timed_input_handler<F>(
+        config: NetConfig,
+        on_input: F,
+    ) -> Result<(Self, mpsc::Receiver<NetEvent>), NetError>
+    where
+        F: Fn(HostId, NetInputEvent, Option<crate::gauges::Receipt>) + Send + Sync + 'static,
+    {
         Self::start_internal(config, Some(Arc::new(on_input))).await
     }
 
@@ -914,21 +937,21 @@ impl NetNode {
         // Multipath: an early key datagram goes to the same handler as the stream's copy
         // would. Without a handler the stream delivers through an async queue, where the two
         // could not be kept in order, so datagram copies are then ignored.
-        let udp_reliable: Option<crate::udp::UdpReliableCallback> =
+        let udp_reliable: Option<crate::udp::TimedReliable> =
             input_handler.clone().map(|handler| {
-                Arc::new(move |from, message| handler(from, NetInputEvent::Message(message)))
-                    as crate::udp::UdpReliableCallback
+                Arc::new(move |from, message, receipt| handler(from, NetInputEvent::Message(message), receipt))
+                    as crate::udp::TimedReliable
             });
         let udp_cb_events = events_tx.clone();
         let udp_dg_events = events_tx.clone();
-        let udp = Arc::new(UdpChannel::start(
+        let udp = Arc::new(UdpChannel::start_timed(
             local_addr,
             config.bind_addr,
             config.udp_keepalive_interval,
             config.udp_fault,
-            Arc::new(move |from, motion| {
+            Arc::new(move |from, motion, receipt| {
                 if let Some(ref handler) = udp_cb_handler {
-                    handler(from, NetInputEvent::Motion(motion));
+                    handler(from, NetInputEvent::Motion(motion), receipt);
                 } else {
                     let _ = udp_cb_events.try_send(NetEvent::Message {
                         from,
@@ -948,7 +971,7 @@ impl NetNode {
 
         if let Some(handler) = input_handler.clone() {
             udp.set_keepalive_handler(Some(Arc::new(move |from, offset_us| {
-                handler(from, NetInputEvent::LinkDelay { offset_us });
+                handler(from, NetInputEvent::LinkDelay { offset_us }, None);
             })));
         }
 
@@ -976,6 +999,7 @@ impl NetNode {
                 std::env::var(HELD_KEY_GUARD_ENV).ok().as_deref(),
             ),
             dial_stagger: dial_stagger(std::env::var(DIAL_STAGGER_ENV).ok().as_deref()),
+            dial_lan: lan::enabled(std::env::var("SEAM_DIAL_LAN").ok().as_deref()).then(lan::Registry::default),
             udp_fallback_timeout: config.udp_fallback_timeout,
             udp,
             events_tx,
@@ -1371,6 +1395,7 @@ impl NetNode {
 
     /// Immediately evict `peer_id`, optionally flushing one final message before closing TCP.
     pub fn evict_peer(&self, peer_id: HostId, final_msg: Option<Message>) {
+        if let Some(lan) = &self.shared.dial_lan { lan.forget(peer_id); }
         let removed = {
             let mut peers = self.shared.peers.write().expect("peers lock");
             peers.remove(&peer_id)
@@ -1398,6 +1423,10 @@ impl NetNode {
         if self.shared.is_shutdown() {
             return Err(NetError::HandshakeFailed("node is shutting down".into()));
         }
+        let _manual = match &self.shared.dial_lan {
+            Some(lan) => Some(lan.manual().await),
+            None => None,
+        };
         let stream = timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| NetError::HandshakeFailed(format!("connect to {addr} timed out")))??;
@@ -1583,6 +1612,7 @@ impl NetNode {
     /// once a second by a single consumer, off the network threads.
     pub fn take_link_telemetry(&self) -> LinkTelemetry {
         let loops = self.shared.udp.take_loop_telemetry();
+        let unassigned = self.shared.udp.take_unassigned();
         let guard = self
             .shared
             .peers
@@ -1591,13 +1621,7 @@ impl NetNode {
         let mut peers: Vec<PeerLinkTelemetrySnapshot> = guard
             .values()
             .map(|p| {
-                let transport = if p.udp_tx.is_udp_active() {
-                    1
-                } else if p.udp_tx.is_fallback_active() {
-                    2
-                } else {
-                    0
-                };
+                let (transport, gauges) = p.metrics.gauges.take_with_transport(Instant::now());
                 let (rtt_samples, rtt_min_us, rtt_sum_us, rtt_max_us) = p.metrics.take_rtt_window();
                 let (udp_tx_pkts, _) = p.udp_tx.tx_counters();
                 let (udp_rx_pkts, rx_udp_bytes_total) = p.udp_rx.rx_counters();
@@ -1607,6 +1631,10 @@ impl NetNode {
                 PeerLinkTelemetrySnapshot {
                     host_id: p.host.id,
                     conn_id: p.conn_id,
+                    endpoints: crate::path::Endpoints::new(
+                        p.local_endpoint, p.remote_ip, p.connected_at, tx_input_bytes_total > 0,
+                    ),
+                    gauges: crate::gauges::Sample { udp_unassigned_n: unassigned, ..gauges },
                     transport,
                     rtt_samples,
                     rtt_min_us,
@@ -2226,7 +2254,7 @@ async fn discovered_peer_dial_loop(
             // hint from the network and not from the peer, so it is listened to as rarely as
             // the one that wakes a waiting dialler.
             let first = {
-                let attempt = connect_first(&candidates, shared.dial_stagger);
+                let attempt = lan::connect(&shared, peer_id, &candidates, active.is_some());
                 tokio::pin!(attempt);
                 loop {
                     let hint_allowed = shared.dial_stagger.is_some()
@@ -2271,6 +2299,9 @@ async fn discovered_peer_dial_loop(
                     | ConnectOutcome::JoinRejected,
                 ) => return,
                 Err(err) => {
+                    if let Some(lan) = &shared.dial_lan {
+                        lan.handshake_failed(peer_id, addr);
+                    }
                     tracing::warn!(%peer_id, %addr, error = %err, "outbound peer handshake failed");
                     shared.send_best_effort_event(NetEvent::dial_error(addr, err));
                 }
@@ -2427,6 +2458,10 @@ async fn manual_dial_loop(
             }
         }
 
+        let manual = match &shared.dial_lan {
+            Some(lan) => Some(lan.manual().await),
+            None => None,
+        };
         match timeout(DIAL_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
                 match handle_outbound_connection(Arc::clone(&shared), stream, addr, known_peer_id).await {
@@ -2466,6 +2501,7 @@ async fn manual_dial_loop(
             }
         }
 
+        drop(manual);
         tokio::select! {
             _ = shared.shutdown_notify.notified() => break,
             _ = wake.notified() => {
@@ -2542,6 +2578,7 @@ fn evict_unauthorized_peers(shared: &Arc<SharedState>, state: &SpaceState) {
     if let Ok(mut addrs) = shared.discovered_addrs.lock() {
         addrs.retain(|id, _| member_ids.contains(id));
     }
+    if let Some(lan) = &shared.dial_lan { lan.retain(&member_ids); }
     if let Ok(mut auth_addrs) = shared.last_auth_addrs.lock() {
         auth_addrs.retain(|id, _| member_ids.contains(id));
     }
@@ -3064,6 +3101,7 @@ async fn complete_member_connection(
         (&remote_nonce, &local_nonce)
     };
     let udp_keys = UdpSessionKeys::derive(&hs.handshake_hash, init_nonce, resp_nonce, is_outbound);
+    let local_endpoint = hs.reader.local_endpoint();
     let reader = hs.reader;
     let mut writer = hs.writer;
     let remote_static_pub = hs.remote_static_pub;
@@ -3182,6 +3220,7 @@ async fn complete_member_connection(
                 os: remote_host.os,
                 sender: sender.clone(),
             },
+            None,
         );
     }
 
@@ -3238,7 +3277,7 @@ async fn complete_member_connection(
                     let t = ping_pending
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .record_ping(conn_start);
+                        .record_ping(conn_start, &ping_metrics.gauges);
                     if ping_sender
                         .send(Message::Ping {
                             t,
@@ -3272,7 +3311,7 @@ async fn complete_member_connection(
                     {
                         control_silent_reported = true;
                         if let Some(handler) = &ping_shared.input_handler {
-                            handler(peer_id, NetInputEvent::ControlSilent);
+                            handler(peer_id, NetInputEvent::ControlSilent, None);
                         }
                     }
                     #[cfg(all(test, feature = "input-bench"))]
@@ -3296,7 +3335,7 @@ async fn complete_member_connection(
                     let t = ping_pending
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .record_ping(conn_start);
+                        .record_ping(conn_start, &ping_metrics.gauges);
                     if ping_sender
                         .send(Message::Ping {
                             t,
@@ -3348,6 +3387,7 @@ async fn complete_member_connection(
         conn_id,
         is_canonical,
         is_outbound,
+        local_endpoint,
         remote_ip: IpBackoffTracker::normalize_ip(addr.ip()),
         remote_port: addr.port(),
         host: remote_host.clone(),
@@ -3386,6 +3426,9 @@ async fn complete_member_connection(
 
     if is_outbound {
         shared.record_authenticated_addr(peer_id, addr);
+    }
+    if let Some(lan) = &shared.dial_lan {
+        lan.authenticated(peer_id, addr, is_outbound, remote_udp_port);
     }
 
     shared.send_lifecycle_event(NetEvent::PeerConnected {
@@ -3495,6 +3538,11 @@ async fn peer_writer_loop(
         }
         metrics.record_tcp_write_us(write_started.elapsed().as_micros() as u64);
         metrics.record_tcp_tx(writer.bytes_written().saturating_sub(bytes_before));
+        match msg {
+            Message::Ping { udp_rx_seen, .. } => metrics.gauges.confirm(true, false, udp_rx_seen),
+            Message::Pong { udp_rx_seen, .. } => metrics.gauges.confirm(true, true, udp_rx_seen),
+            _ => {}
+        }
     };
 
     writer.shutdown().await;
@@ -3587,6 +3635,7 @@ async fn peer_reader_loop(
             ReadStep::Cancelled => break None,
             ReadStep::Message(msg) => match *msg {
                 Message::Ping { t, udp_rx_seen } => {
+                    metrics.gauges.confirm(false, false, udp_rx_seen);
                     let now = Instant::now();
                     udp_tx.set_peer_udp_rx_seen(udp_rx_seen);
                     if last_pong_sent.is_none_or(|prev| {
@@ -3600,11 +3649,13 @@ async fn peer_reader_loop(
                     }
                 }
                 Message::Pong { t, udp_rx_seen } => {
+                    metrics.gauges.confirm(false, true, udp_rx_seen);
                     let Some(sent_at) = pending_pings
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .consume_pong(t)
+                        .observe_pong(t, last_control_rx, &metrics.gauges)
                     else {
+                        metrics.gauges.pong_rejected();
                         continue;
                     };
                     udp_tx.set_peer_udp_rx_seen(udp_rx_seen);
@@ -3648,6 +3699,9 @@ async fn peer_reader_loop(
                             }
                         }
                         last_tcp_motion = Some(now);
+                        if matches!(&message, Message::Motion(m) if m.seq != 0 && m.epoch != 0) {
+                            metrics.gauges.motion(true, last_control_rx);
+                        }
                     }
                     if is_input_message(&message) {
                         if let Some(ref handler) = shared.input_handler {
@@ -3671,9 +3725,10 @@ async fn peer_reader_loop(
                             } else {
                                 None
                             };
+                            let receipt = metrics.gauges.for_message(last_control_rx, &message);
                             match message {
-                                Message::Motion(m) => handler(peer_id, NetInputEvent::Motion(m)),
-                                other => handler(peer_id, NetInputEvent::Message(other)),
+                                Message::Motion(m) => handler(peer_id, NetInputEvent::Motion(m), receipt),
+                                other => handler(peer_id, NetInputEvent::Message(other), receipt),
                             }
                             continue;
                         }
@@ -3797,6 +3852,28 @@ fn teardown_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod dial_lan;
+
+    #[test]
+    fn gauge_ninth_and_65th_ping_do_not_extend_the_real_window() {
+        for count in [9, 65] {
+            let g = crate::gauges::Gauges::default();
+            let start = Instant::now();
+            let mut p = PendingPings::default();
+            let ids: Vec<_> = (0..count).map(|_| p.record_ping(start, &g)).collect();
+            let at = Instant::now() + Duration::from_secs(3);
+            assert!(p.observe_pong(ids[0], at, &g).is_none());
+            assert!(p.observe_pong(ids[count - 1], at, &g).is_some());
+            assert!(p.observe_pong(ids[count - 1], at, &g).is_none());
+            let s = g.take(at);
+            if count == 9 {
+                assert!(s.late_rtt_max_us >= 3_000_000);
+                assert_eq!((s.unmatched_n, s.overwritten_n), (1, 0));
+            } else {
+                assert_eq!((s.unmatched_n, s.overwritten_n, s.late_rtt_max_us), (2, 1, -1));
+            }
+        }
+    }
     use crate::discovery::DiscoveredPeer;
     use crate::membership::{create_initial_space_state, generate_member_psk};
     use crate::SpaceSecret;

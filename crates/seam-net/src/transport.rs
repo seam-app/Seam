@@ -616,6 +616,16 @@ pub struct NoiseReader {
 }
 
 impl NoiseReader {
+    pub(crate) fn local_endpoint(&self) -> Option<(std::net::IpAddr, u32)> {
+        self.stream.local_addr().ok().map(|addr| {
+            let scope = match addr {
+                SocketAddr::V6(v6) => v6.scope_id(),
+                SocketAddr::V4(_) => 0,
+            };
+            (addr.ip().to_canonical(), scope)
+        })
+    }
+
     fn new(stream: OwnedReadHalf, transport: Arc<StatelessTransportState>) -> Self {
         Self {
             stream,

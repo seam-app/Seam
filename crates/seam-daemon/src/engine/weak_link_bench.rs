@@ -288,7 +288,7 @@ fn hand_script(device: Device, seed: u64, run_us: u64, rests: bool) -> Vec<(u64,
     };
     let mut t = 150_000u64;
     let mut stroke = 0u64;
-    while t < run_us - 2_500_000 {
+    while t < run_us.saturating_sub(2_500_000) {
         let distance = [140.0, 520.0, 60.0, 900.0, 260.0, 35.0, 420.0][(stroke % 7) as usize]
             * if stroke.is_multiple_of(2) { 1.0 } else { -1.0 };
         let duration = [320_000, 480_000, 220_000, 600_000, 380_000, 180_000, 450_000][(stroke % 7) as usize]
@@ -439,6 +439,8 @@ pub(crate) struct Outcome {
     pub presses_in_order: bool,
     pub presses_complete: bool,
     pub held_packets: u64,
+    /// A single run's receiver timeline, empty for aggregate measurements.
+    pub playback: Playback,
 }
 
 pub(crate) fn percentile(sorted: &[u64], p: f64) -> f64 {
@@ -463,20 +465,788 @@ pub(crate) struct Setup {
     pub crossings: bool,
     pub keepalive_jitter: bool,
     pub motion_jitter_us: u64,
+    /// Per accepted move or button/key call, in virtual microseconds.
+    pub call_cost_us: u64,
+    /// The serial injector cannot make progress in this half-open interval.
+    pub injector_stall: Option<(u64, u64)>,
+    /// Optional half-open interval for the session-specific measurements.
+    pub session_us: Option<(u64, u64)>,
 }
 
 impl From<Tuning> for Setup {
     fn from(tuning: Tuning) -> Self {
-        Self { speed: Some(super::motion_replay::DEFAULT_SPEED), steady: Some(super::motion_replay::STEADY_DELAY), tuning, oracle: None, rests: false, crossings: false, keepalive_jitter: false, motion_jitter_us: 0 }
+        Self {
+            speed: Some(super::motion_replay::DEFAULT_SPEED),
+            steady: Some(super::motion_replay::STEADY_DELAY),
+            tuning,
+            oracle: None,
+            rests: false,
+            crossings: false,
+            keepalive_jitter: false,
+            motion_jitter_us: 0,
+            call_cost_us: 0,
+            injector_stall: None,
+            session_us: None,
+        }
     }
 }
 
-/// One run: `device` over `profile` with the replay set up by `setup`.
+/// Use each profile's original random streams, FIFO queues and optional synthetic jitter.
 pub(crate) fn run(profile: Profile, device: Device, seed: u64, setup: impl Into<Setup>) -> Outcome {
-    let setup = setup.into();
+    let mut setup = setup.into();
+    if matches!(profile, Profile::Awdl | Profile::AwdlLong | Profile::AwdlLoose(_) | Profile::AwdlRandom) {
+        setup.session_us.get_or_insert((AWDL_SESSION_US.start, AWDL_SESSION_US.end));
+    }
+    run_link(profile_link(profile, seed, setup), profile.run_us(), device, seed, setup)
+}
+
+fn profile_link(profile: Profile, seed: u64, setup: Setup) -> impl FnMut(Lane, u64, u64) -> Option<u64> {
+    let start = Instant::now();
+    let mut last_motion = 0u64;
+    move |lane, ordinal, sent| {
+        let salt = if lane == Lane::Keepalive { seed ^ 0x6b61 } else { seed };
+        let mut arrival = profile.delivery(start, salt, lane == Lane::Stream, ordinal, sent)?;
+        if lane == Lane::Motion {
+            if let Some(delay) = setup.oracle {
+                if AWDL_SESSION_US.contains(&sent) {
+                    arrival = arrival.max(sent + 2_000 + delay.as_micros() as u64);
+                }
+            }
+            if setup.motion_jitter_us != 0 && pick(seed, 43, ordinal, 10) == 0 {
+                arrival += setup.motion_jitter_us;
+            }
+            last_motion = arrival.max(last_motion);
+            arrival = last_motion;
+        } else if lane == Lane::Keepalive && setup.keepalive_jitter && AWDL_SESSION_US.contains(&sent) {
+            arrival += 12_000 + pick(seed, 17, ordinal, 3_001);
+        }
+        Some(arrival)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane { Motion, Stream, Keepalive }
+
+/// Absolute times in microseconds. On Stream, motion is the checkpoint and
+/// press is the transition number. On Keepalive, hand_us is the sender stamp
+/// and the motion and press fields are ignored. As in the crossing script,
+/// epochs may change while sequences and cumulative positions stay global.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Packet {
+    pub lane: Lane,
+    pub motion: Motion,
+    pub hand_us: u64,
+    pub arrival_us: u64,
+    pub press: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shown {
+    pub shown_us: u64,
+    pub motion: Motion,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Playback {
+    pub shown: Vec<Shown>,
+    pub skips: usize,
+    pub skipped: usize,
+    /// (transition number, completion time in microseconds)
+    pub presses: Vec<(u32, u64)>,
+    pub held_packets: u64,
+}
+
+#[test]
+fn skip_old_motion_queue_keeps_the_final_total() {
+    let packet = |seq, arrival_us| Packet {
+        lane: Lane::Motion,
+        motion: Motion { epoch: 1, seq, cum_dx: seq as f64, cum_dy: 0.0 },
+        arrival_us, hand_us: seq * 1000, press: 0,
+    };
+    let mut packets: Vec<_> = (1..=10).map(|seq| packet(seq, seq * 1000)).collect();
+    packets.extend((11..=1001).map(|seq| packet(seq, 1_001_000)));
+    let mut setup = Setup { call_cost_us: 500, ..Setup::from(Tuning::default()) };
+    let old = play(&packets, setup);
+    setup.tuning.skip_after = Some(Duration::from_millis(200));
+    let new = play(&packets, setup);
+    assert_eq!(old.shown.len(), 1001);
+    assert_eq!(new.shown.last().unwrap().motion, old.shown.last().unwrap().motion);
+    assert!(new.shown.len() < old.shown.len());
+    assert!(new.shown.last().unwrap().shown_us < old.shown.last().unwrap().shown_us);
+}
+
+/// Feed the real replay in stable arrival order. The output contains only
+/// completed calls, with no synthetic origin or assumed sampling interval.
+pub(crate) fn play(packets: &[Packet], setup: impl Into<Setup>) -> Playback {
+    play_with_veto(packets, setup.into(), true)
+}
+
+fn play_with_veto(packets: &[Packet], setup: Setup, veto: bool) -> Playback {
+    let mut receiver = seam_core::ReceiverTracker::new();
+    let sample = if veto { MotionReplay::link_sample } else { MotionReplay::record_link_delay };
     let start = Instant::now();
     let at = |us: u64| start + Duration::from_micros(us);
-    let script = hand_script(device, seed, profile.run_us(), setup.rests);
+    let us = |when: Instant| when.duration_since(start).as_micros() as u64;
+    let host = HostId::from_u128(7);
+    let mut replay = MotionReplay::new(setup.speed).steady(setup.steady).tuned(setup.tuning);
+    let mut playback = Playback::default();
+    let mut last = None::<Motion>;
+    let mut held = false;
+    // Replay releases work into one FIFO. Its clock remains independent of OS
+    // service. A stall pauses even an in-progress call, without charging idle time.
+    let mut free = 0u64;
+    let inject = |ready: u64, free: &mut u64| {
+        let begin = ready.max(*free);
+        *free = begin + setup.call_cost_us;
+        if let Some((from, to)) = setup.injector_stall {
+            if begin < to && (begin >= from || *free > from) {
+                *free += to.saturating_sub(from.max(begin));
+            }
+        }
+        *free
+    };
+    let mut apply = |when: u64, motion: Motion, last: &mut Option<Motion>, free: &mut u64, replay: &mut MotionReplay| {
+        // The script grants the newest epoch immediately. Use the real
+        // receiver for sequence restarts, duplicate and stale checks.
+        let epoch = last.map_or(motion.epoch, |m| m.epoch.max(motion.epoch));
+        let (step, noop) = receiver.apply_observed(host, motion, epoch);
+        if step.is_some() || noop {
+            *last = Some(motion);
+            playback.shown.push(Shown { shown_us: inject(when, free), motion });
+            if let (Some(_), Some(calls)) = (step, replay.calls()) {
+                calls.record(at(*free), Duration::from_micros(setup.call_cost_us));
+            }
+        }
+    };
+    let mut arrivals: Vec<_> = packets.iter().collect();
+    arrivals.sort_by_key(|p| p.arrival_us);
+    let mut arrivals = arrivals.into_iter();
+    let mut transitions = arrivals.as_slice().iter().filter(|p| p.lane == Lane::Stream).count();
+    let mut observed = 0;
+    loop {
+        let packet = arrivals.as_slice().first().copied();
+        if let Some(due) = replay.next_due().filter(|due| packet.is_none_or(|p| *due <= at(p.arrival_us))) {
+            let (_, mut m) = replay.pop_due(due).expect("due motion");
+            // A new packet can move an older release into the past. It
+            // cannot make us deliver before the packet that did so.
+            let release = us(due).max(observed);
+            let now = release.max(free);
+            if !held && replay.skip_due(at(now)) {
+                if let Some(base) = last {
+                    let following = arrivals.as_slice().iter()
+                        .take(super::INJECT_QUEUE_DROPPABLE_CAP)
+                        .take_while(|p| p.arrival_us <= now)
+                        .filter(|p| p.lane != Lane::Keepalive)
+                        .map(|p| (p.lane == Lane::Motion).then_some((p.motion, at(p.arrival_us))));
+                    // This script uses one wide virtual desktop without edges.
+                    let room = super::motion_skip::Room { x: 1e6, y: 1e6, width: 2e6, height: 2e6 };
+                    let (newest, _, extra, skipped) = replay.skip_run(
+                        at(now), base, room, (host, m, None), following,
+                    );
+                    m = newest;
+                    let mut remaining = extra;
+                    while remaining > 0 {
+                        let Some(p) = arrivals.next() else { break };
+                        observed = p.arrival_us;
+                        if p.lane == Lane::Keepalive {
+                            sample(&mut replay, host, at(p.arrival_us), p.arrival_us as i64 - p.hand_us as i64);
+                            continue;
+                        }
+                        m = p.motion;
+                        replay.skip_consumed(host, m, at(p.arrival_us));
+                        remaining -= 1;
+                    }
+                    if skipped != 0 {
+                        playback.skips += 1;
+                        playback.skipped += skipped;
+                    }
+                }
+            }
+            apply(release, m, &mut last, &mut free, &mut replay);
+            continue;
+        }
+        let Some(packet) = arrivals.next() else { break };
+        observed = packet.arrival_us;
+        let arrived = packet.arrival_us;
+        match packet.lane {
+            Lane::Motion => {
+                replay.push(host, packet.motion, at(arrived));
+                playback.held_packets += replay.take_stats().0;
+            }
+            Lane::Keepalive => sample(&mut replay, host, at(arrived), arrived as i64 - packet.hand_us as i64),
+            Lane::Stream => {
+                // Every event is a barrier. The script sends paired transitions.
+                replay.skip_ordered();
+                let pending: Vec<_> = replay.flush().map(|(_, m)| m).collect();
+                for m in pending {
+                    apply(arrived, m, &mut last, &mut free, &mut replay);
+                }
+                apply(arrived, packet.motion, &mut last, &mut free, &mut replay);
+                playback.presses.push((packet.press, inject(arrived, &mut free)));
+                // Pairs stand for down/up. One unpaired final checkpoint
+                // stands for a wheel turn and does not latch a held key.
+                transitions -= 1;
+                held = !held && transitions != 0;
+            }
+        }
+    }
+    playback
+}
+
+#[cfg(test)]
+mod recovery_rows {
+    use super::*;
+
+    // One logical unit every millisecond. No random input, network or real clock.
+    fn script(holes: &[(u64, u64)], tail: u64, bunch_us: u64) -> Vec<Packet> {
+        let mut packets = Vec::new();
+        for seq in 1..=tail {
+            let hand_us = seq * 1000;
+            let mut arrival_us = hand_us;
+            for &(start, span) in holes {
+                if (start..start + span).contains(&seq) {
+                    arrival_us = (start + span) * 1000 + (seq - start) * bunch_us / span;
+                }
+            }
+            arrival_us = arrival_us.max(packets.last().map_or(0, |p: &Packet| p.arrival_us));
+            packets.push(Packet {
+                lane: Lane::Motion, hand_us, arrival_us, press: 0,
+                motion: Motion { epoch: 1, seq, cum_dx: seq as f64, cum_dy: 0.0 },
+            });
+        }
+        packets
+    }
+
+    fn setup(bound: Option<u64>, call_cost_us: u64) -> Setup {
+        Setup { call_cost_us, ..Setup::from(Tuning {
+            skip_after: bound.map(Duration::from_millis), ..Tuning::default()
+        }) }
+    }
+
+    // Frozen f8f26bd reference, before look-ahead changed the playback loop.
+    fn baseline(packets: &[Packet], setup: impl Into<Setup>) -> Playback {
+        let setup = setup.into();
+        let start = Instant::now();
+        let at = |us: u64| start + Duration::from_micros(us);
+        let us = |when: Instant| when.duration_since(start).as_micros() as u64;
+        let host = HostId::from_u128(7);
+        let mut replay = MotionReplay::new(setup.speed).steady(setup.steady).tuned(setup.tuning);
+        let mut playback = Playback::default();
+        let mut last_seq = 0;
+        // Replay releases work into one FIFO. Its clock remains independent of OS
+        // service. A stall pauses even an in-progress call, without charging idle time.
+        let mut free = 0u64;
+        let mut inject = |ready: u64| {
+            let begin = ready.max(free);
+            free = begin + setup.call_cost_us;
+            if let Some((from, to)) = setup.injector_stall {
+                if begin < to && (begin >= from || free > from) {
+                    free += to.saturating_sub(from.max(begin));
+                }
+            }
+            free
+        };
+        let mut apply = |when: u64, motion: Motion, inject: &mut dyn FnMut(u64) -> u64| {
+            if motion.seq > last_seq {
+                last_seq = motion.seq;
+                playback.shown.push(Shown { shown_us: inject(when), motion });
+            }
+        };
+        let mut arrivals: Vec<_> = packets.iter().collect();
+        arrivals.sort_by_key(|p| p.arrival_us);
+        for packet in arrivals {
+            let arrived = packet.arrival_us;
+            while let Some(due) = replay.next_due().filter(|due| *due <= at(arrived)) {
+                let (_, m) = replay.pop_due(due).expect("due motion");
+                apply(us(due), m, &mut inject);
+            }
+            match packet.lane {
+                Lane::Motion => {
+                    replay.push(host, packet.motion, at(arrived));
+                    playback.held_packets += replay.take_stats().0;
+                    while let Some((_, m)) = replay.pop_due(at(arrived)) {
+                        apply(arrived, m, &mut inject);
+                    }
+                }
+                Lane::Keepalive => replay.link_sample(host, at(arrived), arrived as i64 - packet.hand_us as i64),
+                Lane::Stream => {
+                    // Clicks and keys find the pointer where the motion left it.
+                    for (_, m) in replay.flush() {
+                        apply(arrived, m, &mut inject);
+                    }
+                    apply(arrived, packet.motion, &mut inject);
+                    playback.presses.push((packet.press, inject(arrived)));
+                }
+            }
+        }
+        while let Some(due) = replay.next_due() {
+            let (_, m) = replay.pop_due(due).expect("due motion");
+            apply(us(due), m, &mut inject);
+        }
+        playback
+    }
+
+    #[test]
+    fn skip_off_preserves_releases_pulled_forward_by_a_new_arrival() {
+        for gap in [20, 54, 105, 126, 199, 300, 1000, 2000] {
+            for bunch in [0, 2205, 20_000] {
+                let packets = script(&[(51, gap), (101+gap, gap)], 2500+2*gap, bunch);
+                for cost in [0, 500] {
+                    let cfg = setup(None, cost);
+                    let old = baseline(&packets, cfg);
+                    let off = play(&packets, cfg);
+                    assert!(old == off, "off differs at {gap}/{bunch}/{cost}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skip_rests_with_short_holes_keep_the_original_playout() {
+        for step in [1000, 8000] {
+            for rest in [150_000, 200_000, 250_000, 500_000, 1_000_000, 5_000_000] {
+                for hole in [20_000, 50_000, 54_000, 100_000, 113_000, 126_000] {
+                    for lead in [1000, 6000, 20_000, 100_000] {
+                        for keep in [true, false] {
+                            let p = restart(step, rest, hole, lead, step, keep, false);
+                            for cost in [0, 500] {
+                                let old = baseline(&p, setup(None, cost));
+                                let new = play(&p, setup(Some(200), cost));
+                                assert_eq!(new.skips, 0, "{step}/{rest}/{hole}/{lead}/{keep}");
+                                assert!(old == new);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn restart(step: u64, rest: u64, hole: u64, lead: u64, warm: u64, keep: bool, crossed: bool) -> Vec<Packet> {
+        let mut p = Vec::new();
+        let end = 160_000 + rest + lead;
+        let mut seq = 0;
+        let mut push = |t, lane, epoch| {
+            seq += u64::from(lane == Lane::Motion);
+            p.push(Packet {
+                lane, hand_us: t, arrival_us: if (end-hole..end).contains(&t) { end } else { t },
+                motion: Motion { epoch, seq, cum_dx: seq as f64, cum_dy: 0.0 }, press: 0,
+            });
+        };
+        if warm > 0 {
+            for t in (warm..=160_000).step_by(warm as usize) {
+                push(t, Lane::Motion, 1);
+            }
+        }
+        if keep {
+            for t in (260_000..end-lead).step_by(100_000) {
+                push(t, Lane::Keepalive, 1);
+            }
+        }
+        for t in (end-lead..=end+100_000).step_by(step as usize) {
+            push(t, Lane::Motion, if crossed { 2 } else { 1 });
+        }
+        if crossed {
+            let old = p.iter().filter(|p| p.lane == Lane::Motion && p.motion.epoch == 1).count() as u64;
+            for point in p.iter_mut().filter(|p| p.motion.epoch == 2) {
+                point.motion.seq -= old;
+                point.motion.cum_dx -= old as f64;
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn skip_zero_for_slow_then_fast_hand_connect_and_crossing() {
+        for step in [1000, 8000] {
+            for rest in [150_000, 250_000, 500_000, 1_000_000, 5_000_000] {
+                for hole in [20_000, 50_000, 54_000, 100_000, 113_000, 126_000] {
+                    for (warm, crossed) in [(8000, false), (0, false), (8000, true)] {
+                        for keep in [true, false] {
+                            let p = restart(step, rest, hole, hole, warm, keep, crossed);
+                            let reference = play(&p, setup(None, 200));
+                            if crossed {
+                                let first = reference.shown.iter().find(|s| s.motion.epoch == 2).unwrap();
+                                assert_eq!(first.motion.seq, 1);
+                                assert_eq!(reference.shown.len(), p.iter().filter(|p| p.lane == Lane::Motion).count());
+                            } else {
+                                assert!(reference == baseline(&p, setup(None, 200)));
+                            }
+                            assert!(play(&p, setup(Some(200), 200)) == reference,
+                                "{step}/{rest}/{hole}/{warm}/{crossed}/{keep}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skip_epoch_accepts_the_first_new_sequence_and_drops_old_tail() {
+        let mut packets = script(&[], 12, 0);
+        for p in &mut packets[10..] {
+            p.motion.epoch = 2;
+            p.motion.seq -= 10;
+        }
+        let mut late = packets[9];
+        late.arrival_us = 13_000;
+        late.motion.seq = 999;
+        packets.push(late);
+        for bound in [None, Some(200)] {
+            let p = play(&packets, setup(bound, 0));
+            assert_eq!(p.shown.len(), 12);
+            assert_eq!(p.shown[10].motion, packets[10].motion);
+            assert_eq!(p.shown[11].motion, packets[11].motion);
+        }
+    }
+
+    #[test]
+    fn skip_only_once_after_a_burst_and_only_for_expensive_work() {
+        let p = script(&[(51, 2000)], 2550, 2000);
+        for cost in [0, 50, 200, 500, 1000] {
+            let new = play(&p, setup(Some(200), cost));
+            if cost <= 50 {
+                assert!(new == baseline(&p, setup(None, cost)));
+            } else {
+                assert_eq!(new.skips, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn skip_epoch_change_and_loss_alone_keep_the_original_playout() {
+        for gap in [300, 1000, 2000] {
+            let mut p = script(&[(51, gap)], 3000, 2000);
+            for packet in &mut p[50..] { packet.motion.epoch += 1; }
+            assert!(play(&p, setup(Some(200), 500)) == baseline(&p, setup(None, 500)));
+            p.drain(50..50+gap as usize);
+            for packet in &mut p[50..] { packet.motion.epoch = 1; }
+            assert!(play(&p, setup(Some(200), 500)) == baseline(&p, setup(None, 500)));
+        }
+    }
+
+    #[test]
+    fn skip_short_and_affordable_backlogs_leave_playout_unchanged() {
+        let packets = script(&[(51, 300)], 350, 2000);
+        for cost in [0, 50, 200, 500] {
+            assert!(play(&packets, setup(Some(200), cost)) == baseline(&packets, setup(None, cost)));
+        }
+    }
+
+    #[test]
+        fn skip_short_holes_and_slow_service_alone_are_identical() {
+        for gap in [0, 54, 100, 130, 150, 190, 198, 199] {
+            let packets = script(&[(51, gap)], 2000, 2000);
+            for cost in [0, 200, 1000, 1500] {
+                assert_eq!(play(&packets, setup(None, cost)), play(&packets, setup(Some(200), cost)));
+            }
+        }
+    }
+
+    #[test]
+    fn skip_events_and_drag_survive_inside_the_queue() {
+        for n in [1000, 1600] {
+            for cost in [200, 500, 1000] {
+                let mut packets = script(&[(51, n)], n + 250, 2000);
+                let down = n / 2 + 50;
+                let up = down + 80;
+                // Each pair is guarded as a drag, including keys and wheel checkpoints.
+                for (id, seq) in [down, up, up+10, up+20, up+30, up+40].into_iter().enumerate().rev() {
+                    let at = seq as usize;
+                    let event = Packet { lane: Lane::Stream, press: id as u32, ..packets[at-1] };
+                    packets.insert(at, event);
+                }
+                let old = play(&packets, setup(None, cost));
+                let new = play(&packets, setup(Some(200), cost));
+                assert_eq!(new.presses.len(), 6);
+                for (id, (number, when)) in new.presses.iter().enumerate() {
+                    assert_eq!(*number as usize, id);
+                    let sent = packets.iter().find(|p| p.lane == Lane::Stream && p.press == *number).unwrap();
+                    let at = new.shown.partition_point(|s| s.shown_us < *when);
+                    assert_eq!(new.shown[at-1].motion, sent.motion);
+                }
+                assert_eq!(new.shown.iter().filter(|s| (down..=up).contains(&s.motion.seq)).count(), 81);
+                assert_eq!(new.shown.last().unwrap().motion, old.shown.last().unwrap().motion);
+                let mut drag = script(&[(51, n)], n + 250, 2000);
+                drag.insert(2, Packet { lane: Lane::Stream, ..drag[1] });
+                drag.push(Packet { lane: Lane::Stream, press: 1, ..*drag.last().unwrap() });
+                assert_eq!(play(&drag, setup(Some(200), cost)), play(&drag, setup(None, cost)));
+            }
+        }
+    }
+
+    #[test]
+    fn skip_reordered_tcp_tail_after_udp_never_reverses_or_doubles_travel() {
+        let mut packets = script(&[(51, 1000)], 1500, 2000);
+        // All samples share one cumulative sequence across the two lanes.
+        for p in &mut packets[700..800] { p.arrival_us = 1_200_500; }
+        for bound in [None, Some(200)] {
+            let p = play(&packets, setup(bound, 500));
+            assert!(p.shown.windows(2).all(|w| w[0].motion.seq < w[1].motion.seq));
+            assert_eq!(p.shown.last().unwrap().motion.cum_dx, 1500.0);
+        }
+    }
+    #[test]
+    fn skip_real_holds_on_a_slow_injector_at_fast_report_rates() {
+        for reports in [2, 4, 8] {
+            for hole in [300, 1000] {
+                let packets: Vec<_> = script(&[(301,hole)], 551+hole, 2205).into_iter()
+                    .step_by(3).map(|mut p| {
+                        p.motion.seq *= reports;
+                        p
+                    }).collect();
+                let fast = play(&packets, setup(Some(200), 0));
+                assert!(fast == baseline(&packets, setup(None, 0)));
+                let slow = play(&packets, setup(Some(200), 2500));
+                assert_eq!(slow.skips, 1, "{reports}/{hole}");
+                assert_eq!(fast.shown.last().unwrap().motion, slow.shown.last().unwrap().motion);
+            }
+        }
+    }
+
+    #[test]
+    fn skip_split_queue_once_per_stretch() {
+        let mut p = script(&[(51,1000)], 1250, 2000);
+        p.insert(551, Packet {lane:Lane::Stream,press:1,..p[550]});
+        p.insert(550, Packet {lane:Lane::Stream,..p[549]});
+        let b = play(&p,setup(Some(200),200));
+        assert!(b.skips <= b.presses.len() + 1);
+    }
+
+    // Frames while the hand is scripted to move. Measure the largest
+    // individual step separately, including completions after hand stop.
+    fn summary(p: &Playback, target_seq: u64, horizon: u64) -> (usize, u64, u64) {
+        let position = |t| p.shown.partition_point(|s| s.shown_us <= t);
+        let frozen = (0..16).map(|phase| {
+            let frame = |i: u64| phase * 1_000_000 / 960 + i * 1_000_000 / 60;
+            (1..).take_while(|i| frame(*i) < horizon)
+                .filter(|i| position(frame(*i)) == position(frame(*i - 1))).count()
+        }).sum();
+        let largest = p.shown.windows(2).map(|w| w[1].motion.seq - w[0].motion.seq).max().unwrap();
+        let catch = p.shown.iter().find(|s| s.motion.seq >= target_seq).unwrap().shown_us;
+        (frozen, largest, catch)
+    }
+
+    #[test]
+    #[ignore = "simulated transitions inside holds"]
+    fn skip_measure_recovery_actions() {
+        for n in [1000, 1600, 2000] {
+            for cost in [200, 500] {
+                for (kind, width) in [("click", 1), ("key", 80), ("drag", 100), ("wheel", 0)] {
+                    let mut p = script(&[(51, n)], n + 250, 2000);
+                    let first = (50 + n / 2) as usize;
+                    let last = first + width;
+                    if width > 0 {
+                        p.insert(last, Packet { lane: Lane::Stream, press: 1, ..p[last-1] });
+                    }
+                    p.insert(first, Packet { lane: Lane::Stream, ..p[first-1] });
+                    let a = baseline(&p, setup(None, cost));
+                    let b = play(&p, setup(Some(200), cost));
+                    assert_eq!(a.presses.len(), b.presses.len());
+                    for (i, &(id, time)) in b.presses.iter().enumerate() {
+                        assert_eq!(id as usize, i);
+                        let at = b.shown.partition_point(|s| s.shown_us < time);
+                        assert_eq!(b.shown[at - 1].motion.seq as usize, first + i * width);
+                    }
+                    assert_eq!(b.shown.iter().filter(|s| (first..=last).contains(&(s.motion.seq as usize))).count(), width + 1);
+                    assert_eq!(a.shown.last().unwrap().motion, b.shown.last().unwrap().motion);
+                    let jumps = b.shown.windows(2).filter(|w| w[1].motion.seq > w[0].motion.seq + 1);
+                    let before = jumps.clone().filter(|w| w[1].motion.seq <= first as u64).count();
+                    let after = jumps.count() - before;
+                    assert_eq!(before + after, b.skips);
+                    assert!(before <= 1 && after <= 1 && b.skips <= b.presses.len() + 1);
+                    for (mode, out) in [("old", &a), ("200", &b)] {
+                        let (frames, largest, time) = summary(out, n + 50, (n + 250) * 1000);
+                        let catch = time.saturating_sub((n + 51) * 1000);
+                        println!("ACT,{n},{cost},{kind},{mode},{before},{after},{},{},{frames},{largest},{catch}", out.skipped, out.presses[0].1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired simulated fast restarts"]
+    fn skip_measure_recovery_fast() {
+        for step in [1000, 500, 250, 125] {
+            for warm in [8000, 0, step] {
+                for (lane, keep, paced) in [("udp", true, true), ("tcp", true, false), ("tcp-silent", false, false)] {
+                    let mut different = [0; 2];
+                    let mut jumps = [0; 2];
+                    let mut total = 0;
+                    for rest in [150_000, 250_000, 500_000, 1_000_000, 5_000_000] {
+                        for hole in [20_000, 50_000, 54_000, 100_000, 113_000, 126_000] {
+                            for lead in [1000, 6000, 20_000, 100_000, hole] {
+                                if lead > hole { continue; }
+                                let mut p = restart(step, rest, hole, lead, warm, keep, false);
+                                if paced {
+                                    // A 3 ms packet grid with cumulative report numbers.
+                                    p.retain(|p| p.lane != Lane::Motion || p.hand_us <= 160_000
+                                        || (p.hand_us - 160_000 - rest) % 3000 == 0);
+                                }
+                                let old = baseline(&p, setup(None, 200));
+                                for (i,veto) in [false,true].into_iter().enumerate() {
+                                    let new = play_with_veto(&p, setup(Some(200), 200), veto);
+                                    assert!(new.skips <= 1);
+                                    if new.skips != 0 {
+                                        let target = p.iter().rfind(|s| s.hand_us < 160_000 + rest + lead).unwrap().motion.seq;
+                                        let horizon = p.last().unwrap().hand_us;
+                                        for (mode, out) in [("old", &old), ("200", &new)] {
+                                            let (frames, largest, time) = summary(out, target, horizon);
+                                            let catch = time.saturating_sub(160_000 + rest + lead);
+                                            println!("MISS,{step},{warm},{lane},{rest},{hole},{lead},{i},{mode},{frames},{largest},{catch}");
+                                        }
+                                    }
+                                    different[i] += usize::from(old != new);
+                                    jumps[i] += new.skips;
+                                    assert_eq!(old.shown.last().unwrap().motion, new.shown.last().unwrap().motion);
+                                }
+                                total += 1;
+                            }
+                        }
+                    }
+                    println!("FAST,{step},{warm},{lane},{total},{},{},{},{}",different[0],different[1],jumps[0],jumps[1]);
+                    if step == 1000 { assert_eq!(different, [0, 0]); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "simulated release sweep"]
+    fn skip_measure_recovery_span() {
+        for step in [1, 8] {
+            for duration in [300, 1000, 2000] {
+                let end = 161 + duration;
+                for release in [2, 5, 10, 20, 50, 80, 100] {
+                    for moving in [false, true] {
+                        let tail = if moving { end + 2500 } else { end - 1 };
+                        let mut packets = script(&[(161, duration)], tail, release * 1000);
+                        packets.retain(|p| (p.motion.seq-1) % step == 0);
+                        for (i,p) in packets.iter_mut().enumerate() { p.motion.seq = i as u64 + 1; }
+                        let target = packets.iter().rfind(|p| p.hand_us < end*1000).unwrap().motion.seq;
+                        for cost in [0, 500] {
+                            let a = play(&packets, setup(None, cost));
+                            let b = play(&packets, setup(Some(200), cost));
+                            assert_eq!(a.shown.last().unwrap().motion, b.shown.last().unwrap().motion);
+                            if b.skips == 0 { assert!(a == b); }
+                            for (mode, out) in [("old", &a), ("200", &b)] {
+                                let (frames, largest, time) = summary(out, target, tail * 1000);
+                                let catch = time.saturating_sub(end * 1000);
+                                println!("SPAN,{step},{duration},{release},{moving},{cost},{mode},{},{},{frames},{largest},{catch}",
+                                    out.skips, out.skipped);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "trace of late motion during the next hole"]
+    fn skip_measure_train_trace() {
+        let mut holes = Vec::new();
+        let mut start = 51;
+        for span in [210, 250, 300, 400, 210, 250, 300, 400] {
+            holes.push((start, span));
+            start += span + 500;
+        }
+        let horizon = start + 2500;
+        let packets = script(&holes, horizon, 2000);
+        for (mode, bound) in [("old", None), ("200", Some(200))] {
+            let p = play(&packets, setup(bound, 1000));
+            let position = |us| p.shown.partition_point(|s| s.shown_us <= us);
+            for &(from, duration) in &holes {
+                // Calls outstanding at the start, before any newly held report.
+                let queued = p.shown.iter().filter(|s| s.motion.seq < from && s.shown_us > from*1000).count();
+                let last = p.shown[position(from * 1000) - 1].motion.seq;
+                let waiting = p.shown.iter()
+                    .filter(|s| s.motion.seq < from && s.shown_us > from * 1000 + 1000).count();
+                println!("HOLE,{mode},{from},{},{queued},{waiting},{last}", from + duration);
+            }
+            for phase in 0..16 {
+                let frame = |i: u64| phase * 1_000_000 / 960 + i * 1_000_000 / 60;
+                let frozen: Vec<_> = (1..).take_while(|i| frame(*i) < horizon * 1000)
+                    .filter(|i| position(frame(*i)) == position(frame(*i - 1))).collect();
+                println!("FRAMES,{mode},{phase},{frozen:?}");
+            }
+        }
+    }
+
+    // Manual paired measurement. No wall time, transport or real injection.
+    #[test]
+    #[ignore = "paired simulated catch-up and train of holes"]
+    fn skip_measure_recovery() {
+        println!("script,cost_us,mode,skips,omitted,skip_millihz,catch_us,lag100,lag250,lag500,lag1000,lag2000,peak_age_us,frozen60_total16,max_step,end_error,episodes,phases");
+        let compare = |label: &str, packets: &[Packet], start_ms: u64, end_ms: u64, cost| {
+            for (mode, bound) in [
+                ("old", None), ("160", Some(160)), ("200", Some(200)), ("250", Some(250)),
+            ] {
+                let p = play(packets, setup(bound, cost));
+                let episodes = p.skips;
+                let position = |us| {
+                    let i = p.shown.partition_point(|s| s.shown_us <= us);
+                    if i == 0 { 0 } else { p.shown[i-1].motion.seq }
+                };
+                let lag = |ms: u64| {
+                    let t = end_ms + ms;
+                    t.min(packets.len() as u64).saturating_sub(position(t * 1000))
+                };
+                let end_err = packets.len() as u64 - p.shown.last().unwrap().motion.seq;
+                assert_eq!(end_err, 0);
+                let first = p.shown.iter().find(|s| s.motion.seq >= end_ms-1).unwrap();
+                let catch = first.shown_us.saturating_sub(end_ms * 1000);
+                let peak = p.shown.iter().map(|s| s.shown_us.saturating_sub(s.motion.seq * 1000)).max().unwrap();
+                let jump = p.shown.windows(2).map(|w| w[1].motion.seq - w[0].motion.seq).max().unwrap();
+                let phases: Vec<_> = (0..16).map(|phase| {
+                    let frame = |i: u64| phase * 1_000_000 / 960 + i * 1_000_000 / 60;
+                    (1..).take_while(|i| frame(*i) < packets.len() as u64 * 1000)
+                        .filter(|i| position(frame(*i)) == position(frame(*i - 1))).count()
+                }).collect();
+                let frozen = phases.iter().sum::<usize>();
+                let rate = episodes as u64 * 1_000_000 / (end_ms - start_ms);
+                println!("{label},{cost},{mode},{},{},{rate},{catch},{},{},{},{},{},{peak},{frozen},{jump},{end_err},{episodes},{phases:?}",
+                    p.skips, p.skipped, lag(100), lag(250), lag(500), lag(1000), lag(2000));
+            }
+        };
+        for duration in [100, 130, 300, 1000, 1600, 2000] {
+            let end = 51 + duration;
+            for moving in [false, true] {
+                let tail = if moving { end + 2500 } else { end - 1 };
+                let packets = script(&[(51, duration)], tail, 2000);
+                for cost in [0, 50, 100, 200, 500, 1000] {
+                    compare(&format!("h{duration}-{moving}"), &packets, 51, end, cost);
+                }
+            }
+        }
+        for gap in [50, 100, 200, 500] {
+            let mut holes = Vec::new();
+            let mut pos = 51;
+            for span in [210, 250, 300, 400, 210, 250, 300, 400] {
+                holes.push((pos, span));
+                pos += span + gap;
+            }
+            let packets = script(&holes, pos + 2500, 2000);
+            for cost in [0, 200, 500, 1000] {
+                compare(&format!("train{gap}"), &packets, 51, pos - gap, cost);
+            }
+        }
+    }
+}
+
+/// Playback in virtual microseconds. Ordinals start at one independently per lane.
+/// The callback gives absolute delivery times or loss. The stream preserves FIFO,
+/// datagrams can reorder, and simultaneous deliveries retain send order.
+pub(crate) fn run_link(
+    mut link: impl FnMut(Lane, u64, u64) -> Option<u64>,
+    run_us: u64,
+    device: Device,
+    seed: u64,
+    setup: impl Into<Setup>,
+) -> Outcome {
+    let setup = setup.into();
+    let script = hand_script(device, seed, run_us, setup.rests);
     let mut sent = send(device, &script);
     if setup.crossings {
         // Cross during the first inter-stroke pause after each second.
@@ -495,96 +1265,6 @@ pub(crate) fn run(profile: Profile, device: Device, seed: u64, setup: impl Into<
         assert!(epoch > 2);
     }
 
-    // The link. Each lane delivers in the order it was sent.
-    let mut arrivals: Vec<(u64, u64, Arrival)> = Vec::new();
-    let (mut datagrams, mut segments, mut keepalives) = (0u64, 0u64, 0u64);
-    let (mut last_datagram, mut last_segment) = (0u64, 0u64);
-    for (order, (sent_us, what)) in sent.iter().enumerate() {
-        if matches!(what, Arrival::Keepalive(_)) {
-            // A datagram of its own kind: its own numbers, so that the motion and the keys meet
-            // the very same link with and without it.
-            keepalives += 1;
-            if let Some(arrived) = profile.delivery(start, seed ^ 0x6b61, false, keepalives, *sent_us) {
-                // Leave a clean baseline before the radio starts leaving.
-                let jitter = if setup.keepalive_jitter && AWDL_SESSION_US.contains(sent_us) {
-                    12_000 + pick(seed, 17, keepalives, 3_001)
-                } else {
-                    0
-                };
-                arrivals.push((arrived + jitter, order as u64, *what));
-            }
-            continue;
-        }
-        let stream = matches!(what, Arrival::Press(..));
-        let (ordinal, last) = if stream {
-            segments += 1;
-            (segments, &mut last_segment)
-        } else {
-            datagrams += 1;
-            (datagrams, &mut last_datagram)
-        };
-        if let Some(mut arrived) = profile.delivery(start, seed, stream, ordinal, *sent_us) {
-            if let (Some(delay), false) = (setup.oracle, stream) {
-                if AWDL_SESSION_US.contains(sent_us) {
-                    arrived = arrived.max(sent_us + 2_000 + delay.as_micros() as u64);
-                }
-            }
-            // A further interval of jitter on one motion packet in ten, before FIFO.
-            if !stream && setup.motion_jitter_us != 0 && pick(seed, 43, ordinal, 10) == 0 {
-                arrived += setup.motion_jitter_us;
-            }
-            *last = arrived.max(*last);
-            arrivals.push((*last, order as u64, *what));
-        }
-    }
-    arrivals.sort_by_key(|(at, order, _)| (*at, *order));
-
-    // The controlled computer, as `inject_thread_loop` runs it.
-    let host = HostId::from_u128(7);
-    let mut replay = MotionReplay::new(setup.speed).steady(setup.steady).tuned(setup.tuning);
-    let (mut last_seq, mut last_cum) = (0u64, 0.0f64);
-    // (time, sequence number reached, pointer position)
-    let mut shown: Vec<(u64, u64, f64)> = vec![(0, 0, 0.0)];
-    let mut presses: Vec<(u32, u64)> = Vec::new();
-    let mut held = 0;
-    let mut apply = |shown: &mut Vec<(u64, u64, f64)>, when: u64, m: Motion| {
-        if m.seq > last_seq {
-            last_seq = m.seq;
-            last_cum = m.cum_dx;
-            shown.push((when, last_seq, last_cum));
-        }
-    };
-    let us = |when: Instant| when.duration_since(start).as_micros() as u64;
-    for (arrived, _, what) in &arrivals {
-        while let Some(due) = replay.next_due().filter(|due| *due <= at(*arrived)) {
-            let (_, m) = replay.pop_due(due).expect("due motion");
-            apply(&mut shown, us(due), m);
-        }
-        match *what {
-            Arrival::Motion(m) => {
-                replay.push(host, m, at(*arrived));
-                held += replay.take_stats().0;
-                while let Some((_, m)) = replay.pop_due(at(*arrived)) {
-                    apply(&mut shown, *arrived, m);
-                }
-            }
-            Arrival::Keepalive(stamp) => replay.link_sample(host, at(*arrived), *arrived as i64 - stamp as i64),
-            Arrival::Press(n, checkpoint) => {
-                // Clicks and keys find the pointer where the motion left it.
-                let flushed: Vec<_> = replay.flush().collect();
-                for (_, m) in flushed {
-                    apply(&mut shown, *arrived, m);
-                }
-                apply(&mut shown, *arrived, checkpoint);
-                presses.push((n, *arrived));
-            }
-        }
-    }
-    while let Some(due) = replay.next_due() {
-        let (_, m) = replay.pop_due(due).expect("due motion");
-        apply(&mut shown, us(due), m);
-    }
-
     // The hand: (time, sequence number, position) per report.
     let mut hand: Vec<(u64, u64, f64)> = Vec::new();
     let mut made: Vec<(u32, u64)> = Vec::new();
@@ -600,7 +1280,33 @@ pub(crate) fn run(profile: Profile, device: Device, seed: u64, setup: impl Into<
         }
     }
 
-    let mut outcome = Outcome { held_packets: held, ..Outcome::default() };
+    let mut packets = Vec::new();
+    let mut ordinals = [0u64; 3];
+    let mut stream_ready = 0;
+    for (sent_us, what) in sent {
+        let (lane, motion, hand_us, press) = match what {
+            Arrival::Motion(m) => (Lane::Motion, m, hand[m.seq as usize - 1].0, 0),
+            Arrival::Press(n, m) => (Lane::Stream, m, sent_us, n),
+            Arrival::Keepalive(stamp) => (Lane::Keepalive, Motion {
+                epoch: 1, seq: 0, cum_dx: 0.0, cum_dy: 0.0,
+            }, stamp, 0),
+        };
+        let n = &mut ordinals[lane as usize];
+        *n += 1;
+        if let Some(mut arrival_us) = link(lane, *n, sent_us) {
+            if lane == Lane::Stream {
+                stream_ready = stream_ready.max(arrival_us);
+                arrival_us = stream_ready;
+            }
+            packets.push(Packet { lane, motion, hand_us, arrival_us, press });
+        }
+    }
+    let playback = play(&packets, setup);
+    let shown: Vec<_> = playback.shown.iter()
+        .map(|s| (s.shown_us, s.motion.seq, s.motion.cum_dx))
+        .collect();
+    let presses = &playback.presses;
+    let mut outcome = Outcome { held_packets: playback.held_packets, ..Outcome::default() };
     // Pointer delay: when the pointer first showed a report or a later one.
     let mut next = 0;
     let mut unrepaired = 0;
@@ -611,7 +1317,7 @@ pub(crate) fn run(profile: Profile, device: Device, seed: u64, setup: impl Into<
         match shown.get(next) {
             Some((when, _, _)) => {
                 outcome.pointer_delay_us.push(when.saturating_sub(*made_at));
-                if after_session(profile, *made_at) {
+                if setup.session_us.is_some_and(|(_, end)| *made_at >= end) {
                     outcome.delay_after_us.push(when.saturating_sub(*made_at));
                 }
             }
@@ -645,7 +1351,6 @@ pub(crate) fn run(profile: Profile, device: Device, seed: u64, setup: impl Into<
         let i = shown.partition_point(|(at, _, _)| *at <= when);
         if i == 0 { 0 } else { shown[i - 1].1 }
     };
-    let session = matches!(profile, Profile::Awdl | Profile::AwdlLong | Profile::AwdlLoose(_) | Profile::AwdlRandom);
     for phase in 0..4 {
         let mut edge = phase * FRAME_US / 4;
         let mut run = 0u64;
@@ -676,11 +1381,11 @@ pub(crate) fn run(profile: Profile, device: Device, seed: u64, setup: impl Into<
                 };
                 outcome.velocity_error.push((moved - expected).abs());
                 if following && moved == 0.0 && (owed.abs() >= 2.0 || captured.abs() >= 2.0) {
-                    if session {
-                        let part = if !AWDL_SESSION_US.contains(&edge) {
+                    if let Some((from, to)) = setup.session_us {
+                        let part = if !(from..to).contains(&edge) {
                             2
                         } else {
-                            usize::from(edge >= AWDL_SESSION_US.start + 1_000_000)
+                            usize::from(edge >= from.saturating_add(1_000_000))
                         };
                         outcome.frozen_by_part[part] += 1;
                     }
@@ -726,13 +1431,8 @@ pub(crate) fn run(profile: Profile, device: Device, seed: u64, setup: impl Into<
         outcome.press_delay_us.push(arrived.saturating_sub(*made_at));
     }
     outcome.press_delay_us.sort_unstable();
+    outcome.playback = playback;
     outcome
-}
-
-/// Whether a report made at `at` was made after the session of a profile that has one.
-fn after_session(profile: Profile, at: u64) -> bool {
-    matches!(profile, Profile::Awdl | Profile::AwdlLong | Profile::AwdlLoose(_) | Profile::AwdlRandom)
-        && at >= AWDL_SESSION_US.end
 }
 
 /// The same measurement over `seeds`, added up.
@@ -1265,4 +1965,85 @@ fn mac_playout() {
             }
         }
     }
+}
+
+#[test]
+fn injected_calls_form_one_queue_after_replay() {
+    let link = |_: Lane, _: u64, sent: u64| Some(sent + 300);
+    let clean = Setup::from(Tuning::default());
+    let run = |setup| run_link(link, RUN_US, Device::Mouse125, 17, setup);
+    let base = run(clean);
+    let busy = run(Setup { call_cost_us: 12_000, ..clean });
+    assert!(busy.pointer_delay_us.last() > base.pointer_delay_us.last());
+    assert!(busy.press_delay_us.last() > base.press_delay_us.last());
+    let blocked = run(Setup { injector_stall: Some((100_000, 2_100_000)), ..clean });
+    assert!(*blocked.pointer_delay_us.last().unwrap() > 1_800_000);
+    assert!(*blocked.press_delay_us.last().unwrap() > 1_000_000);
+    assert!(blocked.presses_complete && blocked.presses_in_order);
+    assert_eq!(blocked.end_error, 0.0);
+}
+
+#[test]
+fn caller_controls_arrivals_session_and_per_lane_ordinals() {
+    let mut counts = [0; 3];
+    let link = |lane: Lane, ordinal: u64, sent: u64| {
+        let n = &mut counts[lane as usize];
+        *n += 1;
+        assert_eq!(*n, ordinal);
+        (lane != Lane::Stream).then_some(sent + 300)
+    };
+    let setup = Setup { session_us: Some((150_000, 2_000_000)), ..Setup::from(Tuning::default()) };
+    let o = run_link(link, RUN_US, Device::Mouse125, 17, setup);
+    assert!(counts.into_iter().all(|n| n > 0));
+    assert!(!o.presses_complete);
+    assert!(!o.delay_after_us.is_empty() && o.delay_after_us.len() < o.pointer_delay_us.len());
+}
+
+#[test]
+fn play_matches_the_scripted_timeline() {
+    let setup = Setup {
+        call_cost_us: 150,
+        injector_stall: Some((180_000, 260_000)),
+        ..Setup::from(Tuning::default())
+    };
+    let device = Device::Mouse125;
+    let seed = 47;
+    let arrival = |sent: u64| if (350_000..480_000).contains(&sent) { 480_300 } else { sent + 300 };
+    let out = run_link(|_, _, sent| Some(arrival(sent)), RUN_US, device, seed, setup);
+    let script = hand_script(device, seed, RUN_US, false);
+    let mut input = Vec::new();
+    let origin = Motion { epoch: 1, seq: 0, cum_dx: 0.0, cum_dy: 0.0 };
+    for (sent, what) in send(device, &script) {
+        let (lane, motion, hand_us, press) = match what {
+            Arrival::Motion(m) => (Lane::Motion, m, sent, 0),
+            Arrival::Press(n, m) => (Lane::Stream, m, sent, n),
+            Arrival::Keepalive(stamp) => (Lane::Keepalive, origin, stamp, 0),
+        };
+        input.push(Packet { lane, motion, hand_us, arrival_us: arrival(sent), press });
+    }
+    assert!(!out.playback.shown.is_empty() && !out.playback.presses.is_empty());
+    assert!(play(&input, setup) == out.playback);
+}
+
+#[test]
+fn play_sorts_a_hole_stably_and_charges_the_checkpoint_before_the_button() {
+    let setup = Setup { speed: None, call_cost_us: 20, ..Setup::from(Tuning::default()) };
+    assert_eq!(play(&[], setup), Playback::default());
+    let moved = |seq: u64, arrival_us| Packet {
+        lane: Lane::Motion,
+        motion: Motion { epoch: 3, seq, cum_dx: seq as f64 * 0.5, cum_dy: -(seq as f64) },
+        hand_us: seq * 500,
+        arrival_us,
+        press: 0,
+    };
+    let click = Packet { lane: Lane::Stream, press: 7, ..moved(4, 131_000) };
+    let packets = [moved(2, 131_000), moved(1, 1_000), click, moved(3, 131_000), moved(5, 131_000)];
+    let played = play(&packets, setup);
+    assert_eq!(played.presses, [(7, 131_060)]);
+    assert_eq!(played.shown, [
+        Shown { shown_us: 1_020, motion: packets[1].motion },
+        Shown { shown_us: 131_020, motion: packets[0].motion },
+        Shown { shown_us: 131_040, motion: click.motion },
+        Shown { shown_us: 131_080, motion: packets[4].motion },
+    ]);
 }

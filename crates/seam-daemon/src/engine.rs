@@ -16,7 +16,7 @@ use seam_core::{
     host_relative_arrangement_matches, host_relative_positions, layout_precedes, migrate_v2_layout,
     next_wire_counter, snap_disconnected_hosts, space_options_precedes, sync_host_displays,
     validate_layout, wire_counter_valid, Edge, FocusAction, FocusSession, PendingLocalEvent,
-    ReceiverDirective, ReceiverTracker, ReleaseEvent, MAX_CANVAS_COORD, MAX_DISPLAY_DIM,
+    ReceiverDirective, ReleaseEvent, MAX_CANVAS_COORD, MAX_DISPLAY_DIM,
     MAX_WIRE_EPOCH,
 };
 #[cfg(feature = "input-bench")]
@@ -66,9 +66,12 @@ mod feel;
 mod file_drag;
 mod jump_stay;
 mod motion_replay;
+mod motion_skip;
+mod slow_channel;
 mod shortcuts;
 #[cfg(test)]
 mod weak_link_bench;
+#[cfg(test)] mod sender_cost_bench;
 #[cfg(test)]
 pub(crate) mod test_link;
 #[cfg(test)]
@@ -160,7 +163,7 @@ fn log_focus_transition(
 
 /// Enqueue a job onto `seam-inject` without letting high-rate input floods starve critical
 /// focus/release/lifecycle jobs or exhaust memory.
-fn enqueue_inject(tx: &flume::Sender<InjectJob>, job: InjectJob) {
+fn enqueue_inject(tx: &flume::Sender<InjectJob>, mut job: InjectJob) {
     let droppable = matches!(
         &job,
         InjectJob::Motion { .. }
@@ -174,8 +177,16 @@ fn enqueue_inject(tx: &flume::Sender<InjectJob>, job: InjectJob) {
             }
     );
     if droppable {
-        if tx.len() < INJECT_QUEUE_DROPPABLE_CAP {
-            let _ = tx.try_send(job);
+        let depth = tx.len();
+        if depth < INJECT_QUEUE_DROPPABLE_CAP {
+            if let Err(err) = tx.try_send(job) {
+                let mut lost = err.into_inner();
+                if let Some(stamp) = lost.receipt() {
+                    stamp.dropped();
+                }
+            }
+        } else if let Some(stamp) = job.receipt() {
+            stamp.dropped();
         }
     } else {
         let _ = tx.send(job);
@@ -477,6 +488,7 @@ struct HotState {
 
 struct PeerRecord {
     host: HostInfo,
+    slow_channel: slow_channel::Episodes,
     sleep_disconnect: Option<InputAvailability>,
     online: bool,
     sender: Option<PeerHandle>,
@@ -611,6 +623,18 @@ enum EngineCmd {
     InputBlock(InputBlock, bool, Option<flume::Sender<()>>),
 }
 
+impl InjectJob {
+    fn receipt(&mut self) -> Option<&mut seam_net::gauges::Receipt> {
+        match self {
+            Self::Motion { receipt, .. } | Self::Message { receipt, .. } => receipt.as_mut(),
+            _ => None,
+        }
+    }
+}
+
+type Stamp = Option<seam_net::gauges::Receipt>;
+type ReceiverTracker = seam_core::ReceiverTracker<Stamp>;
+
 /// Work item processed serially on the dedicated high-priority `seam-inject` OS thread.
 enum InjectJob {
     Heartbeat,
@@ -631,6 +655,7 @@ enum InjectJob {
     Motion {
         from: HostId,
         motion: Motion,
+        receipt: Stamp,
         /// When the datagram reached this computer.
         at: Instant,
     },
@@ -642,6 +667,7 @@ enum InjectJob {
     },
     Message {
         from: HostId,
+        receipt: Stamp,
         message: Message,
     },
     LocalWarp {
@@ -1201,6 +1227,7 @@ impl Engine {
             peers.insert(
                 kp.id,
                 PeerRecord {
+                    slow_channel: Default::default(),
                     sleep_disconnect: None,
                     host: HostInfo {
                         id: kp.id,
@@ -2304,28 +2331,32 @@ impl Engine {
             let peers: Vec<PeerSnapshot> = state
                 .peers
                 .values()
-                .map(|p| PeerSnapshot {
-                    id: p.host.id,
-                    name: p.host.name.clone(),
-                    os: platform_of(p.host.id, p.host.os),
-                    online: p.online,
-                    input_status: p.sleep_disconnect.unwrap_or_else(|| input.status(p.host.id)),
-                    latency_ms: p
-                        .sender
-                        .as_ref()
-                        .and_then(PeerHandle::latency_ms)
-                        .map(|ms| (ms * 10.0).round() / 10.0),
-                    link: p.sender.as_ref().map(PeerHandle::link_quality),
-                    link_hint: crate::awdl::shown_hint(
-                        connection_tips,
-                        awdl_hints.get(&p.host.id).copied(),
-                        link_hints.get(&p.host.id).copied(),
-                    )
-                    .filter(|_| p.online),
-                    address: p.address,
-                    compat: p.compat,
-                    displays: p.host.displays.clone(),
-                    lock_arrangement: state.layout.is_host_locked(p.host.id),
+                .map(|p| {
+                    let link = p.sender.as_ref().map(PeerHandle::link_quality);
+                    PeerSnapshot {
+                        id: p.host.id,
+                        name: p.host.name.clone(),
+                        os: platform_of(p.host.id, p.host.os),
+                        online: p.online,
+                        input_status: p.sleep_disconnect.unwrap_or_else(|| input.status(p.host.id)),
+                        latency_ms: p
+                            .sender
+                            .as_ref()
+                            .and_then(PeerHandle::latency_ms)
+                            .map(|ms| (ms * 10.0).round() / 10.0),
+                        slow_channel: p.slow_channel.snapshot(link.as_ref()),
+                        link,
+                        link_hint: crate::awdl::shown_hint(
+                            connection_tips,
+                            awdl_hints.get(&p.host.id).copied(),
+                            link_hints.get(&p.host.id).copied(),
+                        )
+                        .filter(|_| p.online),
+                        address: p.address,
+                        compat: p.compat,
+                        displays: p.host.displays.clone(),
+                        lock_arrangement: state.layout.is_host_locked(p.host.id),
+                    }
                 })
                 .collect();
             let layout = state.layout.clone();
@@ -2926,7 +2957,7 @@ impl Engine {
     /// Hand the inject thread a motion packet as if it had just arrived over UDP.
     #[cfg(test)]
     pub(crate) fn test_inject_udp_motion(&self, from: HostId, motion: Motion) {
-        let _ = self.shared.inject_tx.send(InjectJob::Motion { from, motion, at: Instant::now() });
+        let _ = self.shared.inject_tx.send(InjectJob::Motion { from, motion, at: Instant::now(), receipt: None });
     }
 
     /// As if mDNS had announced `peer` at `addrs`.
@@ -3152,9 +3183,9 @@ impl Engine {
         let (node, mut net_rx) = self
             .net_io
             .handle()
-            .block_on(NetNode::start_with_input_handler(
+            .block_on(NetNode::start_with_timed_input_handler(
                 net_cfg,
-                move |from, ev| match ev {
+                move |from, ev, receipt| match ev {
                     NetInputEvent::Connected { os, sender } => {
                         let job = InjectJob::PeerConnected {
                             peer_id: from,
@@ -3171,7 +3202,7 @@ impl Engine {
                     }
                     NetInputEvent::Motion(motion) => {
                         clipboard.notify_input_activity();
-                        let job = InjectJob::Motion { from, motion, at: Instant::now() };
+                        let job = InjectJob::Motion { from, motion, receipt, at: Instant::now() };
                         #[cfg(test)]
                         if let Some(link) = &inbound_link {
                             link.deliver(true, job);
@@ -3181,7 +3212,7 @@ impl Engine {
                     }
                     NetInputEvent::Message(message) => {
                         if !matches!(message, Message::Availability { .. }) { clipboard.notify_input_activity(); }
-                        let job = InjectJob::Message { from, message };
+                        let job = InjectJob::Message { from, message, receipt };
                         #[cfg(test)]
                         if let Some(link) = &inbound_link {
                             link.deliver(false, job);
@@ -3289,6 +3320,10 @@ impl Engine {
                         });
                         last_link_tick = Some(now);
                         let telemetry = link_node.take_link_telemetry();
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default().as_millis() as u64;
+                        slow_channel::update(&net_shared, &telemetry.peers, now_ms);
                         let hints = link_stability.update(&telemetry);
                         if let Ok(mut current) = net_shared.link_hints.try_lock() {
                             if *current != hints {
@@ -3377,6 +3412,10 @@ impl Engine {
         let mut state = self.shared.state.lock().expect("state lock");
         if let Some(task) = state.net_task.take() {
             task.abort();
+        }
+        // A port change can recreate the node without removing known peer records.
+        for peer in state.peers.values_mut() {
+            peer.slow_channel = Default::default();
         }
         if let Some(net) = state.net.take() {
             net.shutdown();
@@ -3881,35 +3920,128 @@ fn handoff_echo_enabled(shared: &SharedEngine) -> bool {
     !matches!(std::env::var("SEAM_HANDOFF_ECHO").ok().as_deref(), Some("off" | "0"))
 }
 
+fn skip_room(displays: &[DisplayInfo], (id, x, y): (u32, f64, f64)) -> Option<motion_skip::Room> {
+    let display = displays.iter().find(|d| d.id == id)?;
+    Some(motion_skip::Room {
+        x, y, width: f64::from(display.width), height: f64::from(display.height),
+    })
+}
+
+// A bounded look ahead on the existing consumer. Never wait for a packet.
+// One ordered job can be at the tail, and is always delivered in its turn.
+struct Backlog<'a> {
+    replay: &'a mut motion_replay::MotionReplay,
+    ready: &'a mut std::collections::VecDeque<InjectJob>,
+    now: Instant,
+}
+
+impl Backlog<'_> {
+    fn shorten(&mut self, base: Motion, room: motion_skip::Room, from: HostId, motion: &mut Motion, receipt: &mut Stamp) {
+        let following = self.ready.iter()
+            .filter(|job| !matches!(job, InjectJob::Heartbeat | InjectJob::LinkDelay { .. }))
+            .map(|job| match job {
+                InjectJob::Motion { from: peer, motion, at, .. } if *peer == from && *at <= self.now => Some((*motion, *at)),
+                _ => None,
+            });
+        let (m, stamp, extra, _) = self.replay.skip_run(
+            self.now, base, room, (from, *motion, receipt.take()), following,
+        );
+        *motion = m;
+        *receipt = stamp;
+        if extra == 0 {
+            return;
+        }
+        // Keep heartbeat and timing jobs in their original order. Stop safely
+        // on any unexpected barrier, even if the validated prefix disagrees.
+        let mut remaining = extra;
+        self.ready.retain_mut(|job| {
+            if remaining == 0 || matches!(job, InjectJob::Heartbeat | InjectJob::LinkDelay { .. }) {
+                return true;
+            }
+            if let InjectJob::Motion { from: peer, motion: next, receipt: stamp, at } = job {
+                if *peer == from && *at <= self.now {
+                    if let Some(old) = receipt.take() {
+                        old.covered();
+                    }
+                    *motion = *next;
+                    *receipt = stamp.take();
+                    self.replay.skip_consumed(from, *next, *at);
+                    remaining -= 1;
+                    return false;
+                }
+            }
+            remaining = 0;
+            true
+        });
+    }
+}
+
 fn inject_thread_loop(shared: Arc<SharedEngine>, rx: flume::Receiver<InjectJob>) {
-    let mut receiver = ReceiverTracker::new();
+    let mut receiver = ReceiverTracker::default();
     let handoff_echo = handoff_echo_enabled(&shared);
     shared.hot.lock().expect("hot lock").session.set_handoff_echo(handoff_echo);
     let mut replay = motion_replay::MotionReplay::new(motion_replay::speed_from_env())
         .steady(motion_replay::steady_from_env())
         .tuned(motion_replay::tuning_from_env());
+    let mut ready = std::collections::VecDeque::new();
 
     loop {
         // Motion passes straight through unless the network delivered it in a bunch after a
         // stall. Then it is released on time, between other jobs.
-        while let Some((from, motion)) = replay.pop_due(Instant::now()) {
-            handle_remote_motion(&shared, &mut receiver, from, motion);
+        loop {
+            let now = Instant::now();
+            let Some((from, motion, receipt)) = replay.pop_timed(now) else { break };
+            if replay.calls().is_some() {
+                if replay.skip_due(now) && ready.back().is_none_or(|job| match job {
+                    InjectJob::Motion { from: peer, .. } => *peer == from,
+                    InjectJob::Heartbeat | InjectJob::LinkDelay { .. } => true,
+                    _ => false,
+                }) {
+                    let room = INJECT_QUEUE_DROPPABLE_CAP.saturating_sub(ready.len());
+                    for _ in 0..rx.len().min(room) {
+                        let Ok(job) = rx.try_recv() else { break };
+                        let stop = match &job {
+                            InjectJob::Heartbeat | InjectJob::LinkDelay { .. } => false,
+                            InjectJob::Motion { from: peer, .. } => *peer != from,
+                            _ => true,
+                        };
+                        ready.push_back(job);
+                        if stop { break; }
+                    }
+                }
+                let run = Backlog { replay: &mut replay, ready: &mut ready, now };
+                handle_remote_run(&shared, &mut receiver, from, motion, receipt, Some(run));
+            } else {
+                handle_remote_motion(&shared, &mut receiver, from, motion, receipt);
+            }
         }
-        let job = match replay.next_due() {
-            None => match rx.recv() {
-                Ok(job) => job,
-                Err(_) => break,
-            },
-            Some(due) => match next_job_before(&rx, due) {
-                Ok(Some(job)) => job,
-                Ok(None) => continue,
-                Err(()) => break,
-            },
+        let job = if let Some(job) = ready.pop_front() {
+            job
+        } else {
+            match replay.next_due() {
+                None => match rx.recv() {
+                    Ok(job) => job,
+                    Err(_) => break,
+                },
+                Some(due) => match next_job_before(&rx, due) {
+                    Ok(Some(job)) => job,
+                    Ok(None) => continue,
+                    Err(()) => break,
+                },
+            }
         };
         if !matches!(job, InjectJob::Motion { .. } | InjectJob::Heartbeat | InjectJob::LinkDelay { .. }) {
+            if matches!(&job, InjectJob::Message {
+                message: Message::MouseButton { .. } | Message::Key { .. }
+                    | Message::KeyRepeat { .. } | Message::Scroll { .. }, ..
+            }) {
+                replay.skip_ordered();
+            } else {
+                replay.skip_barrier();
+            }
             // Clicks, keys and focus changes must find the pointer where the motion left it.
-            for (from, motion) in replay.flush() {
-                handle_remote_motion(&shared, &mut receiver, from, motion);
+            for (from, motion, receipt) in replay.flush_timed() {
+                handle_remote_motion(&shared, &mut receiver, from, motion, receipt);
             }
         }
         if !run_inject_job(&shared, &mut receiver, &mut replay, handoff_echo, job) {
@@ -3982,10 +4114,10 @@ fn run_inject_job(
             let releases = receiver.on_peer_control_silent(peer_id);
             release_for_peer(shared, peer_id, releases, false);
         }
-        InjectJob::Motion { from, motion, at } => {
+        InjectJob::Motion { from, motion, at, receipt } => {
             #[cfg(feature = "input-bench")]
             input_trace::motion_dequeued();
-            replay.push(from, motion, at);
+            replay.push_timed(from, motion, at, receipt);
             let (held, longest_us) = replay.take_stats();
             if held > 0 {
                 shared.motion_held.fetch_add(held, Ordering::Relaxed);
@@ -3993,8 +4125,8 @@ fn run_inject_job(
             }
         }
         InjectJob::LinkDelay { from, at, offset_us } => replay.link_sample(from, at, offset_us),
-        InjectJob::Message { from, message } => {
-            handle_inject_message(shared, receiver, from, message);
+        InjectJob::Message { from, message, receipt } => {
+            handle_inject_message(shared, receiver, from, message, receipt);
         }
         InjectJob::LocalWarp { focus, display_id, x, y } => {
             apply_local_warp(shared, focus, display_id, x, y);
@@ -4119,6 +4251,18 @@ fn handle_remote_motion(
     receiver: &mut ReceiverTracker,
     from: HostId,
     motion: Motion,
+    receipt: Stamp,
+) {
+    handle_remote_run(shared, receiver, from, motion, receipt, None);
+}
+
+fn handle_remote_run(
+    shared: &Arc<SharedEngine>,
+    receiver: &mut ReceiverTracker,
+    from: HostId,
+    mut motion: Motion,
+    mut receipt: Stamp,
+    mut backlog: Option<Backlog<'_>>,
 ) {
     if let Some(platform) = seam_core::platform_from_beacon(&motion) {
         shared.note_peer_platform(from, platform);
@@ -4130,7 +4274,7 @@ fn handle_remote_motion(
         return;
     }
     let now_ms = shared.monotonic_ms();
-    let (is_focus, focus_epoch, accepts_remote, echoed, at_grant) = {
+    let (is_focus, focus_epoch, accepts_remote, echoed, at_grant, eligible) = {
         let mut hot = shared.hot.lock().expect("hot lock");
         if seam_core::is_handoff_echo_beacon(&motion) {
             hot.session.note_echo_peer(from);
@@ -4145,6 +4289,19 @@ fn handle_remote_motion(
             return;
         }
         let focus_epoch = hot.session.focus().epoch;
+        let eligible = backlog.as_ref().filter(|b| b.replay.skip_due(b.now)).and_then(|_| {
+            let room = skip_room(&hot.local_displays, hot.session.last_local_cursor())?;
+            if motion.epoch != focus_epoch || hot.input.blocked()
+                || !hot.session.accepts_remote_input(from)
+                || hot.session.at_granted_entry() || hot.session.accepts_handoff_motion(from, now_ms)
+                || !shared.feel.get().pointer_speed.is_normal()
+                || hot.session.local_input_held_at(focus_epoch)?
+            {
+                return None;
+            }
+            let base = receiver.unheld_baseline(from, focus_epoch)?;
+            Some((base, room))
+        });
         // A hand-off echo: the host that has just sent the cursor home to this one says how
         // much of this host's motion it applied. The rest never went anywhere else. Taken
         // only shortly after the grant (SEAM-09-06).
@@ -4160,12 +4317,13 @@ fn handle_remote_motion(
             echoed.map(|travel| (hot.session.local_host(), travel)),
             hot.session.accepts_handoff_motion(from, now_ms)
                 && (hot.session.at_granted_entry() || hot.session.returns_own_travel(from, now_ms)),
+            eligible,
         )
     };
     if let Some((local_host, (dx, dy))) = echoed {
         if is_focus {
             // This host's own travel, applied as if its device had made it here.
-            apply_injected_motion_and_check_crossing(shared, receiver, local_host, dx, dy, true);
+            apply_injected_motion_and_check_crossing(shared, receiver, local_host, dx, dy, true, (None, None));
         } else {
             // The cursor has already moved on: the travel follows it.
             let effects = {
@@ -4180,7 +4338,11 @@ fn handle_remote_motion(
     if motion.epoch > focus_epoch {
         // UDP motion that outran the grant or focus message of its epoch, which travels over
         // TCP. Whether its sender may move the cursor is decided when that epoch begins.
-        receiver.hold_early_motion(from, motion, focus_epoch, now_ms);
+        let mut receipt = receipt;
+        if let Some(r) = &mut receipt {
+            r.stage();
+        }
+        receiver.hold_early_with(from, motion, focus_epoch, now_ms, receipt);
         return;
     }
     if !accepts_remote {
@@ -4188,8 +4350,17 @@ fn handle_remote_motion(
     }
     if is_focus {
         if motion.epoch == focus_epoch {
-            if let Some((dx, dy)) = receiver.apply_motion(from, motion, focus_epoch) {
-                apply_injected_motion_and_check_crossing(shared, receiver, from, dx, dy, at_grant);
+            if let (Some(run), Some((base, room))) = (backlog.as_mut(), eligible) {
+                run.shorten(base, room, from, &mut motion, &mut receipt);
+            }
+            let (step, noop) = receiver.apply_observed(from, motion, focus_epoch);
+            if let Some((dx, dy)) = step {
+                apply_injected_motion_and_check_crossing(shared, receiver, from, dx, dy, at_grant,
+                    (receipt, backlog.and_then(|b| b.replay.calls())));
+            } else if noop {
+                receipt.into_iter().for_each(|r| r.noop());
+            } else if let Some(receipt) = receipt {
+                receipt.covered();
             }
         }
         return;
@@ -4217,6 +4388,7 @@ fn apply_injected_motion_and_check_crossing(
     dx: f64,
     dy: f64,
     at_grant: bool,
+    (receipt, calls): (Stamp, Option<&mut motion_skip::Calls>),
 ) {
     if !can_inject_local(shared) {
         return;
@@ -4225,9 +4397,17 @@ fn apply_injected_motion_and_check_crossing(
     // From here on the move is in this computer's own units; what is handed on goes back.
     let speed = feel::pointer_speed(shared, from);
     let (dx, dy) = (speed.to_screen(dx), speed.to_screen(dy));
-    let outcome = timed_inject(&shared.inject_latency, "move_rel_checked", || {
-        shared.inject.move_rel_checked(dx, dy)
+    let (outcome, timing) = timed_inject(&shared.inject_latency, "move_rel_checked", || {
+        let start = (receipt.is_some() || calls.is_some()).then(Instant::now);
+        let outcome = shared.inject.move_rel_checked(dx, dy);
+        (outcome, start.map(|t| (t, Instant::now())))
     });
+    if let (Some(window), Some((start, end))) = (calls, timing) {
+        window.record(end, end.saturating_duration_since(start));
+    }
+    if let (Some(r), Some((start, end))) = (receipt, timing) {
+        r.finish(start, end);
+    }
 
     let effects = {
         let now_ms = shared.monotonic_ms();
@@ -4323,6 +4503,7 @@ fn handle_inject_message(
     receiver: &mut ReceiverTracker,
     from: HostId,
     message: Message,
+    receipt: Stamp,
 ) {
     #[cfg(test)]
     if !matches!(message, Message::Motion(_)) {
@@ -4463,13 +4644,13 @@ fn handle_inject_message(
                     availability::entry_refused(shared, receiver, FocusState { host: to, driver, epoch });
                 } else {
                     // Motion for this epoch that arrived before the grant did.
-                    for (peer, motion) in receiver.take_early_motion(epoch, now_ms) {
-                        handle_remote_motion(shared, receiver, peer, motion);
+                    for (peer, motion, stamp) in receiver.take_early_with(epoch, now_ms) {
+                        handle_remote_motion(shared, receiver, peer, motion, stamp);
                     }
                     // A hand-off echo that arrived before this grant.
                     let early_echo = shared.hot.lock().expect("hot lock").session.take_early_echo();
                     if let Some((peer, echo)) = early_echo {
-                        handle_remote_motion(shared, receiver, peer, echo);
+                        handle_remote_motion(shared, receiver, peer, echo, None);
                     }
                 }
             } else if trace_focus_enabled() {
@@ -4602,7 +4783,7 @@ fn handle_inject_message(
                 relay_tcp(shared, target, rel.into_message(1));
             }
         }
-        Message::Motion(motion) => handle_remote_motion(shared, receiver, from, motion),
+        Message::Motion(motion) => handle_remote_motion(shared, receiver, from, motion, receipt),
         Message::MouseButton {
             epoch,
             motion_seq,
@@ -4625,9 +4806,9 @@ fn handle_inject_message(
                 } else if epoch >= MAX_WIRE_EPOCH {
                     return;
                 }
-                maybe_catch_up_motion(shared, receiver, from, epoch, motion_seq, cum_dx, cum_dy);
+                maybe_catch_up_motion(shared, receiver, from, Motion { epoch, seq: motion_seq, cum_dx, cum_dy }, receipt);
             } else if accepts_remote {
-                maybe_catch_up_motion(shared, receiver, from, epoch, motion_seq, cum_dx, cum_dy);
+                maybe_catch_up_motion(shared, receiver, from, Motion { epoch, seq: motion_seq, cum_dx, cum_dy }, receipt);
             }
             let (is_focus, focus_host, focus_epoch, _) = current_focus_context(shared, from);
             match receiver.on_button(from, button, down, is_focus, focus_host, hops) {
@@ -4685,7 +4866,7 @@ fn handle_inject_message(
             } else if epoch >= MAX_WIRE_EPOCH {
                 return;
             }
-            maybe_catch_up_motion(shared, receiver, from, epoch, motion_seq, cum_dx, cum_dy);
+            maybe_catch_up_motion(shared, receiver, from, Motion { epoch, seq: motion_seq, cum_dx, cum_dy }, receipt);
             let (is_focus, focus_host, focus_epoch, _) = current_focus_context(shared, from);
             match receiver.on_scroll(from, is_focus, focus_host, hops) {
                 ReceiverDirective::InjectLocal => {
@@ -4737,9 +4918,9 @@ fn handle_inject_message(
                 } else if epoch >= MAX_WIRE_EPOCH {
                     return;
                 }
-                maybe_catch_up_motion(shared, receiver, from, epoch, motion_seq, cum_dx, cum_dy);
+                maybe_catch_up_motion(shared, receiver, from, Motion { epoch, seq: motion_seq, cum_dx, cum_dy }, receipt);
             } else if accepts_remote {
-                maybe_catch_up_motion(shared, receiver, from, epoch, motion_seq, cum_dx, cum_dy);
+                maybe_catch_up_motion(shared, receiver, from, Motion { epoch, seq: motion_seq, cum_dx, cum_dy }, receipt);
             }
             let (is_focus, focus_host, focus_epoch, _) = current_focus_context(shared, from);
             match receiver.on_key(from, usage, down, is_focus, focus_host, hops) {
@@ -4798,7 +4979,7 @@ fn handle_inject_message(
             } else if epoch >= MAX_WIRE_EPOCH {
                 return;
             }
-            maybe_catch_up_motion(shared, receiver, from, epoch, motion_seq, cum_dx, cum_dy);
+            maybe_catch_up_motion(shared, receiver, from, Motion { epoch, seq: motion_seq, cum_dx, cum_dy }, receipt);
             let (is_focus, focus_host, focus_epoch, _) = current_focus_context(shared, from);
             match receiver.on_key_repeat(from, usage, is_focus, focus_host, hops) {
                 ReceiverDirective::InjectLocal => {
@@ -4849,11 +5030,10 @@ fn maybe_catch_up_motion(
     shared: &Arc<SharedEngine>,
     receiver: &mut ReceiverTracker,
     from: HostId,
-    epoch: u64,
-    motion_seq: u64,
-    cum_dx: f64,
-    cum_dy: f64,
+    checkpoint: Motion,
+    receipt: Stamp,
 ) {
+    let Motion { epoch, seq: motion_seq, .. } = checkpoint;
     if motion_seq == 0 {
         return;
     }
@@ -4868,10 +5048,11 @@ fn maybe_catch_up_motion(
     if !accepts_remote || !is_focus || epoch != focus_epoch {
         return;
     }
-    if let Some((dx, dy)) =
-        receiver.catch_up_motion(from, epoch, motion_seq, cum_dx, cum_dy, focus_epoch)
-    {
-        apply_injected_motion_and_check_crossing(shared, receiver, from, dx, dy, false);
+    let (step, noop) = receiver.apply_observed(from, checkpoint, focus_epoch);
+    if let Some((dx, dy)) = step {
+        apply_injected_motion_and_check_crossing(shared, receiver, from, dx, dy, false, (receipt, None));
+    } else if noop {
+        receipt.into_iter().for_each(|r| r.noop());
     }
 }
 
@@ -5300,7 +5481,7 @@ fn handle_remote_message(shared: &Arc<SharedEngine>, from: HostId, message: Mess
         | Message::Key { .. }
         | Message::KeyRepeat { .. }
         | Message::FileDragStart { .. }) => {
-            enqueue_inject(&shared.inject_tx, InjectJob::Message { from, message: msg });
+            enqueue_inject(&shared.inject_tx, InjectJob::Message { from, message: msg, receipt: None });
         }
         Message::Displays { displays } => {
             let displays = sanitize_remote_displays(displays);
@@ -5611,6 +5792,7 @@ fn handle_peer_connected(
         state.peers.insert(
             peer_id,
             PeerRecord {
+                slow_channel: Default::default(),
                 sleep_disconnect: None,
                 host: host.clone(),
                 online: true,
@@ -5741,6 +5923,7 @@ fn handle_peer_disconnected(
             let sleep_disconnect = shared.hot.lock().expect("hot lock").input.sleep_disconnect(host_id, timed_out);
             let peer_name = if let Some(peer) = state.peers.get_mut(&host_id) {
                 peer.online = false;
+                peer.slow_channel = Default::default();
                 peer.sleep_disconnect = sleep_disconnect;
                 peer.sender = None;
                 peer.address = None;
@@ -5991,6 +6174,7 @@ fn report_version_mismatch(
             displays: Vec::new(),
         };
         let peer = state.peers.entry(id).or_insert(PeerRecord {
+            slow_channel: Default::default(),
             sleep_disconnect: None,
             host,
             online: false,
@@ -6105,6 +6289,7 @@ pub fn snapshot_from_config(config_dir: &Path) -> Result<Snapshot> {
             latency_ms: None,
             link: None,
             link_hint: None,
+            slow_channel: None,
             address: None,
             compat: None,
             displays: kp.displays.clone(),
@@ -6218,6 +6403,201 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn burst_for_skip() -> (HostId, Instant, motion_replay::MotionReplay) {
+        let from = HostId::from_u128(7);
+        let mut replay = motion_replay::MotionReplay::new(None).tuned(motion_replay::Tuning {
+            skip_after: Some(Duration::from_millis(200)), ..Default::default()
+        });
+        let start = Instant::now();
+        let at = start + Duration::from_millis(310);
+        for seq in 1..=210 {
+            let arrival = if seq <= 10 { start + Duration::from_millis(seq) } else { at };
+            replay.push(from, point(seq), arrival);
+            replay.pop_due(arrival).unwrap();
+        }
+        assert!(replay.skip_due(at));
+        for _ in 0..9 {
+            replay.calls().unwrap().record(at, Duration::from_millis(60));
+        }
+        (from, at, replay)
+    }
+
+    fn point(seq: u64) -> Motion {
+        Motion { epoch: 1, seq, cum_dx: seq as f64, cum_dy: 0.0 }
+    }
+
+    const ROOM: motion_skip::Room = motion_skip::Room { x: 10.0, y: 10.0, width: 4000.0, height: 300.0 };
+
+    #[test]
+    fn skip_nonpositional_jobs_do_not_consume_the_jump_or_change_order() {
+        let (from, now, mut replay) = burst_for_skip();
+        let next = |seq| InjectJob::Motion { from, motion: point(seq), receipt: None, at: now };
+        let mut ready = std::collections::VecDeque::from([
+            next(211), InjectJob::LinkDelay { from, at: now, offset_us: 7 },
+            next(212), InjectJob::Heartbeat, next(213), InjectJob::ReleaseInputs, next(214),
+        ]);
+        let mut m = point(210);
+        Backlog { replay: &mut replay, ready: &mut ready, now }.shorten(
+            point(209), ROOM, from, &mut m, &mut None,
+        );
+        assert_eq!(m, point(213));
+        assert!(matches!(ready.pop_front(), Some(InjectJob::LinkDelay { .. })));
+        assert!(matches!(ready.pop_front(), Some(InjectJob::Heartbeat)));
+        assert!(matches!(ready.pop_front(), Some(InjectJob::ReleaseInputs)));
+        assert!(matches!(ready.pop_front(), Some(InjectJob::Motion { .. })));
+    }
+
+    #[test]
+    fn skip_fast_forward_does_not_make_a_second_hole() {
+        let (from, at, mut replay) = burst_for_skip();
+        let mut ready = (1..=300).map(|i| InjectJob::Motion {
+            from, motion: point(210 + i), receipt: None, at: at + Duration::from_micros(i * 900),
+        }).collect();
+        let mut m = point(210);
+        Backlog { replay: &mut replay, ready: &mut ready, now: at + Duration::from_millis(270) }
+            .shorten(point(209), ROOM, from, &mut m, &mut None);
+        // Stop the jump at the 50 ms release limit. Even explicitly
+        // consuming the longer suffix must advance the receipt baseline.
+        assert_eq!(m, point(265));
+        for i in 56..=300 {
+            replay.skip_consumed(from, point(210 + i), at + Duration::from_micros(i * 900));
+        }
+        for i in 301..=1700 {
+            let t = at + Duration::from_micros(i * 900);
+            replay.push(from, point(210 + i), t);
+            replay.pop_due(t).unwrap();
+            // The first 50 ms may continue the original drain.
+            if i >= 360 {
+                assert!(!replay.skip_due(t));
+            }
+        }
+    }
+
+    #[test]
+    fn skip_inside_the_cursor_display_only() {
+        let display = |id| DisplayInfo {
+            id, name: String::new(), local_x: (id as i32 - 1) * 800, local_y: 0,
+            width: 800, height: 600, scale: 1.0, primary: id == 1,
+        };
+        let displays = [display(1), display(2)];
+        let room = skip_room(&displays, (2, 20.0, 100.0)).unwrap();
+        assert_eq!(motion_skip::prefix(point(1), room, false, [Some(point(2)), Some(point(750))]), 2);
+        let room = skip_room(&displays, (1, 750.0, 100.0)).unwrap();
+        assert_eq!(motion_skip::prefix(point(1), room, false, [Some(point(60)), Some(point(2))]), 0);
+        assert!(skip_room(&displays, (3, 1.0, 1.0)).is_none());
+    }
+
+    #[test]
+    fn gauge_disconnect_drops_only_the_lost_links_staged_receipts() {
+        let from = HostId::from_u128(1);
+        let other = HostId::from_u128(2);
+        let mut tracker = ReceiverTracker::default();
+        let active = Arc::new(seam_net::gauges::Gauges::default());
+        let at = Instant::now();
+        let motion = Motion { epoch: 3, seq: 1, cum_dx: 1.0, cum_dy: 0.0 };
+        assert!(tracker.hold_early_with(other, motion, 2, 0, Some(active.receive(at))));
+        for seq in 1..=32 {
+            let old = Arc::new(seam_net::gauges::Gauges::default());
+            let weak = Arc::downgrade(&old);
+            assert!(tracker.hold_early_with(from, Motion { seq, ..motion }, 2, 0, Some(old.receive(at))));
+            drop(old);
+            let _ = tracker.on_peer_release_or_disconnect(from);
+            assert!(weak.upgrade().is_none());
+        }
+        let held = tracker.take_early_with(3, 1);
+        assert_eq!(held.len(), 33);
+        assert!(held.iter().all(|(id, _, receipt)| receipt.is_some() == (*id == other)));
+    }
+
+    #[test]
+    fn gauge_overflow_at_3072_and_epoch_pruning_do_not_relabel_pending_work() {
+        let g = Arc::new(seam_net::gauges::Gauges::default());
+        let at = Instant::now();
+        let from = HostId::from_u128(1);
+        let motion = Motion { epoch: 3, seq: 1, cum_dx: 1.0, cum_dy: 0.0 };
+        let (tx, rx) = flume::bounded(4096);
+        for _ in 0..3072 { tx.send(InjectJob::Heartbeat).unwrap(); }
+        enqueue_inject(&tx, InjectJob::Motion { from, motion, at, receipt: Some(g.receive(at)) });
+        let row = g.take(at);
+        assert_eq!((rx.len(), row.drops_n, row.pending_n), (3072, 1, 0));
+        let mut tracker = ReceiverTracker::default();
+        let mut receipt = g.receive(at);
+        receipt.stage();
+        assert!(tracker.hold_early_with(from, motion, 2, 50, Some(receipt)));
+        let (_, _, stamp) = tracker.take_early_with(3, 250).pop().unwrap();
+        assert_eq!(stamp.unwrap().received_at(), at);
+        assert!(tracker.hold_early_with(from, motion, 2, 51, Some(g.receive(at))));
+        tracker.prune_old_motion(4);
+        assert_eq!(g.take(at).pending_n, 0);
+    }
+
+    // Regression guard for the 516-call sequence. This also passes on the
+    // injection loop before the receiver recovery changes.
+    #[test]
+    fn skip_off_real_inject_loop_preserves_every_call_and_its_order() {
+        use crate::mock::{InjectedEvent, MockPlatform};
+        use seam_proto::Button;
+        let display = DisplayInfo {
+            id: 1, name: "Mock".into(), local_x: 0, local_y: 0,
+            width: 4000, height: 1000, scale: 1.0, primary: true,
+        };
+        let (sink, backend) = MockPlatform::with_os(Os::Windows, vec![display]);
+        let dir = std::env::temp_dir().join(format!("seam-off-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::start_with_backend(dir.clone(), backend, EngineStartOptions {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()), enable_mdns: false,
+            ..Default::default()
+        }).unwrap();
+        // The production engine owns the real injection loop. The backend
+        // records calls without installing hooks or touching the desktop.
+        let from = HostId::from_u128(7);
+        let epoch = {
+            let mut hot = engine.shared.hot.lock().unwrap();
+            // Initial epoch zero is intentionally unauthorized for clicks.
+            let host = hot.session.focus().host;
+            let _ = hot.session.on_focus_grant(2, host, 1, 500.0, 300.0);
+            hot.session.focus().epoch
+        };
+        assert_eq!(epoch, 2);
+        let tx = &engine.shared.inject_tx;
+        let start = Instant::now() - Duration::from_secs(1);
+        let mut expected = Vec::new();
+        sink.clear_injected();
+        for seq in 1..=512 {
+            let motion = Motion { epoch, ..point(seq) };
+            let at = start + Duration::from_millis(if seq <= 12 { seq } else { 512 });
+            tx.send(InjectJob::Motion { from, motion, at, receipt: None }).unwrap();
+            expected.push(InjectedEvent::MoveRel { dx: 1.0, dy: 0.0 });
+            if seq == 64 {
+                tx.send(InjectJob::LinkDelay { from, at, offset_us: 7 }).unwrap();
+                tx.send(InjectJob::Motion { from, motion, at, receipt: None }).unwrap();
+            }
+            if seq == 256 || seq == 300 {
+                let down = seq == 256;
+                let message = Message::MouseButton {
+                    epoch, motion_seq: seq, cum_dx: motion.cum_dx, cum_dy: 0.0, button: Button::Left, down, hops: 1,
+                };
+                tx.send(InjectJob::Message { from, message, receipt: None }).unwrap();
+                expected.push(InjectedEvent::Button { button: Button::Left, down });
+            }
+            if seq == 400 || seq == 490 {
+                let down = seq == 400;
+                let message = Message::Key {
+                    epoch, motion_seq: seq, cum_dx: motion.cum_dx, cum_dy: 0.0, usage: 4, down, hops: 1,
+                };
+                tx.send(InjectJob::Message { from, message, receipt: None }).unwrap();
+                expected.push(InjectedEvent::Key { usage: 4, down });
+            }
+        }
+        let (ack, done) = flume::bounded(1);
+        tx.send(InjectJob::Barrier { ack }).unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        let calls = sink.injected();
+        engine.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(calls.len(), expected.len());
+        assert_eq!(calls, expected);
+    }
+
     #[test]
     fn a_stalled_motion_bunch_is_replayed_over_time_and_a_click_flushes_it() {
         use crate::mock::{InjectedEvent, MockPlatform};
@@ -6265,9 +6645,13 @@ mod tests {
                 .filter(|e| matches!(e, InjectedEvent::MoveRel { dx, dy } if *dx == 1.0 && *dy == 0.0))
                 .count()
         };
+        let gauges = Arc::new(seam_net::gauges::Gauges::default());
         let send = |seq: u64, at: Instant| {
             let motion = Motion { epoch, seq, cum_dx: seq as f64, cum_dy: 0.0 };
-            receiver.shared.inject_tx.send(InjectJob::Motion { from, motion, at }).unwrap();
+            // Simulate two seconds spent behind a stalled injector, without
+            // altering the playout clock or sleeping on the injector.
+            let receipt = Some(gauges.receive(Instant::now() - Duration::from_secs(2)));
+            receiver.shared.inject_tx.send(InjectJob::Motion { from, motion, at, receipt }).unwrap();
         };
 
         // One packet, then a stall, then forty packets that arrive together.
@@ -6300,7 +6684,7 @@ mod tests {
         receiver
             .shared
             .inject_tx
-            .send(InjectJob::Message { from, message: click })
+            .send(InjectJob::Message { from, message: click, receipt: None })
             .unwrap();
         wait(&mut || {
             sink.injected()
@@ -6310,6 +6694,28 @@ mod tests {
         let events = sink.injected();
         assert!(matches!(events.last(), Some(InjectedEvent::Button { down: true, .. })));
         assert_eq!(moves(), 81);
+        let row = gauges.take(Instant::now());
+        assert_eq!((row.calls_n, row.age_ge2000_n, row.pending_n), (81, 81, 0));
+
+        // The key arrives in the FIFO before an already received motion. Its cumulative
+        // checkpoint wins. Disposing of the stale motion must only clear its pending slot.
+        let now = Instant::now();
+        let baseline = gauges.take(now);
+        let receipt = Some(gauges.receive(now));
+        assert_eq!(gauges.take(now).pending_n, 1);
+        let checkpoint = Message::Key {
+            epoch, motion_seq: 82, cum_dx: 82.0, cum_dy: 0.0, usage: 4, down: true, hops: 1,
+        };
+        let tx = &receiver.shared.inject_tx;
+        tx.send(InjectJob::Message { from, message: checkpoint, receipt: None }).unwrap();
+        tx.send(InjectJob::Motion {
+            from, motion: Motion { epoch, seq: 82, cum_dx: 82.0, cum_dy: 0.0 }, at: now, receipt,
+        }).unwrap();
+        let (ack, done) = flume::bounded(1);
+        tx.send(InjectJob::Barrier { ack }).unwrap();
+        done.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(moves(), 82);
+        assert_eq!(gauges.take(now), baseline);
 
         sender.shutdown();
         receiver.shutdown();

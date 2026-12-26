@@ -121,7 +121,7 @@ impl Node {
             mock,
             id,
             dir,
-            receiver: ReceiverTracker::new(),
+            receiver: ReceiverTracker::default(),
             replay: motion_replay::MotionReplay::new(None),
             control: VecDeque::new(),
             displays: screen(i, 0),
@@ -248,7 +248,7 @@ impl Sim {
         let from = self.nodes[from].id;
         let to = &mut self.nodes[to];
         if seam_net::is_input_message(&message) {
-            enqueue_inject(&to.shared().inject_tx, InjectJob::Message { from, message });
+            enqueue_inject(&to.shared().inject_tx, InjectJob::Message { from, message, receipt: None });
         } else {
             to.control.push_back(NetEvent::Message { from, message });
         }
@@ -259,7 +259,7 @@ impl Sim {
         let Some(link) = self.links[from][to].as_ref().filter(|l| l.alive) else { return false };
         let Some(motion) = link.far.next_motion() else { return false };
         let from = self.nodes[from].id;
-        enqueue_inject(&self.nodes[to].shared().inject_tx, InjectJob::Motion { from, motion, at: Instant::now() });
+        enqueue_inject(&self.nodes[to].shared().inject_tx, InjectJob::Motion { from, motion, receipt: None, at: Instant::now() });
         true
     }
 
@@ -268,9 +268,9 @@ impl Sim {
         let Ok(job) = node.engine.stepped_jobs.as_ref().unwrap().try_recv() else { return false };
         let shared = Arc::clone(&node.engine.shared);
         run_inject_job(&shared, &mut node.receiver, &mut node.replay, true, job);
-        let held: Vec<_> = node.replay.flush().collect();
-        for (from, motion) in held {
-            handle_remote_motion(&shared, &mut node.receiver, from, motion);
+        let held: Vec<_> = node.replay.flush_timed().collect();
+        for (from, motion, receipt) in held {
+            handle_remote_motion(&shared, &mut node.receiver, from, motion, receipt);
         }
         true
     }

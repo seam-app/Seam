@@ -27,6 +27,7 @@
 //! movement starts on time.
 
 use std::collections::VecDeque;
+use std::env::VarError;
 use std::time::{Duration, Instant};
 
 use seam_proto::{HostId, Motion};
@@ -150,6 +151,24 @@ pub(crate) fn steady_from_env() -> Option<Duration> {
     }
 }
 
+const DEFAULT_SKIP: Option<Duration> = None;
+
+fn skip_from_env() -> Option<Duration> {
+    parse_skip(std::env::var("SEAM_MOTION_SKIP"), std::env::var("SEAM_MOTION_SKIP_MS"))
+}
+
+fn parse_skip(switch: Result<String, VarError>, bound: Result<String, VarError>) -> Option<Duration> {
+    if switch.as_deref() != Ok("on") {
+        return DEFAULT_SKIP;
+    }
+    let ms = match bound {
+        Ok(s) => s.parse::<u64>().ok().filter(|x| (160..=2000).contains(x))?,
+        Err(VarError::NotPresent) => 200,
+        Err(VarError::NotUnicode(_)) => return None,
+    };
+    Some(Duration::from_millis(ms))
+}
+
 /// `SEAM_MOTION_EPISODE=0.8.5` starts an episode the way 0.8.5 did, for comparison on hardware.
 pub(crate) fn tuning_from_env() -> Tuning {
     match std::env::var("SEAM_MOTION_EPISODE").ok().as_deref() {
@@ -157,6 +176,7 @@ pub(crate) fn tuning_from_env() -> Tuning {
         _ => {
             let (session_calm, exit_speed_pct) = exit_from_env();
             Tuning {
+                skip_after: skip_from_env(),
                 idle_evidence: idle_evidence_from_env(),
                 phase: phase_from_env(),
                 session_calm,
@@ -295,6 +315,8 @@ impl Phase {
 /// bench compares it with what 0.8.5 shipped.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Tuning {
+    /// None leaves delivery and replay unchanged.
+    pub skip_after: Option<Duration>,
     /// Stalls in a row that make an episode.
     pub episode_stalls: u32,
     /// Ignore crossings and require a larger backlog after a proven rest.
@@ -342,6 +364,7 @@ impl Tuning {
     /// What 0.8.5 shipped.
     pub(crate) const fn v0_8_5() -> Self {
         Self {
+            skip_after: None,
             episode_stalls: 3,
             rest_guard: false,
             jitter_guard: false,
@@ -361,6 +384,7 @@ impl Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            skip_after: None,
             episode_stalls: EPISODE_STALLS,
             rest_guard: true,
             jitter_guard: false,
@@ -463,6 +487,7 @@ pub(crate) struct MotionReplay {
     /// The delay limit of the even, late playout that recurring stalls switch to, if enabled.
     steady: Option<Duration>,
     tuning: Tuning,
+    recovery: Option<super::motion_skip::Recovery>,
     /// When the latest episode was last seen, for [`Tuning::episode_memory`].
     last_episode: Option<Instant>,
     /// Packets of the current bunch so far.
@@ -480,7 +505,7 @@ pub(crate) struct MotionReplay {
     close_stalls: u32,
     last_stall: Option<Instant>,
     bunch: Option<Bunch>,
-    queue: VecDeque<(Instant, HostId, Motion)>,
+    queue: VecDeque<(Instant, HostId, Motion, super::Stamp)>,
     last_arrival: Option<Instant>,
     latest_epoch: Option<u64>,
     last_sender: Option<HostId>,
@@ -506,6 +531,7 @@ impl MotionReplay {
             speed,
             steady: Some(STEADY_DELAY),
             tuning: Tuning::default(),
+            recovery: None,
             last_episode: None,
             bunched: 0,
             calm: Duration::ZERO,
@@ -538,8 +564,84 @@ impl MotionReplay {
     }
 
     pub(crate) fn tuned(mut self, tuning: Tuning) -> Self {
+        self.recovery = tuning.skip_after.map(super::motion_skip::Recovery::new);
         self.tuning = tuning;
         self
+    }
+
+    /// A proven gap permits looking ahead. Only expensive stretches can jump.
+    pub(super) fn skip_due(&self, now: Instant) -> bool {
+        self.recovery.as_ref().is_some_and(|s| s.queue_due(now))
+    }
+
+    pub(super) fn skip_consumed(&mut self, host: HostId, m: Motion, at: Instant) {
+        if let Some(s) = &mut self.recovery {
+            s.consumed(host, m, at);
+            self.last_arrival = Some(at);
+        }
+    }
+
+    pub(super) fn calls(&mut self) -> Option<&mut super::motion_skip::Calls> {
+        self.recovery.as_mut().map(|s| &mut s.calls)
+    }
+
+    pub(super) fn skip_ordered(&mut self) {
+        if let Some(s) = &mut self.recovery {
+            s.ordered();
+        }
+    }
+
+    pub(super) fn skip_barrier(&mut self) {
+        if let Some(s) = &mut self.recovery {
+            s.barrier();
+        }
+    }
+
+    /// The head was just popped. The rest of the replay queue and the immediately
+    /// available input prefix must describe one uninterrupted path. Return the
+    /// number of following FIFO jobs covered, without taking a barrier.
+    pub(super) fn skip_run(
+        &mut self,
+        now: Instant,
+        base: Motion,
+        room: super::motion_skip::Room,
+        head: (HostId, Motion, super::Stamp),
+        arrivals: impl Iterator<Item = Option<(Motion, Instant)>>,
+    ) -> (Motion, super::Stamp, usize, usize) {
+        let (host, motion, receipt) = head;
+        if !self.skip_due(now) {
+            return (motion, receipt, 0, 0);
+        }
+        let held = self.queue.iter().map(|(_, from, m, _)| (*from == host).then_some(*m));
+        let Some(s) = self.recovery.as_mut() else { return (motion, receipt, 0, 0) };
+        let n = s.stretch(now, base, room, std::iter::once(Some(motion)).chain(held), arrivals);
+        if n <= self.queue.len() {
+            return (motion, receipt, 0, 0);
+        }
+        let extra = n - self.queue.len() - 1;
+        let mut latest = (motion, receipt);
+        for (_, m, stamp) in self.flush_timed() {
+            if let Some(old) = latest.1 {
+                old.covered();
+            }
+            latest = (m, stamp);
+        }
+        if let Some(s) = &mut self.recovery {
+            s.committed(now);
+        }
+        // The newest position has no outstanding playout debt. Do not let
+        // the old session arm another delay behind the recovered endpoint.
+        self.armed_until = None;
+        self.stall_gap = None;
+        self.bunched = 0;
+        self.stalls = 0;
+        self.close_stalls = 0;
+        self.last_stall = None;
+        self.last_episode = None;
+        self.was_episode = false;
+        self.motion_stall = None;
+        self.idle_engaged = false;
+        (latest.0, latest.1, extra, n - 1)
     }
 
     fn remembered(&self, at: Instant) -> bool {
@@ -559,6 +661,13 @@ impl MotionReplay {
     /// Keepalives flow only while that computer sends nothing else, so they tell about the
     /// link exactly when motion cannot.
     pub(crate) fn link_sample(&mut self, from: HostId, at: Instant, offset_us: i64) {
+        if let Some(s) = &mut self.recovery {
+            s.keepalive(from, at);
+        }
+        self.record_link_delay(from, at, offset_us);
+    }
+
+    pub(super) fn record_link_delay(&mut self, from: HostId, at: Instant, offset_us: i64) {
         if !self.tuning.idle_evidence {
             return;
         }
@@ -620,9 +729,17 @@ impl MotionReplay {
     }
 
     /// Accept a motion packet that arrived at `at`. Collect it with [`Self::pop_due`].
+    #[cfg(test)]
     pub(crate) fn push(&mut self, from: HostId, motion: Motion, at: Instant) {
+        self.push_timed(from, motion, at, None);
+    }
+
+    pub(crate) fn push_timed(&mut self, from: HostId, motion: Motion, at: Instant, receipt: super::Stamp) {
+        if let Some(s) = &mut self.recovery {
+            s.arrival(from, motion, at);
+        }
         let Some(speed) = self.speed else {
-            self.queue.push_back((at, from, motion));
+            self.queue.push_back((at, from, motion, receipt));
             return;
         };
         let crossing = self.tuning.rest_guard && self.latest_epoch.is_none_or(|epoch| motion.epoch > epoch);
@@ -852,30 +969,37 @@ impl MotionReplay {
             self.longest_hold = self.longest_hold.max(release - at);
         }
         self.last_release = Some(release);
-        self.queue.push_back((release, from, motion));
+        self.queue.push_back((release, from, motion, receipt));
         // A bunch can arrive out of order. Replay it in the order it was sent: the release
         // times stay where they are and the packets move between them.
         let mut i = self.queue.len() - 1;
         while i > 0 {
-            let (older, newer) = (self.queue[i - 1], self.queue[i]);
+            let (older, newer) = (&self.queue[i - 1], &self.queue[i]);
             if older.1 != newer.1
                 || older.2.epoch != newer.2.epoch
                 || older.2.seq <= newer.2.seq
             {
                 break;
             }
-            self.queue[i - 1] = (older.0, newer.1, newer.2);
-            self.queue[i] = (newer.0, older.1, older.2);
+            let (first, second) = (older.0, newer.0);
+            self.queue.swap(i - 1, i);
+            self.queue[i - 1].0 = first;
+            self.queue[i].0 = second;
             i -= 1;
         }
     }
 
     /// The next packet whose turn has come, oldest first.
+    #[cfg(test)]
     pub(crate) fn pop_due(&mut self, now: Instant) -> Option<(HostId, Motion)> {
+        self.pop_timed(now).map(|(from, m, _)| (from, m))
+    }
+
+    pub(crate) fn pop_timed(&mut self, now: Instant) -> Option<(HostId, Motion, super::Stamp)> {
         if self.queue.front()?.0 > now {
             return None;
         }
-        self.queue.pop_front().map(|(_, from, motion)| (from, motion))
+        self.queue.pop_front().map(|(_, from, motion, receipt)| (from, motion, receipt))
     }
 
     /// When the oldest held packet is due.
@@ -884,13 +1008,18 @@ impl MotionReplay {
     }
 
     /// Everything still held, oldest first. The caller applies it at once.
+    #[cfg(test)]
     pub(crate) fn flush(&mut self) -> impl Iterator<Item = (HostId, Motion)> + '_ {
+        self.flush_timed().map(|(from, m, _)| (from, m))
+    }
+
+    pub(crate) fn flush_timed(&mut self) -> impl Iterator<Item = (HostId, Motion, super::Stamp)> + '_ {
         // The pointer is now where the newest packet put it: nothing is left to queue behind.
         self.last_release = None;
         self.bunch = None;
         self.dry_start = false;
         self.leaving = false;
-        self.queue.drain(..).map(|(_, from, motion)| (from, motion))
+        self.queue.drain(..).map(|(_, from, motion, receipt)| (from, motion, receipt))
     }
 
     /// Packets held back and the longest hold in microseconds since the previous call.
@@ -905,6 +1034,28 @@ impl MotionReplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_switch_requires_exact_opt_in() {
+        for value in ["ON", "On", "1", "true", "", "off", " on", "on "] {
+            assert_eq!(parse_skip(Ok(value.into()), Ok("200".into())), None, "{value:?}");
+        }
+        assert_eq!(parse_skip(Err(VarError::NotPresent), Err(VarError::NotPresent)), None);
+        assert_eq!(parse_skip(Err(VarError::NotUnicode(Default::default())), Ok("200".into())), None);
+    }
+
+    #[test]
+    fn skip_switch_defaults_only_a_missing_bound_and_accepts_both_endpoints() {
+        let enabled = |bound| parse_skip(Ok("on".into()), bound);
+        assert_eq!(enabled(Err(VarError::NotPresent)), Some(Duration::from_millis(200)));
+        assert_eq!(enabled(Err(VarError::NotUnicode(Default::default()))), None);
+        for ms in [160, 375, 2000] {
+            assert_eq!(enabled(Ok(ms.to_string())), Some(Duration::from_millis(ms)));
+        }
+        for bad in ["text", "", "159", "2001", "-1"] {
+            assert_eq!(enabled(Ok(bad.into())), None, "{bad:?}");
+        }
+    }
 
     fn motion(seq: u64) -> Motion {
         Motion {
@@ -1771,6 +1922,23 @@ mod tests {
         for seq in 1..=5 {
             off.push(host, motion(seq), at(500_000 + seq * 10));
             assert_eq!(off.pop_due(at(500_000 + seq * 10)).map(|(_, m)| m.seq), Some(seq));
+        }
+    }
+
+    #[test]
+    fn gauge_swaps_follow_payloads_instead_of_release_slots() {
+        let g = std::sync::Arc::new(seam_net::gauges::Gauges::default());
+        let start = Instant::now();
+        let host = HostId::from_u128(7);
+        let mut r = MotionReplay::new(Some(DEFAULT_SPEED));
+        for (seq, us) in [(1, 0), (3, 100_000), (2, 100_020)] {
+            let at = start + Duration::from_micros(us);
+            r.push_timed(host, motion(seq), at, Some(g.receive(at)));
+        }
+        for (seq, us) in [(1, 0), (2, 100_020), (3, 100_000)] {
+            let (_, m, receipt) = r.pop_timed(r.next_due().unwrap()).unwrap();
+            assert_eq!(m.seq, seq);
+            assert_eq!(receipt.unwrap().received_at(), start + Duration::from_micros(us));
         }
     }
 
