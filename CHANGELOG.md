@@ -10,7 +10,23 @@ notice in the app show, so it must be readable in fifteen seconds:
 - No Markdown beyond the bullets (no bold, code or links): the app shows this text as it is.
 - Everything else, with every number and caveat, goes under `### Details` in the same section.
 
-## 0.8.6-beta.7 (unreleased, protocol 8)
+## 0.8.6 (2026-12-27, protocol 8)
+- Better: Cursor handoffs recover more reliably after a connection drops.
+- Fixed: Emergency return releases remote keys and mouse buttons even when the cursor is already home.
+- New: Jump between computers with shortcuts, or keep the cursor on one computer with Stay here.
+- New: Optional clipboard history remembers up to 20 items on your computer.
+- New: Experimental Linux packages are available as AppImage, .deb and .rpm.
+
+Works with 0.8.0 and newer. You can update one computer at a time. Update both ends for all fixes.
+
+### Details
+This stable release uses the same application code as 0.8.6-beta.7.
+The experimental Mac placement filter remains off. Multiple sources holding
+the same input through a relay can still cause repeated presses or early releases.
+Linux desktop behavior has only been tested in simulation and automated checks.
+The beta entries below describe changes included in this release.
+
+## 0.8.6-beta.7 (2026-12-27, protocol 8)
 - Fixed: Emergency return now releases remote keys and mouse buttons even when the cursor is already home.
 - Better: Seam remembers when Windows policy blocks an update and lets you try again in Settings.
 - Fixed: Retrying a failed download now warns you before interrupting active sharing.
@@ -89,20 +105,7 @@ Works with 0.8.0 and newer. Every computer should update to get all the fixes.
 ### Details
 Only what is new since 0.8.6-beta.2. The full list for 0.8.6, with details, is in the next section.
 
-## 0.8.6 (unreleased, protocol 8)
-- New: Seam for Linux (AppImage, .deb, .rpm). Experimental: tested by machine only, not yet on a real Linux desktop.
-- New: clipboard history. Get back any of the last 20 things you copied. Off until you turn it on in Settings.
-- New: jump keys (Ctrl+Alt+Shift+1, 2, 3), Stay here for one computer, and an optional glow where the pointer arrives.
-- New: Mac and PC shortcuts translated "By meaning", so copy, paste and undo work from either keyboard.
-- New: pointer speed, scroll speed and scroll direction for input from your other computers, set on each computer.
-- Better: the pointer freezes and stutters far less while a Mac's Wi-Fi keeps dropping out, and Seam says when that is the cause.
-- Fixed: lost travel on fast crossings, three-computer faults, and a letter that kept repeating when the network stopped.
-- Fixed: the pointer could vanish everywhere after the emergency release (Ctrl+Alt+Shift+Esc); computers now always agree who has it.
-
-Works with 0.8.0 to 0.8.5; computers can update one at a time. Each fix and Stay here need the new version on the computers they involve.
-
-### Details
-The summary above groups these, as they were written when each was added:
+### Earlier changes in 0.8.6
 - Attempt, unmeasured: on a Mac, the pointer could stand still at the border when it came back from another computer on a sharp move. The cause is not proven. Seam now clears the quarter second in which macOS may ignore the hand after a pointer warp, and if the pointer still does not follow the hand right after it comes home, Seam moves it itself for up to two seconds.
 - Fixed (simulated): the pointer could bounce straight back over the border it had just crossed.
 - Fixed: on a Windows computer where Smart App Control (or other security software) refuses the Seam installer, an update made Seam disappear without a word and the old version came back. Seam now asks Windows first. If Windows refuses, Seam stays open and working, and says that Windows did not allow the installer and why. Seam does not go around the refusal: until Seam's installer is signed, such a computer stays on its version. Not yet tested on a real computer.

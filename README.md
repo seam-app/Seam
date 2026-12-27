@@ -64,7 +64,7 @@ Or download `Seam_<version>_universal.dmg` from the **[latest release](https://g
 The first launch needs a few extra clicks, see [Manual install](#manual-install).
 
 **Linux**, 64-bit Intel or AMD: **experimental, tested by machine only and not yet on a real Linux desktop**. Read
-[Linux is experimental](#linux-is-experimental) first; it also says how to install while 0.8.6 is still a beta.
+[Linux is experimental](#linux-is-experimental) first.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/seam-app/Seam/main/scripts/install-linux.sh | bash
@@ -137,8 +137,7 @@ AppImage is built to update itself, which has not been tried yet. A `.deb` or `.
 version is out.
 
 **Packages.** Besides the one-line command in [Install](#install), there is an `.AppImage`, a `.deb` and an `.rpm` on
-the **[Releases page](https://github.com/seam-app/Seam/releases)**. Linux packages start with version 0.8.6. If the
-command finds none, 0.8.6 is still a beta: see "Installing a beta" below.
+the **[Releases page](https://github.com/seam-app/Seam/releases)**. Linux packages start with version 0.8.6.
 
 **One step on Wayland.** Other computers can control this one only after you allow Seam to create a virtual mouse and
 keyboard. This lets **every** program you run type and click as you, not only Seam. The install script asks: answer `y`.
@@ -193,7 +192,6 @@ session, if your system offers one.
 
 ## More features
 
-Features marked "From 0.8.6" are only in the beta for now: see [Stable and Beta](#stable-and-beta).
 
 - **No fixed "server".** Every computer can drive every other one from its own mouse and keyboard. (The exception is
   Linux in a Wayland session.)
@@ -386,7 +384,7 @@ directions and between any Windows and macOS computers in the Space.
 
 ### Does it work on Linux?
 
-Experimentally, from version 0.8.6, which is still a beta. So far Seam for Linux has been tested by machine only, not
+Experimentally, from version 0.8.6. So far Seam for Linux has been tested by machine only, not
 yet on a real Linux desktop. In an X11 session it is built to work in both directions. In a Wayland session other
 computers can control the Linux one, but it cannot control them yet. See [Linux is experimental](#linux-is-experimental).
 
