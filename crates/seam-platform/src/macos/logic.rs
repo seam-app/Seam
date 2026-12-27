@@ -1088,6 +1088,14 @@ pub(crate) fn largest_display_center(displays: &[DisplayRect]) -> Option<(f64, f
     ))
 }
 
+/// A measurement outside the active desktop cannot establish a displacement.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn on_display((x, y): (f64, f64), displays: &[DisplayRect]) -> bool {
+    displays.iter().any(|d| {
+        x >= d.x && x < d.x + d.width_f64() && y >= d.y && y < d.y + d.height_f64()
+    })
+}
+
 /// Where to park the hidden cursor while grabbed: the centre of the display the cursor is on,
 /// so that the park warp stays on that display and is as short as it can be, or of the largest
 /// display when the cursor's display is unknown. A parked cursor is on its park display, so the
@@ -3154,6 +3162,19 @@ mod tests {
                 blocked: None,
             }
         );
+    }
+
+    #[test]
+    fn return_jump_requires_an_actual_point_on_the_desktop() {
+        let displays = two_different_height_displays();
+        for d in &displays {
+            assert!(on_display((d.x, d.y), &displays));
+            assert!(on_display((d.x + d.max_local_x(), d.y + d.max_local_y()), &displays));
+        }
+        for p in [(f64::NAN, 0.), (0., f64::INFINITY), (99999., 0.), (0., -99999.)] {
+            assert!(!on_display(p, &displays));
+        }
+        assert!(!on_display((0., 0.), &[]));
     }
 
     #[test]

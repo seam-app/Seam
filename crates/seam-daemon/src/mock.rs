@@ -9,7 +9,7 @@ use seam_clipboard::MockClipboard;
 #[cfg(feature = "input-bench")]
 use seam_net::input_trace::{self, Stage};
 use seam_platform::standstill::{self, ReturnRow, ReturnWatch, StandstillRepair, Step, WatchEnd};
-use seam_platform::warp::ParkWarpFilter;
+use seam_platform::warp::{ParkWarpFilter, ReturnJump};
 use seam_platform::{
     BlockedEdge, Capture, CapturedEvent, DisplayPosition, Displays, Inject, MoveOutcome,
     PermissionStatus,
@@ -98,6 +98,18 @@ pub enum MacStandstill {
     Interval,
 }
 
+/// An ASSUMPTION about macOS, not a measurement: the displacement of a park warp that no report
+/// has carried when the grab ends is not forgotten but comes in a report of the free cursor, on
+/// top of the hand's delta. Nobody takes it out there: the park filter works during a grab only.
+/// The normal model has none of this. Which place such a report names is not known either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LateJump {
+    /// The place the hand alone leads to.
+    PlaceFollowsHand,
+    /// The place the whole delta leads to, stopped at the outer borders of the displays.
+    PlaceHoldsJump,
+}
+
 /// The pause of the hand that ends [`MacStandstill::UntilPause`].
 const MAC_GESTURE_PAUSE: Duration = Duration::from_millis(50);
 
@@ -107,6 +119,14 @@ struct Warp {
     at: Instant,
     from: (f64, f64),
     park: (f64, f64),
+}
+
+/// The place that a report of [`MockHandle::mac_report`] names, and where the cursor is then
+/// (`None`: where it was).
+#[derive(Clone, Copy)]
+struct NamedPlace {
+    at: (f64, f64),
+    cursor: Option<(u32, f64, f64)>,
 }
 
 struct OsPointer {
@@ -148,9 +168,40 @@ struct OsPointer {
     repair_steps: u64,
     /// macOS, tests: the hand holds a mouse button, so its reports are drags.
     button_held: bool,
+    /// macOS, tests: the assumption [`LateJump`], if this computer has it.
+    late_jump: Option<LateJump>,
+    /// Tests: reports do not carry the owed displacement yet.
+    jump_withheld: bool,
+    /// Tests: the next report of the free cursor carries half of what is owed, the one after it
+    /// the rest.
+    jump_in_halves: bool,
+    /// Tests: reports do not come at all; their travel comes with the first one that does.
+    holding: bool,
+    held_travel: (f64, f64),
+    /// macOS: the grab parks at the centre of the display the cursor is on, as the real
+    /// backend does (`park_display_center`), not of the largest one.
+    park_on_own_display: bool,
     /// macOS: the row of `cursor-return.tsv` for the last release, and the finished rows.
     watch: ReturnWatch,
     rows: Vec<ReturnRow>,
+    /// Tests: moves of our own are posted, and the tap has seen them, but the system has not
+    /// applied them: where they lead. A hand report still names the place from before them.
+    posts_own_moves: bool,
+    posted: Option<(u32, f64, f64)>,
+    /// Tests: moves of our own are posted, but the event tap has not seen them yet: where they
+    /// lead, in order. A hand report can come in between.
+    sees_own_late: bool,
+    own_unseen: Vec<(f64, f64)>,
+    /// Tests, an assumption: the distance of our own entry placement comes as movement on top of
+    /// the next hardware report, and what is owed of it.
+    placement_adds_distance: bool,
+    placement_distance: (f64, f64),
+    /// Tests: the parts of the return fix this Mac runs with, bit 1 being the tap's (a jump of
+    /// our own placement is taken out of the hand's report). 0 is the behaviour without it.
+    return_fix_parts: u8,
+    return_jump: ReturnJump,
+    /// The newest of `rows`, for tests: the engine takes the others away to write them down.
+    last_row: Option<ReturnRow>,
 }
 
 impl OsPointer {
@@ -166,7 +217,10 @@ impl OsPointer {
         let Some(target) = displays
             .iter()
             .filter(|d| d.width > 0 && d.height > 0)
-            .max_by_key(|d| (if mac { u64::from(d.width) * u64::from(d.height) } else { 0 }, d.primary))
+            .max_by_key(|d| {
+                let own = mac && self.park_on_own_display && d.id == cursor.0;
+                (own, if mac { u64::from(d.width) * u64::from(d.height) } else { 0 }, d.primary)
+            })
         else {
             return;
         };
@@ -197,6 +251,10 @@ impl OsPointer {
             }
         }
         *cursor = park;
+        self.placement_distance = (0.0, 0.0);
+        self.posted = None;
+        self.return_jump.cancel();
+        self.own_unseen.clear();
         self.parked = Some(park);
         self.resting_at_park = false;
         self.standing = false;
@@ -206,13 +264,33 @@ impl OsPointer {
 
     fn finish_watch(&mut self, how: WatchEnd, now: Instant) {
         let now_ms = self.now_ms(now);
-        self.rows.extend(self.watch.finish(how, now_ms, &self.repair));
+        if let Some(row) = self.watch.finish(how, now_ms, &self.repair) {
+            self.last_row = Some(row);
+            self.rows.push(row);
+        }
+    }
+
+    /// macOS: the event tap sees a move of our own go by.
+    fn tap_sees_own(&mut self, at: (f64, f64)) {
+        let now_ms = self.now_ms(Instant::now());
+        if self.return_fix_parts & 1 != 0 {
+            // Crossing bench event order: a queued report (1) was made
+            // before this tagged move (2), a normal report (3) after it.
+            self.return_jump.own_stamped(at, now_ms, 2);
+        }
+        self.repair.on_own_move(at);
+        self.watch.on_own_move(at, now_ms);
     }
 
     fn release(&mut self, now: Instant) {
         if self.parked.take().is_some() {
+            if self.return_fix_parts & 1 != 0 {
+                self.return_jump.release(self.filter.pending_jump());
+            }
             self.resting_at_park = true;
-            self.owed_jump = (0.0, 0.0);
+            if self.late_jump.is_none() {
+                self.owed_jump = (0.0, 0.0);
+            }
             self.held_until = None;
             self.stale_next = false;
             if matches!(self.model, OsPointerModel::MacOs { .. }) {
@@ -274,11 +352,45 @@ impl OsPointer {
     }
 }
 
+/// `SEAM_MOCK_PARK_OWN_DISPLAY=1` runs existing tests with the park rule of
+/// [`MockHandle::set_mac_park_on_own_display`]. Test builds only.
+fn park_on_own_display_everywhere() -> bool {
+    cfg!(test) && std::env::var_os("SEAM_MOCK_PARK_OWN_DISPLAY").is_some_and(|v| v == "1")
+}
+
 fn global_point(displays: &[DisplayInfo], at: (u32, f64, f64)) -> (f64, f64) {
     displays
         .iter()
         .find(|d| d.id == at.0)
         .map_or((at.1, at.2), |d| (f64::from(d.local_x) + at.1, f64::from(d.local_y) + at.2))
+}
+
+/// What [`MockHandle::record_hand_overs`] keeps, in the order it happened.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandOver {
+    /// A grab began: the cursor was given away and parked.
+    Grabbed,
+    /// The grab ended: the cursor is free, still at the park point.
+    Released,
+    /// The entry placement of a grant was applied.
+    Placed,
+    /// A report of this computer's own device entered the simulated system.
+    Hand,
+}
+
+/// Tests only, off by default: a longer time between the end of a grab and the entry placement,
+/// and a record of both.
+#[cfg(test)]
+#[derive(Default)]
+struct HandOverProbe {
+    /// Used up by the next entry placement.
+    delay: Option<Duration>,
+    /// Entry placements, and relative moves of the injector, wait while this is set.
+    placement_gate: bool,
+    move_gate: bool,
+    released: Option<Instant>,
+    log: Option<Vec<(Instant, HandOver)>>,
 }
 
 struct MockInner {
@@ -291,6 +403,9 @@ struct MockInner {
     reject_entry: AtomicBool,
     #[cfg(test)]
     motion_delay: Mutex<Duration>,
+    /// A leaf lock: nothing else is taken under it, and it is not held while waiting.
+    #[cfg(test)]
+    hand_over: Mutex<HandOverProbe>,
     watch_cb: Mutex<Option<Box<dyn Fn() + Send>>>,
     sink: Mutex<Option<CaptureSink>>,
     grabbed: AtomicBool,
@@ -316,6 +431,49 @@ struct MockInner {
     drag: Arc<seam_clipboard::MockDrag>,
     audio: MockAudioHandle,
     cue_screen: MockCueScreen,
+}
+
+#[cfg(test)]
+impl MockInner {
+    fn note_hand_over(&self, what: HandOver) {
+        let mut probe = self.hand_over.lock().expect("mock hand-over");
+        let now = Instant::now();
+        if what == HandOver::Released {
+            probe.released = Some(now);
+        }
+        if let Some(log) = probe.log.as_mut() {
+            log.push((now, what));
+        }
+    }
+
+    /// Wait while the gate is shut, five seconds at most. Holds no lock meanwhile.
+    fn wait_at_gate(&self, shut: fn(&HandOverProbe) -> bool) {
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while shut(&self.hand_over.lock().expect("mock hand-over")) && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    /// The wait of [`MockHandle::delay_next_placement`], counted from the end of the grab.
+    /// Holds no lock: the hand goes on reporting meanwhile.
+    fn wait_before_placement(&self) {
+        let until = {
+            let mut probe = self.hand_over.lock().expect("mock hand-over");
+            let Some(delay) = probe.delay.take() else { return };
+            probe.released.unwrap_or_else(Instant::now) + delay
+        };
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            if left > Duration::from_millis(3) {
+                std::thread::sleep(left - Duration::from_millis(2));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
 }
 
 /// Test controller handle paired with a [`PlatformBackend`] created via [`MockPlatform::new`].
@@ -356,6 +514,131 @@ impl MockHandle {
         *self.inner.motion_delay.lock().unwrap() = delay;
     }
 
+    /// The next entry placement on this computer comes `delay` after the grab ended, not at
+    /// once. `None` disarms it.
+    #[cfg(test)]
+    pub(crate) fn delay_next_placement(&self, delay: Option<Duration>) {
+        self.inner.hand_over.lock().expect("mock hand-over").delay = delay;
+    }
+
+    /// Shut or open the gates: an entry placement, and a relative move of the injector (the
+    /// travel that follows the cursor home), wait at theirs until it opens. Unlike a delay this
+    /// fixes what comes first, whatever the load of the machine.
+    #[cfg(test)]
+    pub(crate) fn gate(&self, placement: bool, moves: bool) {
+        let mut probe = self.inner.hand_over.lock().expect("mock hand-over");
+        (probe.placement_gate, probe.move_gate) = (placement, moves);
+    }
+
+    /// Whether a delay of [`Self::delay_next_placement`] is still waiting for its placement.
+    #[cfg(test)]
+    pub(crate) fn placement_delay_armed(&self) -> bool {
+        self.inner.hand_over.lock().expect("mock hand-over").delay.is_some()
+    }
+
+    /// Start a new record of grabs, releases, placements and hand reports.
+    #[cfg(test)]
+    pub(crate) fn record_hand_overs(&self) {
+        self.inner.hand_over.lock().expect("mock hand-over").log = Some(Vec::new());
+    }
+
+    /// The record so far.
+    #[cfg(test)]
+    pub(crate) fn hand_overs(&self) -> Vec<(Instant, HandOver)> {
+        self.inner.hand_over.lock().expect("mock hand-over").log.clone().unwrap_or_default()
+    }
+
+    /// Tests: the simulated macOS parks at the centre of the display the cursor is on, as the
+    /// real backend does since 0.8.4. Off by default: the largest display. With one display
+    /// both are the same point.
+    pub fn set_mac_park_on_own_display(&self, on: bool) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.park_on_own_display = on;
+        }
+    }
+
+    /// Tests: give the simulated macOS the assumption [`LateJump`], or take it away. Either way
+    /// nothing is owed, withheld or held afterwards.
+    pub fn set_mac_late_jump(&self, late: Option<LateJump>) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.late_jump = late;
+            os.owed_jump = (0.0, 0.0);
+            os.jump_withheld = false;
+            os.jump_in_halves = false;
+            os.holding = false;
+            os.held_travel = (0.0, 0.0);
+        }
+    }
+
+    /// Tests: whether the reports from now on go without the owed displacement. The first one
+    /// after `false` carries it.
+    pub fn withhold_mac_jump(&self, on: bool) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.jump_withheld = on;
+        }
+    }
+
+    /// Tests: a withheld displacement never comes, and later ones are not withheld.
+    pub fn forget_mac_jump(&self) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.owed_jump = (0.0, 0.0);
+            os.jump_withheld = false;
+        }
+    }
+
+    /// Tests: the displacement of a [`LateJump`] comes in two reports, half in each. Until the
+    /// next [`Self::set_mac_late_jump`] or the first half.
+    pub fn split_mac_jump(&self) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.jump_in_halves = true;
+        }
+    }
+
+    /// Tests: `true` keeps the hand's reports back, `false` lets the next one come with the
+    /// travel of all that were kept.
+    pub fn hold_mac_reports(&self, on: bool) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.holding = on;
+        }
+    }
+
+    /// Tests: the parked cursor of the simulated macOS has drifted `-jump_x` away and the
+    /// backend parks it again: the warp back owes `jump_x`. When that happens is the test's
+    /// choice; the backend's own rule (`check_and_reassert_grab_drift`) is not run.
+    pub fn repark_after_drift(&self, jump_x: f64) {
+        let displays = self.inner.displays.lock().expect("mock displays").clone();
+        let mut guard = self.inner.os.lock().expect("mock os");
+        let os = guard.as_mut().expect("needs a pointer model");
+        let park = global_point(&displays, os.parked.expect("parked"));
+        let from = (park.0 - jump_x, park.1);
+        let now = Instant::now();
+        let now_ms = os.now_ms(now);
+        os.owed_jump.0 += jump_x;
+        os.filter.note_warp(Some(from), park, now_ms);
+        os.last_warp = Some(Warp { at: now, from, park });
+    }
+
+    /// One pointer report of the simulated macOS with a location and a delta chosen by the test
+    /// (`x`, `y`: global points), for reports that the model of [`Self::hid`] never makes. With
+    /// `moves_cursor` the system has put the cursor there first; without it the report only
+    /// says so (a stale location). Returns `true` when the engine took it.
+    ///
+    /// Everything after that is [`Self::hid`]: the park filter during a grab; without one the
+    /// remembered raw movement, the return watch, the standstill repair and the engine. Not
+    /// simulated: the re-park of a drifted cursor by the backend's own rule.
+    pub fn mac_report(&self, x: f64, y: f64, dx: f64, dy: f64, moves_cursor: bool) -> bool {
+        let displays = self.inner.displays.lock().expect("mock displays").clone();
+        let cursor = moves_cursor.then(|| {
+            let on = displays.iter().find(|d| {
+                let (lx, ly) = (x - f64::from(d.local_x), y - f64::from(d.local_y));
+                lx >= 0.0 && ly >= 0.0 && lx < f64::from(d.width) && ly < f64::from(d.height)
+            });
+            let on = on.expect("the report is on a display");
+            (on.id, x - f64::from(on.local_x), y - f64::from(on.local_y))
+        });
+        self.hid_report(dx, dy, Some(NamedPlace { at: (x, y), cursor }))
+    }
+
     /// Move the mock cursor the way a local device does: relative to wherever it is now.
     #[cfg(test)]
     pub(crate) fn nudge_cursor(&self, dx: f64, dy: f64) {
@@ -390,8 +673,23 @@ impl MockHandle {
             repair_on: true,
             repair_steps: 0,
             button_held: false,
+            late_jump: None,
+            jump_withheld: false,
+            jump_in_halves: false,
+            holding: false,
+            held_travel: (0.0, 0.0),
+            park_on_own_display: park_on_own_display_everywhere(),
             watch: ReturnWatch::new(),
             rows: Vec::new(),
+            last_row: None,
+            posts_own_moves: false,
+            posted: None,
+            sees_own_late: false,
+            own_unseen: Vec::new(),
+            placement_adds_distance: false,
+            placement_distance: (0.0, 0.0),
+            return_fix_parts: 0,
+            return_jump: ReturnJump::default(),
         });
     }
 
@@ -407,6 +705,7 @@ impl MockHandle {
     /// Only what the standstill repair makes of it is simulated: no button event is sent.
     pub fn set_mac_button_held(&self, held: bool) {
         if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.return_jump.cancel();
             os.button_held = held;
         }
     }
@@ -415,6 +714,61 @@ impl MockHandle {
     /// again, carried a report or made up for standing ones.
     pub fn standstill_repair_steps(&self) -> u64 {
         self.inner.os.lock().expect("mock os").as_ref().map_or(0, |os| os.repair_steps)
+    }
+
+    /// macOS: the row of `cursor-return.tsv` for the last release, as far as it is filled by now.
+    pub fn return_row(&self) -> Option<ReturnRow> {
+        let guard = self.inner.os.lock().expect("mock os");
+        let os = guard.as_ref()?;
+        let now_ms = os.now_ms(Instant::now());
+        os.watch.clone().finish(WatchEnd::Time, now_ms, &os.repair).or(os.last_row)
+    }
+
+    /// Tests: from now on the system does not apply our own moves (an entry placement, travel
+    /// made up for), though the event tap sees them. Scripted stationary
+    /// reports during this hold model input queued before the post.
+    /// `false` applies what is posted.
+    pub fn set_mac_posts_own_moves(&self, on: bool) {
+        let mut guard = self.inner.os.lock().expect("mock os");
+        let Some(os) = guard.as_mut() else { return };
+        os.posts_own_moves = on;
+        if let (false, Some(posted)) = (on, os.posted) {
+            os.posted = None;
+            os.resting_at_park = false;
+            *self.inner.cursor.lock().expect("mock cursor") = posted;
+        }
+    }
+
+    /// Tests: from now on the event tap does not see our own moves; `false` shows it those that
+    /// it has missed since the last grab, in order.
+    pub fn set_mac_sees_own_moves_late(&self, on: bool) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.sees_own_late = on;
+            if !on {
+                for at in std::mem::take(&mut os.own_unseen) {
+                    os.tap_sees_own(at);
+                }
+            }
+        }
+    }
+
+    /// Tests: a posted entry placement adds its distance to the movement of the next hardware
+    /// report; the place in that report is the true one. An ASSUMPTION about macOS that fits
+    /// steps measured on a real receiver, not something seen in a report. Off by default.
+    pub fn set_mac_placement_adds_distance(&self, on: bool) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.placement_adds_distance = on;
+            os.placement_distance = (0.0, 0.0);
+        }
+    }
+
+    /// Tests: the parts of the return fix this simulated Mac's event tap runs with; the rule
+    /// itself is the shared [`ReturnJump`], as in the real tap.
+    pub fn set_return_fix_parts(&self, parts: u8) {
+        if let Some(os) = self.inner.os.lock().expect("mock os").as_mut() {
+            os.return_fix_parts = parts;
+            os.return_jump.cancel();
+        }
     }
 
     /// Tests: `false` runs the simulated macOS backend without its standstill repair.
@@ -439,12 +793,18 @@ impl MockHandle {
     /// event, or the simulated system kept it). Needs [`Self::set_os_pointer_model`]; without a
     /// model the report goes to the engine as it is, located at the cursor.
     pub fn hid(&self, dx: f64, dy: f64) -> bool {
+        self.hid_report(dx, dy, None)
+    }
+
+    fn hid_report(&self, dx: f64, dy: f64, named: Option<NamedPlace>) -> bool {
         let displays = self.inner.displays.lock().expect("mock displays").clone();
         let mut windows_move = None;
         let mut while_parked = false;
         // macOS, standstill repair: a move for the injector, in place of the report (`true`)
         // or after it.
         let mut carry = None;
+        // macOS, return fix: the report as it came, if the tap took a jump out of it.
+        let mut corrected = None;
         let event = {
             let mut guard = self.inner.os.lock().expect("mock os");
             let Some(os) = guard.as_mut() else {
@@ -454,6 +814,15 @@ impl MockHandle {
             };
             let now = Instant::now();
             let now_ms = os.now_ms(now);
+            if os.holding {
+                os.held_travel.0 += dx;
+                os.held_travel.1 += dy;
+                return true;
+            }
+            #[cfg(test)]
+            self.inner.note_hand_over(HandOver::Hand);
+            let held = std::mem::take(&mut os.held_travel);
+            let (dx, dy) = (dx + held.0, dy + held.1);
             let gap = os.last_hid.replace(now).map(|last| now.saturating_duration_since(last));
             match (os.model, os.parked) {
                 (OsPointerModel::MacOs { filter, .. }, Some(park)) => {
@@ -462,8 +831,13 @@ impl MockHandle {
                         os.swallowed.1 += dy;
                         return true;
                     }
-                    let jump = std::mem::take(&mut os.owed_jump);
-                    let loc = global_point(&displays, park);
+                    let mut jump =
+                        if os.jump_withheld { (0.0, 0.0) } else { std::mem::take(&mut os.owed_jump) };
+                    let mut loc = global_point(&displays, park);
+                    if let Some(named) = named {
+                        // The test says what this report holds: nothing is added to it.
+                        (jump, loc) = ((0.0, 0.0), named.at);
+                    }
                     let hand = match filter {
                         MacFilter::Current => os
                             .filter
@@ -479,16 +853,52 @@ impl MockHandle {
                 }
                 (OsPointerModel::MacOs { .. }, None) => {
                     let standing = os.still_standing(now, gap);
+                    let jump = match os.late_jump {
+                        _ if named.is_some() => (0.0, 0.0),
+                        Some(_) if !os.jump_withheld && std::mem::take(&mut os.jump_in_halves) => {
+                            os.owed_jump = (os.owed_jump.0 / 2.0, os.owed_jump.1 / 2.0);
+                            os.owed_jump
+                        }
+                        Some(_) if !os.jump_withheld => std::mem::take(&mut os.owed_jump),
+                        _ => (0.0, 0.0),
+                    };
+                    let shown = match os.late_jump {
+                        Some(LateJump::PlaceHoldsJump) => (dx + jump.0, dy + jump.1),
+                        _ => (dx, dy),
+                    };
+                    let owed = match named {
+                        Some(_) => (0.0, 0.0),
+                        None => std::mem::take(&mut os.placement_distance),
+                    };
+                    let (dx, dy) = (dx + jump.0 + owed.0, dy + jump.1 + owed.1);
                     let mut cur = self.inner.cursor.lock().expect("mock cursor");
-                    if !standing {
-                        let out = step_in_displays(&displays, cur.0, cur.1, cur.2, dx, dy);
+                    if let Some(named) = named {
+                        *cur = named.cursor.unwrap_or(*cur);
+                    } else if !standing {
+                        let out = step_in_displays(&displays, cur.0, cur.1, cur.2, shown.0, shown.1);
                         if std::mem::take(&mut os.resting_at_park) {
                             os.driven_from_park += 1;
                         }
                         *cur = (out.display_id, out.x, out.y);
                     }
-                    os.filter.note_hand(dx, dy, now_ms);
-                    let at = global_point(&displays, *cur);
+                    let at = named.map_or_else(|| global_point(&displays, *cur), |named| named.at);
+                    if os.button_held {
+                        os.return_jump.cancel();
+                    }
+                    // The cursor above moved by the report as it came, and the watch below sees
+                    // that too; the hint, the repair and the engine get the hand's part.
+                    let raw = (dx, dy);
+                    let (dx, dy) = if os.return_fix_parts & 1 != 0 {
+                        let queued = os.posted.is_some() && named.is_some_and(|p| p.cursor.is_none());
+                        os.return_jump.hand_stamped(at, raw, now_ms, if queued { 1 } else { 3 })
+                    } else {
+                        raw
+                    };
+                    corrected = (raw != (dx, dy)).then_some(raw);
+                    let only_jump = corrected.is_some() && (dx, dy) == (0.0, 0.0);
+                    if !only_jump {
+                        os.filter.note_hand(dx, dy, now_ms);
+                    }
                     if os.watch.is_open() {
                         // What the backend's event tap does with a report while it holds its
                         // own cursor.
@@ -506,8 +916,8 @@ impl MockHandle {
                             os.repair.on_button();
                             os.watch.on_button();
                         }
-                        os.watch.on_hand_report(at, dx, dy, &rects, now_ms);
-                        let step = if os.button_held {
+                        os.watch.on_hand_report(at, raw.0, raw.1, &rects, now_ms);
+                        let step = if os.button_held || only_jump {
                             Step::Pass
                         } else {
                             os.repair.on_hand_report(at, dx, dy, &rects, now_ms)
@@ -526,7 +936,11 @@ impl MockHandle {
                             os.finish_watch(WatchEnd::Time, now);
                         }
                     }
-                    CapturedEvent::Move { x: at.0, y: at.1, dx, dy }
+                    if only_jump {
+                        CapturedEvent::ReturnJump
+                    } else {
+                        CapturedEvent::Move { x: at.0, y: at.1, dx, dy }
+                    }
                 }
                 (OsPointerModel::Windows { .. }, Some(park)) => {
                     let loc = global_point(&displays, park);
@@ -572,7 +986,14 @@ impl MockHandle {
                 os.repair.end(standstill::End::Refused);
             }
         }
+        let corrected = corrected.filter(|_| event != CapturedEvent::ReturnJump);
+        if corrected.is_some() {
+            seam_platform::warp::crossing::CORRECTED.set(corrected);
+        }
         let suppressed = self.emit(event);
+        if corrected.is_some() {
+            seam_platform::warp::crossing::CORRECTED.set(None);
+        }
         if let (Some((dx, dy, false)), CapturedEvent::Move { x, y, .. }) = (carry, event) {
             self.emit(CapturedEvent::CarryMove { dx, dy, drag: None, from: Some((x, y)) });
         }
@@ -961,11 +1382,17 @@ impl Capture for MockCapture {
             let displays = self.inner.displays.lock().expect("mock displays").clone();
             let mut os = self.inner.os.lock().expect("mock os");
             if let Some(os) = os.as_mut() {
+                #[cfg(test)]
+                let was_parked = os.parked.is_some();
                 if grab {
                     let mut cur = self.inner.cursor.lock().expect("mock cursor");
                     os.park(&displays, &mut cur, Instant::now());
                 } else {
                     os.release(Instant::now());
+                }
+                #[cfg(test)]
+                if was_parked != os.parked.is_some() {
+                    self.inner.note_hand_over(if grab { HandOver::Grabbed } else { HandOver::Released });
                 }
             }
         }
@@ -1010,15 +1437,37 @@ impl MockInject {
         let displays = self.inner.displays.lock().expect("mock displays").clone();
         let mut os = self.inner.os.lock().expect("mock os");
         let mut cur = self.inner.cursor.lock().expect("mock cursor");
-        let out = apply(&displays, &mut cur);
+        let late = os.as_ref().is_some_and(|os| os.posts_own_moves);
+        let mut next = os.as_ref().and_then(|os| os.posted).unwrap_or(*cur);
+        let before = global_point(&displays, next);
+        // Where the system has the cursor: not where our own unapplied moves lead.
+        let real = global_point(&displays, *cur);
+        let out = apply(&displays, &mut next);
+        if !late {
+            *cur = next;
+        }
         if let Some(os) = os.as_mut() {
-            if std::mem::take(&mut os.resting_at_park) && !placed {
+            os.posted = late.then_some(next);
+            if placed && os.placement_adds_distance && os.parked.is_none() {
+                let to = global_point(&displays, next);
+                os.placement_distance = (to.0 - before.0, to.1 - before.1);
+            }
+            if !late && std::mem::take(&mut os.resting_at_park) && !placed {
                 os.driven_from_park += 1;
             }
-            let at = global_point(&displays, *cur);
-            os.repair.on_own_move(at);
-            let now_ms = os.now_ms(Instant::now());
-            os.watch.on_own_move(at, now_ms);
+            let at = global_point(&displays, next);
+            if placed && os.button_held {
+                // The real injector places as a drag then, and that ends the inference.
+                os.return_jump.cancel();
+            } else if placed && os.return_fix_parts & 1 != 0 {
+                let now_ms = os.now_ms(Instant::now());
+                os.return_jump.post(Some(real), at, now_ms);
+            }
+            if os.sees_own_late {
+                os.own_unseen.push(at);
+            } else {
+                os.tap_sees_own(at);
+            }
         }
         out
     }
@@ -1243,6 +1692,7 @@ impl Inject for MockInject {
         {
             let delay = std::mem::take(&mut *self.inner.motion_delay.lock().unwrap());
             if !delay.is_zero() { std::thread::sleep(delay); }
+            self.inner.wait_at_gate(|probe| probe.move_gate);
         }
         #[cfg(feature = "input-bench")]
         input_trace::mark(Stage::Inject, dx as u64);
@@ -1279,7 +1729,10 @@ impl Inject for MockInject {
     #[cfg(test)]
     fn place_entry(&self, display_id: u32, x: f64, y: f64) -> bool {
         if self.inner.reject_entry.swap(false, Ordering::AcqRel) { return false; }
+        self.inner.wait_before_placement();
+        self.inner.wait_at_gate(|probe| probe.placement_gate);
         self.move_abs(display_id, x, y);
+        self.inner.note_hand_over(HandOver::Placed);
         true
     }
 
@@ -1399,6 +1852,8 @@ impl MockPlatform {
             reject_entry: AtomicBool::new(false),
             #[cfg(test)]
             motion_delay: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            hand_over: Mutex::new(HandOverProbe::default()),
             watch_cb: Mutex::new(None),
             sink: Mutex::new(None),
             grabbed: AtomicBool::new(false),

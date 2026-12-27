@@ -19,6 +19,8 @@ enum Schema {
     Audio,
     Update,
     Input,
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    Crossing,
 }
 use Schema::*;
 
@@ -37,6 +39,10 @@ const SOURCES: &[(&str, Schema)] = &[
     ("update-log.previous.tsv", Update),
     ("input-gauges.tsv", Input),
     ("input-gauges.previous.tsv", Input),
+    #[cfg(any(windows, target_os = "macos"))]
+    (crate::crossing_diagnostics::CURRENT, Crossing),
+    #[cfg(any(windows, target_os = "macos"))]
+    (crate::crossing_diagnostics::PREVIOUS, Crossing),
 ];
 
 impl Schema {
@@ -48,6 +54,7 @@ impl Schema {
             Audio => "unix_s\trole\tcapture_us\tencode_us\thalf_rtt_us\texcess_transit_us\tqueue_us\tmix_us\tfifo_us\tdevice_us\tstale_frames\tfifo_expired_pairs\tgap_frames\trequest_pairs\treserve_ms".into(),
             Update => "unix_ms\tevent\tfrom\tto\trunning\texe\televated\tdetail".into(),
             Input => crate::input_gauges::HEADER.trim_end().into(),
+            Crossing => crate::crossing_diagnostics::COLUMNS.join("\t"),
         }
     }
 }
@@ -88,6 +95,9 @@ const IO_ERROR_KINDS: &[&str] = &[
 ];
 
 fn valid(schema: Schema, key: &str, s: &str) -> bool {
+    if matches!(schema, Crossing) {
+        return crate::crossing_diagnostics::valid(key, s);
+    }
     if matches!(schema, Link) {
         match key {
             "peer_udp_report" => return matches!(s, "0" | "1" | "2"),
@@ -222,6 +232,10 @@ fn no_redirect(file: &File, directory: bool) -> io::Result<bool> {
 }
 
 fn source(path: &Path) -> Reply<(File, u64)> {
+    open_diagnostic(path, false)
+}
+
+pub(crate) fn open_diagnostic(path: &Path, append: bool) -> Reply<(File, u64)> {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
@@ -233,7 +247,7 @@ fn source(path: &Path) -> Reply<(File, u64)> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = options.read(true).open(path).map_err(|err| {
+    let file = options.read(true).append(append).open(path).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             "absent"
         } else {
@@ -352,6 +366,10 @@ fn section(
     if let Some(header) = std::str::from_utf8(&bytes)
         .ok()
         .filter(|s| {
+            if matches!(schema, Crossing) {
+                // Only the complete previous schema can accompany the current file.
+                return *s == known || known.strip_suffix("\tlarge_pre\tlarge_post") == Some(*s);
+            }
             !s.is_empty() && (s.len() <= 1024 || (matches!(schema, Link) && s.len() <= 4096
                 && known.strip_prefix(*s).is_some_and(|rest| rest.is_empty() || rest.starts_with('\t'))))
         })
@@ -381,11 +399,16 @@ fn section(
             counts.dropped += 1;
             continue;
         }
+        if matches!(schema, Crossing) && !crate::crossing_diagnostics::consistent(row) {
+            counts.dropped += 1;
+            continue;
+        }
         if remaining > budget {
             counts.trimmed += 1;
             continue;
         }
         clean.clear();
+        let departure = matches!(schema, Crossing) && row.split('\t').nth(8) != Some("-");
         for (i, (key, field)) in keys.iter().zip(row.split('\t')).enumerate() {
             if i > 0 {
                 clean.push('\t');
@@ -395,7 +418,8 @@ fn section(
             let withheld = matches!(schema, Link)
                 && (key.starts_with("col_")
                     || matches!(key.as_str(), "tx_pkts" | "rx_pkts" | "tx_ctrl_bytes"));
-            if withheld || !valid(schema, key, field) {
+            let missing = departure && field == "-" && matches!(key.as_str(), "rule" | "reports");
+            if withheld || missing || !valid(schema, key, field) {
                 clean.push('?');
                 continue;
             }
@@ -629,6 +653,157 @@ mod tests {
         assert!(!text.contains(root.to_string_lossy().as_ref()));
         assert!(!serde_json::to_string(&result).unwrap().contains(MARK));
         (result, text)
+    }
+
+    #[test]
+    fn crossing_record_sources_only_on_supported_platforms() {
+        let enabled = cfg!(any(windows, target_os = "macos"));
+        for name in ["cursor-crossing.tsv", "cursor-crossing.previous.tsv"] {
+            assert_eq!(SOURCES.iter().any(|&(file, _)| file == name), enabled);
+        }
+    }
+
+    #[test]
+    fn crossing_record_large_counts_require_known_order_and_canonical_values() {
+        let header = Crossing.header();
+        let sample = sample(Crossing, &header);
+        let mut row: Vec<_> = sample.split('\t').collect();
+        for (pre, before, after, expected) in [
+            ("-", "-", "-", true),
+            ("-", "0", "0", false),
+            ("0", "0", "5", true),
+            ("0", "1", "0", false),
+            ("4", "5", "1", false),
+            ("5", "5", "5", true),
+            ("1000", "5", "0", true),
+            ("1001", "5", "0", false),
+        ] {
+            row[6] = pre;
+            row[27] = before;
+            row[28] = after;
+            assert_eq!(crate::crossing_diagnostics::consistent(&row.join("\t")), expected);
+        }
+        row[6] = "7";
+        for i in [27, 28] {
+            for bad in ["-", "6", "-1", "01", "+1", "5.0", MARK] {
+                row[i] = bad;
+                assert!(!crate::crossing_diagnostics::consistent(&row.join("\t")));
+            }
+            row[i] = "1";
+        }
+    }
+
+    #[test]
+    fn crossing_record_rejects_partial_or_invalid_endpoints() {
+        let header = Crossing.header();
+        let sample = sample(Crossing, &header);
+        let mut fields: Vec<_> = sample.split('\t').collect();
+        for range in [13..17, 17..21] {
+            for i in range.clone() {
+                for bad in ["-", MARK, "01", "999"] {
+                    fields[i] = bad;
+                    assert!(!crate::crossing_diagnostics::consistent(&fields.join("\t")));
+                }
+                fields[i] = "1";
+            }
+            fields[range].fill("-");
+            assert!(crate::crossing_diagnostics::consistent(&fields.join("\t")));
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn crossing_record_exports_only_exact_complete_versions() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let current = Crossing.header();
+        let old = current.strip_suffix("\tlarge_pre\tlarge_post").unwrap();
+        let current_row = sample(Crossing, &current);
+        let old_row = sample(Crossing, old);
+        let path = root.join(crate::crossing_diagnostics::CURRENT);
+        let previous = root.join(crate::crossing_diagnostics::PREVIOUS);
+        for (file, header, row, mixed) in [
+            (&path, current.as_str(), &current_row, &old_row),
+            (&previous, old, &old_row, &current_row),
+        ] {
+            let mut data = format!("{header}\n{row}\n{mixed}\n");
+            for (i, value) in [(13, "-"), (19, MARK), (25, "2"), (26, "3")] {
+                let mut bad: Vec<_> = row.split('\t').collect();
+                bad[i] = value;
+                data.push_str(&bad.join("\t"));
+                data.push('\n');
+            }
+            fs::write(file, data).unwrap();
+        }
+        let (_, text) = export(root);
+        for header in [old, current.as_str()] {
+            assert!(text.lines().any(|line| line == header));
+        }
+        for row in [&old_row, &current_row] {
+            assert_eq!(text.lines().filter(|line| *line == row).count(), 1);
+        }
+        // Invalid early_doubt is redacted. Bad tuples, inconsistent early
+        // counts and a different schema's row must be rejected altogether.
+        assert_eq!(text.matches("rows=2 dropped=4").count(), 2);
+        assert_eq!(text.lines().filter(|line| line.split('\t').nth(26) == Some("?")).count(), 2);
+
+        for bad in [
+            old.trim_end_matches("\tearly_doubt").to_owned(),
+            format!("{old}\tlarge_pre"),
+            format!("{current}\tmore"),
+            old.replace("park\towed", "owed\tpark"),
+            current.replace("large_pre\tlarge_post", "large_post\tlarge_pre"),
+        ] {
+            let data = format!("{bad}\n{}\n", sample(Crossing, &bad));
+            fs::write(&path, &data).unwrap();
+            fs::write(&previous, &data).unwrap();
+            let (_, text) = export(root);
+            assert!(!text.contains("unix_ms\tarrived"));
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn crossing_record_refuses_reordered_columns_and_inconsistent_arrival_only_rows() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let header = Crossing.header();
+        let path = root.join(crate::crossing_diagnostics::CURRENT);
+        let mut arrival = ["-"; crate::crossing_diagnostics::COLUMNS.len()];
+        arrival[..7].copy_from_slice(&["100", "1", "-", "500", "2", "2", "0"]);
+        arrival[21..].copy_from_slice(&["0", "3", "0", "0", "4", "2", "0", "1"]);
+        let good = arrival.join("\t");
+        let mut data = format!("{header}\n{good}\n");
+        for col in [7, 9, 10, 11, 12, 17, 18, 19, 20, 21, 22, 23, 24] {
+            let mut bad = arrival;
+            bad[col] = MARK;
+            data.push_str(&(bad.join("\t") + "\n"));
+        }
+        for early in ["-", "0"] {
+            let mut bad = arrival;
+            bad[25] = early;
+            bad[26] = "1";
+            data.push_str(&(bad.join("\t") + "\n"));
+        }
+        let mut excess = arrival;
+        excess[7..10].copy_from_slice(&["7","7","3"]);
+        data.push_str(&(excess.join("\t") + "\n"));
+        arrival[5] = "3";
+        data.push_str(&(arrival.join("\t") + "\n"));
+        arrival[8] = "9";
+        data.push_str(&(arrival.join("\t") + "\n"));
+        fs::write(&path, data).unwrap();
+        let (_, text) = export(root);
+        assert!(text.contains(&good));
+        assert!(text.contains("rows=3 dropped=16"));
+        assert!(text.contains("100\t1\t-\t500\t2\t?\t0\t?\t9\t?"));
+        assert!(text.contains("100\t1\t-\t500\t2\t?\t0"));
+        for bad in [header.replace("park\towed", "owed\tpark"), header.replace("owed", MARK)] {
+            fs::write(&path, format!("{bad}\n{good}\n")).unwrap();
+            fs::write(root.join("audio-delay.tsv"), "unix_s\n1\n").unwrap();
+            let (_, text) = export(root);
+            assert!(!text.contains(&good));
+        }
     }
 
     #[test]
@@ -944,6 +1119,7 @@ mod tests {
             let size = match schema {
                 Link => 4 << 20,
                 Return => 512 << 10,
+                Crossing => 256 << 10,
                 Audio | Update => 64 << 10,
                 _ => 1 << 20,
             };
@@ -998,6 +1174,7 @@ mod tests {
                 (Audio, "role") => "tx",
                 (Return, "watch_end") => "time",
                 (Return, "repair_end") => "new_grab",
+                (Crossing, "dx" | "dy") => "10",
                 _ => "1",
             })
             .collect::<Vec<_>>()
@@ -1081,6 +1258,9 @@ mod tests {
         for &(name, schema) in SOURCES {
             let expected = if matches!(schema, Link) {
                 format!("{header}\n{row}\n{full}\n{filtered}\n# {name} rows=3 dropped=1")
+            } else if matches!(schema, Crossing) {
+                // A timestamp alone is not a valid crossing header. Count it and both rows.
+                format!("# {name} rows=0 dropped=3")
             } else {
                 format!("{}\n{}\n# {name} rows=1 dropped=1", timestamp(schema), "1".repeat(1024))
             };
@@ -1270,7 +1450,11 @@ mod tests {
                 "update-log.tsv",
                 "update-log.previous.tsv",
                 "input-gauges.tsv",
-                "input-gauges.previous.tsv"
+                "input-gauges.previous.tsv",
+                #[cfg(any(windows, target_os = "macos"))]
+                "cursor-crossing.tsv",
+                #[cfg(any(windows, target_os = "macos"))]
+                "cursor-crossing.previous.tsv"
             ]
         );
         let caps: serde_json::Value = serde_json::from_str(include_str!(

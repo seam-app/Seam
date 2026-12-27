@@ -34,6 +34,17 @@ struct TraySyncState {
     last_stay: Option<(String, bool, bool)>,
 }
 
+fn tray_update_state(update: &Value) -> &str {
+    let state = update["state"].as_str().unwrap_or("idle");
+    // A remembered refusal belongs in Settings only. Suppress the menu item, dot and tooltip.
+    if state == "error" && update["blockedKnown"] == true
+        && update["blocked"].is_string() && update["failed"].is_null()
+    {
+        return "idle";
+    }
+    state
+}
+
 impl TrayController {
     fn new(
         menu: Menu<tauri::Wry>,
@@ -68,7 +79,7 @@ impl TrayController {
         let active_text = format!("Active computer · {host_name}");
 
         let upd = &snapshot["update"];
-        let upd_state = upd["state"].as_str().unwrap_or("idle");
+        let upd_state = tray_update_state(upd);
         let avail = upd["available"].as_str();
 
         let desired_item: Option<(String, bool)> = match upd_state {
@@ -263,6 +274,9 @@ fn show_window(app: &AppHandle) {
             bridge.set_app_window_focused(true);
         }
         let _ = window.emit("seam-window-shown", ());
+        // Showing a tray window need not cause a focus transition.
+        #[cfg(all(windows, feature = "real-engine"))]
+        updater::note_visible_refusal(app);
     }
 }
 
@@ -379,6 +393,10 @@ fn main() {
                 hide_window(window.app_handle());
             }
             WindowEvent::Focused(focused) => {
+                #[cfg(all(windows, feature = "real-engine"))]
+                if *focused && window.label() == "main" {
+                    updater::note_visible_refusal(window.app_handle());
+                }
                 if let Some(bridge) = window.app_handle().try_state::<bridge::Bridge>() {
                     bridge.set_app_window_focused(*focused);
                 }
@@ -447,6 +465,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_update_is_quiet_in_the_tray_only_when_known() {
+        let mut update = serde_json::json!({
+            "state": "error", "available": "1.0.1", "blocked": "policy", "blockedKnown": true
+        });
+        assert_eq!(tray_update_state(&update), "idle");
+        update["failed"] = serde_json::json!({"reason":"notApplied"});
+        assert_eq!(tray_update_state(&update), "error");
+        update["failed"] = Value::Null;
+        update["blockedKnown"] = Value::Bool(false);
+        assert_eq!(tray_update_state(&update), "error");
+        update["state"] = Value::from("available");
+        assert_eq!(tray_update_state(&update), "available");
+    }
 
     #[test]
     fn tray_dot_icon_adds_opaque_top_right_dot_without_changing_dimensions() {

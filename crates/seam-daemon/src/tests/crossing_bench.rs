@@ -39,6 +39,10 @@ use std::sync::{Arc, Mutex};
 #[path = "feel_bench.rs"]
 mod feel_bench;
 
+/// First tries only: the way home to a Mac, with reports the bench does not make.
+#[path = "return_crossing.rs"]
+mod return_crossing;
+
 const W: f64 = 1440.0;
 const H: f64 = 900.0;
 /// How far the result may be from the reference model, per axis.

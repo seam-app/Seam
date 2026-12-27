@@ -190,6 +190,7 @@ pub struct MacCapture {
 impl MacCapture {
     pub fn new() -> Self {
         ffi::prepare_suppression();
+        crate::warp::native::prepare();
         Self {
             control: Arc::new(SharedControl::new()),
             running: Mutex::new(None),
@@ -272,11 +273,13 @@ impl TapContext {
         }
         self.stop_repair_for_emergency();
         ffi::set_grab_os(false, None);
+        crate::warp::native::cancel();
     }
 
     /// The emergency chord: end the standstill repair and its watch at once, whether a grab
     /// was active or not, and do not arm again for the release that is under way.
     fn stop_repair_for_emergency(&mut self) {
+        crate::warp::native::cancel();
         self.control.repair_release.store(0, Ordering::Release);
         self.repair_release = 0;
         self.end_repair(standstill::End::EmergencyRelease);
@@ -327,6 +330,7 @@ impl TapContext {
     /// over until the next release, and the row counts nothing as standing from here on.
     #[inline]
     fn button_ends_repair(&mut self) {
+        crate::warp::native::cancel();
         if self.repair.is_armed() || self.watch.is_open() {
             self.repair.on_button();
             self.watch.on_button();
@@ -372,7 +376,7 @@ impl TapContext {
 
     /// A pointer event of our own went by: the entry placement, or a move of the injector.
     #[inline]
-    fn note_own_pointer_event(&mut self, event_type: CGEventType, event: &CGEvent) {
+    fn note_own_pointer_event(&mut self, event_type: CGEventType, event: &CGEvent, tagged: bool) {
         if !matches!(
             event_type,
             CGEventType::MouseMoved
@@ -382,7 +386,17 @@ impl TapContext {
         ) {
             return;
         }
+        crate::warp::crossing::PLACEMENT.own_from_tap(tagged);
         self.sync_repair();
+        if tagged && crate::warp::native::active() && event_type == CGEventType::MouseMoved {
+            let loc = CGEvent::location(Some(event));
+            // A jump placement need not have released a grab, so the repair
+            // may not have checked for an already-held button.
+            if crate::warp::native::own((loc.x, loc.y), ffi::capture_clock_ms(), CGEvent::timestamp(Some(event)))
+                && !self.repair.is_armed() && any_mouse_button_held() {
+                crate::warp::native::cancel();
+            }
+        }
         if self.repair.is_armed() || self.watch.is_open() {
             let loc = CGEvent::location(Some(event));
             self.repair.on_own_move((loc.x, loc.y));
@@ -848,6 +862,7 @@ impl Capture for MacCapture {
         self.control.active.store(false, Ordering::Release);
         // Always release any active cursor grab before tearing down the tap.
         self.set_grab(false);
+        crate::warp::native::cancel();
 
         let running = match self.running.lock() {
             Ok(mut guard) => guard.take(),
@@ -1065,6 +1080,8 @@ fn handle_tap_event(
     if event_type == CGEventType::TapDisabledByTimeout
         || event_type == CGEventType::TapDisabledByUserInput
     {
+        crate::warp::crossing::PLACEMENT.invalidate();
+        crate::warp::native::cancel();
         if let Some(ref tap) = ctx.tap_port {
             CGEvent::tap_enable(tap, true);
         }
@@ -1088,13 +1105,13 @@ fn handle_tap_event(
     if CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData)
         == i64::from(SEAM_MAGIC)
     {
-        ctx.note_own_pointer_event(event_type, event);
+        ctx.note_own_pointer_event(event_type, event, true);
         return event_ptr;
     }
     let src_pid =
         CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUnixProcessID);
     if src_pid != 0 && src_pid == i64::from(std::process::id()) {
-        ctx.note_own_pointer_event(event_type, event);
+        ctx.note_own_pointer_event(event_type, event, false);
         return event_ptr;
     }
 
@@ -1142,6 +1159,8 @@ fn handle_tap_event(
             let loc = CGEvent::location(Some(event));
             let dx = CGEvent::double_value_field(Some(event), CGEventField::MouseEventDeltaX);
             let dy = CGEvent::double_value_field(Some(event), CGEventField::MouseEventDeltaY);
+            crate::warp::crossing::PLACEMENT.hand(dx, dy);
+            let raw = (dx, dy);
             let mut repair = Step::Pass;
             let (dx, dy) = if let Some(epoch) = grab_epoch {
                 // The event after the park warp carries the warp's displacement on top of the
@@ -1172,7 +1191,7 @@ fn handle_tap_event(
                 hand
             } else {
                 ctx.last_report = None;
-                ctx.last_hand = Some((dx, dy, ffi::capture_clock_ms()));
+                let at_ms = ffi::capture_clock_ms();
                 if crate::trace_focus_enabled() {
                     // The reports of the first moments after the cursor came home: where the
                     // system has the cursor, and what the report says the hand did.
@@ -1205,21 +1224,36 @@ fn handle_tap_event(
                     }
                 }
                 ctx.sync_repair();
+                let drag = event_type != CGEventType::MouseMoved;
+                let (dx, dy) = if drag {
+                    if ctx.watch.is_open() {
+                        ctx.button_ends_repair();
+                    } else {
+                        crate::warp::native::cancel();
+                    }
+                    raw
+                } else {
+                    crate::warp::native::hand((loc.x, loc.y), raw, at_ms, || {
+                        CGEvent::timestamp(Some(event))
+                    })
+                };
+                let only_jump = raw != (dx, dy) && (dx, dy) == (0., 0.);
+                if !only_jump {
+                    ctx.last_hand = Some((dx, dy, at_ms));
+                }
                 if ctx.watch.is_open() {
                     let now_ms = ffi::capture_clock_ms();
-                    let drag = event_type != CGEventType::MouseMoved;
-                    if drag {
-                        // A button is held. The program under the cursor may pin it for the
-                        // drag: such a report is never a standstill of ours.
-                        ctx.button_ends_repair();
-                    }
-                    ctx.watch.on_hand_report((loc.x, loc.y), dx, dy, &ctx.repair_displays, now_ms);
-                    if !drag && ctx.repair.is_armed() {
+                    ctx.watch.on_hand_report((loc.x, loc.y), raw.0, raw.1, &ctx.repair_displays, now_ms);
+                    if !only_jump && !drag && ctx.repair.is_armed() {
                         repair = ctx.repair_step((loc.x, loc.y), dx, dy);
                     }
                     if ctx.watch.is_due(now_ms, ctx.repair.is_armed()) {
                         ctx.finish_watch(WatchEnd::Time);
                     }
+                }
+                if only_jump {
+                    (ctx.sink)(CapturedEvent::ReturnJump);
+                    return event_ptr;
                 }
                 (dx, dy)
             };
@@ -1230,12 +1264,15 @@ fn handle_tap_event(
                     return if ctx.should_suppress(true) { ptr::null_mut() } else { event_ptr };
                 }
             }
+            let corrected = raw != (dx, dy);
+            if corrected { crate::warp::crossing::CORRECTED.set(Some(raw)); }
             let sink_suppress = (ctx.sink)(CapturedEvent::Move {
                 x: loc.x,
                 y: loc.y,
                 dx,
                 dy,
             });
+            if corrected { crate::warp::crossing::CORRECTED.set(None); }
             let suppress = ctx.should_suppress(sink_suppress);
             if !suppress && (dx != 0.0 || dy != 0.0) {
                 ffi::note_local_pointer_move();
@@ -1380,6 +1417,7 @@ fn handle_tap_event(
 
 #[inline]
 fn dispatch_button(ctx: &mut TapContext, button: Button, down: bool, grabbed: bool) -> bool {
+    crate::warp::native::cancel();
     if down {
         // From this press on the cursor may be pinned by the program under it.
         ctx.sync_repair();

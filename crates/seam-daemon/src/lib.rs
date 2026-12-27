@@ -13,6 +13,7 @@ pub(crate) mod link_diagnostics;
 pub mod mock;
 pub(crate) mod overlay_diagnostics;
 pub(crate) mod cursor_return_diagnostics;
+pub(crate) mod crossing_diagnostics;
 pub(crate) mod input_gauges;
 mod focus_trace_file;
 pub use focus_trace_file::start_focus_trace_file_if_asked;

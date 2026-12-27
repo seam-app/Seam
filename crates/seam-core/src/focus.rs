@@ -434,11 +434,39 @@ struct EntryEdgeGuard {
     /// from the one before. They count as long as they last, and not at all once a report
     /// jumps back.
     doubted: Option<DoubtedReports>,
+    // Observations only. Neither flag used by should_suppress_exit depends on these.
+    opened: [Clearance; 2],
+}
+
+/// What first cleared the guard on the axis of an accepted edge crossing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clearance {
+    #[default]
+    Unknown,
+    Hand,
+    Echo,
+    Injection,
+    Provisional,
+    Expired,
+    OtherDisplay,
+    Other,
+}
+
+/// Snapshot immediately before the grant discards the old guard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExitObservation {
+    pub edge: Edge,
+    pub clearance: Clearance,
+    pub doubted: bool,
+    /// The deciding report continued the preceding provisional run.
+    pub continued: bool,
+    pub button: bool,
 }
 
 /// See [`EntryEdgeGuard::doubted`]: where the last of them was, and what they would clear.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DoubtedReports {
+    continued: bool,
     display_id: u32,
     x: f64,
     y: f64,
@@ -458,6 +486,15 @@ impl EntryEdgeGuard {
             seen_x: x,
             seen_y: y,
             doubted: None,
+            opened: [Clearance::Unknown; 2],
+        }
+    }
+
+    fn note_clearance(&mut self, source: Clearance) {
+        for (origin, cleared) in self.opened.iter_mut().zip([self.inward_cleared_x, self.inward_cleared_y]) {
+            if cleared && *origin == Clearance::Unknown {
+                *origin = source;
+            }
         }
     }
 
@@ -480,6 +517,7 @@ impl EntryEdgeGuard {
         let settled = now_ms.saturating_sub(self.entered_at_ms) >= ENTRY_PLACEMENT_SETTLE_MS;
         if let Some(mut doubted) = self.doubted.take() {
             if reaches((doubted.display_id, doubted.x, doubted.y), 2.0, 48.0) {
+                doubted.continued = true;
                 doubted.x = x;
                 doubted.y = y;
                 doubted.inward_x |= (x - self.x).abs() >= CROSSING_INWARD_CLEAR_PX;
@@ -491,6 +529,7 @@ impl EntryEdgeGuard {
                 // They went on past the time a placement takes: the cursor is there.
                 self.inward_cleared_x |= doubted.inward_x;
                 self.inward_cleared_y |= doubted.inward_y;
+                self.note_clearance(Clearance::Provisional);
                 return self.note_cursor(display_id, x, y);
             }
             // Jumped back, or somewhere else: what they showed was not the cursor.
@@ -499,6 +538,7 @@ impl EntryEdgeGuard {
             return self.note_cursor(display_id, x, y);
         }
         self.doubted = Some(DoubtedReports {
+            continued: false,
             display_id,
             x,
             y,
@@ -619,6 +659,8 @@ pub struct FocusSession {
     // It protects this computer's own devices and nothing else: the cursor may still be sent
     // here and may leave again.
     emergency_released: bool,
+    /// A relay from before this emergency must not put a released key or button back down.
+    emergency_epoch: u64,
     /// Tests: behave like 0.8.0 to 0.8.6-beta.1 (see [`Self::set_old_focus_rules`]).
     old_focus_rules: bool,
     // The lock screen is showing. A device call never takes a password off this computer.
@@ -630,6 +672,8 @@ pub struct FocusSession {
     last_local_cursor: (u32, f64, f64),
     // Post-crossing reverse-bounce guard on the focus host.
     entry_guard: Option<EntryEdgeGuard>,
+    last_exit: Option<ExitObservation>,
+    guard_left_display: bool,
     /// This host's own device has just taken the cursor across this edge and has not reported
     /// since: when, how far beyond the edge the crossing move reached, and the focus epoch
     /// the crossing made.
@@ -796,6 +840,7 @@ impl FocusSession {
             capture_active: true,
             independent: false,
             emergency_released: false,
+            emergency_epoch: 0,
             old_focus_rules: false,
             screen_locked: false,
             grabbed: false,
@@ -804,6 +849,8 @@ impl FocusSession {
             corner_deadzone: DEFAULT_CORNER_DEADZONE,
             last_local_cursor: (1, 100.0, 100.0),
             entry_guard: None,
+            last_exit: None,
+            guard_left_display: false,
             own_crossing: None,
             reverse_lunge_guard: true,
             granted_by: None,
@@ -848,6 +895,10 @@ impl FocusSession {
     /// computer" is known, which ends a pin and names the computer to go back to.
     fn set_focus(&mut self, focus: FocusState) {
         if focus.host != self.focus.host {
+            if focus.host == self.local_host {
+                self.guard_left_display = false;
+                self.last_exit = None;
+            }
             self.back_host = Some(self.focus.host);
             // The pin holds the cursor against the screen edges only. Whatever else takes the
             // cursor away (a jump, the emergency release, sleep, a lost link, another
@@ -1181,6 +1232,10 @@ impl FocusSession {
         self.combine_devices || self.focus.driver == from
     }
 
+    pub fn accepts_press_epoch(&self, epoch: u64) -> bool {
+        epoch >= self.emergency_epoch
+    }
+
     /// Remember that `from` sent the grant this host has just accepted.
     pub fn note_grant_sender(&mut self, from: HostId, now_ms: u64) {
         if self.is_focus() && from != self.local_host {
@@ -1338,6 +1393,7 @@ impl FocusSession {
             if self.focus.driver == self.local_host {
                 guard.inward_cleared_x |= x.cleared(echo.seq, echo.cum_dx, sent.cum_dx, guard.x, guard.seen_x);
                 guard.inward_cleared_y |= y.cleared(echo.seq, echo.cum_dy, sent.cum_dy, guard.y, guard.seen_y);
+                guard.note_clearance(Clearance::Echo);
             }
         }
         let (dx, dy) = (sent.cum_dx - echo.cum_dx, sent.cum_dy - echo.cum_dy);
@@ -1371,17 +1427,64 @@ impl FocusSession {
         self.entry_guard.is_some_and(|guard| guard.doubted.is_some())
     }
 
+    /// Whether an early physical report can contribute guard evidence.
+    pub fn entry_guard_armed(&self) -> bool {
+        self.entry_guard.is_some()
+    }
+
     pub fn set_last_local_cursor(&mut self, display_id: u32, x: f64, y: f64) {
+        self.note_position(display_id, x, y, Clearance::Other);
+    }
+
+    /// Same position update, with the origin retained only for diagnostics.
+    pub fn set_injected_cursor(&mut self, from: HostId, display_id: u32, x: f64, y: f64) {
+        let origin = if from == self.local_host { Clearance::Echo } else { Clearance::Injection };
+        self.note_position(display_id, x, y, origin);
+    }
+
+    fn note_position(&mut self, display_id: u32, x: f64, y: f64, source: Clearance) {
         if x.is_finite() && y.is_finite() {
             self.last_local_cursor = (display_id, x, y);
             if let Some(ref mut guard) = self.entry_guard {
                 // A place the caller knows: nothing about it is in doubt.
                 guard.doubted = None;
                 if !guard.note_cursor(display_id, x, y) {
+                    self.guard_left_display = true;
                     self.entry_guard = None;
+                } else {
+                    guard.note_clearance(source);
                 }
             }
         }
+    }
+
+    pub fn last_exit(&self) -> Option<ExitObservation> {
+        self.last_exit
+    }
+
+    fn observe_exit(&mut self, edge: Edge, now_ms: u64, at_edge: Option<EntryEdgeGuard>) {
+        let axis = usize::from(matches!(edge, Edge::Top | Edge::Bottom));
+        let clearance = match at_edge {
+            _ if self.guard_left_display => Clearance::OtherDisplay,
+            None => Clearance::Unknown,
+            Some(g) if g.display_id != self.last_local_cursor.0 => Clearance::OtherDisplay,
+            Some(g) if g.opened[axis] != Clearance::Unknown => g.opened[axis],
+            Some(g) if now_ms.saturating_sub(g.entered_at_ms) >= CROSSING_REVERSE_COOLDOWN_MS => Clearance::Expired,
+            Some(g) if g.doubted.is_some_and(|d| [d.inward_x, d.inward_y][axis]) => Clearance::Provisional,
+            Some(_) => Clearance::Other,
+        };
+        self.last_exit = Some(ExitObservation {
+            edge,
+            clearance,
+            doubted: at_edge.is_some_and(|g| g.doubted.is_some()),
+            continued: at_edge.is_some_and(|g| g.doubted.is_some_and(|d| d.continued)),
+            // As for a jump, a button whose up is still owed counts even if a
+            // previous crossing already sent a release to the other computer.
+            button: !self.local_held.held_buttons().is_empty()
+                || !self.forwarded_buttons.is_empty()
+                || !self.pending_local_buttons.is_empty()
+                || !self.released_buttons_awaiting_up.is_empty(),
+        });
     }
 
     pub fn set_options(
@@ -1411,6 +1514,7 @@ impl FocusSession {
     /// peers (epoch 0) yield immediately upon connecting.
     pub fn enter_space_as_creator(&mut self) -> Vec<FocusAction> {
         self.reset_echo_history();
+        self.emergency_epoch = 0;
         self.sleep_epoch_floor = 0;
         self.heard_epoch = 0;
         self.forget_jump_stay();
@@ -1434,6 +1538,7 @@ impl FocusSession {
     /// mode only after receiving the Space's current `Focus`.
     pub fn enter_space_as_joiner(&mut self) -> Vec<FocusAction> {
         self.reset_echo_history();
+        self.emergency_epoch = 0;
         self.sleep_epoch_floor = 0;
         self.heard_epoch = 0;
         self.forget_jump_stay();
@@ -1456,6 +1561,7 @@ impl FocusSession {
     /// Reset to standalone local mode when leaving a Space or shutting down.
     pub fn leave_space(&mut self) -> Vec<FocusAction> {
         self.reset_echo_history();
+        self.emergency_epoch = 0;
         self.sleep_epoch_floor = 0;
         self.heard_epoch = 0;
         self.forget_jump_stay();
@@ -1541,7 +1647,10 @@ impl FocusSession {
                 self.last_local_cursor = (display_id, local_x, local_y);
                 if let Some(ref mut guard) = self.entry_guard {
                     if !guard.note_local_report(display_id, local_x, local_y, dx, dy, now_ms) {
+                        self.guard_left_display = true;
                         self.entry_guard = None;
+                    } else {
+                        guard.note_clearance(Clearance::Hand);
                     }
                 }
             }
@@ -1563,6 +1672,7 @@ impl FocusSession {
                 // Pinned: the edge is a wall, as on a computer that is in no Space.
                 return (false, Vec::new());
             }
+            let at_edge = self.entry_guard;
             if let Some(guard) = self.entry_guard {
                 if guard.should_suppress_exit(display_id, local_x, local_y, edge, now_ms) {
                     return (false, Vec::new());
@@ -1586,6 +1696,7 @@ impl FocusSession {
             }
             self.independent = false;
             self.emergency_released = false;
+            self.observe_exit(edge, now_ms, at_edge);
             let mut actions = self.grant_focus_to(target, self.local_host);
             // The border stopped the cursor part of the way through this move. The rest belongs
             // to the other side: without it every crossing costs the hand up to one whole event.
@@ -2339,6 +2450,7 @@ impl FocusSession {
         self.last_granted_epoch = new_epoch;
         self.independent = true;
         self.emergency_released = true;
+        self.emergency_epoch = new_epoch;
         self.grabbed = false;
 
         actions.push(FocusAction::SetGrab(false));
@@ -2396,7 +2508,7 @@ impl FocusSession {
     where
         F: Fn(HostId) -> bool,
     {
-        self.set_last_local_cursor(display_id, x, y);
+        self.set_injected_cursor(from, display_id, x, y);
         if !self.is_focus() || self.refuses_cursor() || self.stay() != Stay::Off {
             return Vec::new();
         }
@@ -2416,6 +2528,7 @@ impl FocusSession {
             return Vec::new();
         }
 
+        let at_edge = self.entry_guard;
         if let Some(guard) = self.entry_guard {
             if guard.should_suppress_exit(display_id, x, y, blocked, now_ms) {
                 return Vec::new();
@@ -2425,6 +2538,7 @@ impl FocusSession {
             }
         }
 
+        self.observe_exit(blocked, now_ms, at_edge);
         self.grant_focus_to(target, from)
     }
 
@@ -2501,6 +2615,8 @@ impl FocusSession {
         self.take_motion_dy = 0.0;
         self.take_motion_window_start_ms = None;
         self.entry_guard = Some(EntryEdgeGuard::new(display_id, x, y, now_ms));
+        self.last_exit = None;
+        self.guard_left_display = false;
         self.last_local_cursor = (display_id, x, y);
 
         let pending = std::mem::take(&mut self.pending_local_events);
@@ -3274,7 +3390,7 @@ pub enum ReceiverDirective {
     /// Inject the event locally on this host.
     InjectLocal,
     /// This host is not currently focus (or previously relayed this key/button); relay the
-    /// message verbatim to `to` with incremented `hops`.
+    /// message to `to`. A tracked release can finish at the hop limit.
     Relay { to: HostId, hops: u8 },
     /// Drop/ignore (e.g. stale or hop limit exceeded).
     Ignore,
@@ -3323,6 +3439,25 @@ impl PeerHeld {
         self.own.holds(what) || self.behind.holds(what)
     }
 
+    fn holds_on(&self, what: Pressed, hops: u8) -> bool {
+        if hops == 0 { self.own.holds(what) } else { self.behind.holds(what) }
+    }
+
+    // A different path is a fallback only if this path did not go elsewhere.
+    fn matches_path(&self, what: Pressed, hops: u8, relay: Option<&RelayTarget>) -> bool {
+        self.holds_on(what, hops)
+            || (self.holds(what) && relay.is_none_or(|t| t.paths(hops).0.is_none()))
+    }
+
+    /// Until each release arrives, preserve its path across further emergencies.
+    /// Bound the bookkeeping even if a peer never sends any releases.
+    fn remember_release(&mut self, what: Pressed, hops: u8) {
+        let (side, _) = self.side(hops);
+        if !matches!(what, Pressed::Key(_)) || side.keys.len() < MAX_HELD_KEYS_PER_PEER {
+            side.set(what, true);
+        }
+    }
+
     /// Whether the press has to reach the system: not while the other side holds the same.
     fn press(&mut self, what: Pressed, hops: u8) -> bool {
         let (side, other) = self.side(hops);
@@ -3349,6 +3484,89 @@ impl PeerHeld {
         self.own.buttons.append(&mut self.behind.buttons);
         &mut self.own
     }
+
+    fn drain_repeating_keys(&mut self) -> Vec<ReleaseEvent> {
+        // Only merge what ends here. Both sides can still hold the same modifier or button.
+        self.own.keys.extend(self.behind.keys.extract_if(.., |key| !keymap::is_modifier(*key)));
+        self.own.drain_repeating_keys()
+    }
+}
+
+/// A forwarded press must be released at its destination. Its eventual up
+/// still comes from the original path, which can be direct or itself a relay.
+#[derive(Debug, Default, Clone, Copy)]
+struct RelayTarget {
+    direct: Option<HostId>,
+    behind: Option<HostId>,
+}
+
+impl RelayTarget {
+    fn paths(self, hops: u8) -> (Option<HostId>, Option<HostId>) {
+        if hops == 0 { (self.direct, self.behind) } else { (self.behind, self.direct) }
+    }
+
+    fn recipients(self) -> impl Iterator<Item = HostId> {
+        self.direct.into_iter().chain(self.behind.filter(|host| Some(*host) != self.direct))
+    }
+
+    fn press(&mut self, host: HostId, hops: u8) -> ReceiverDirective {
+        if hops == 0 { self.direct = Some(host) } else { self.behind = Some(host) }
+        ReceiverDirective::Relay { to: host, hops: hops + 1 }
+    }
+
+    fn release(&mut self, hops: u8) -> ReceiverDirective {
+        let (side, other) = if hops == 0 {
+            (&mut self.direct, &mut self.behind)
+        } else {
+            (&mut self.behind, &mut self.direct)
+        };
+        // Never wait for another path's up at a relay. During simultaneous
+        // handoffs that path can itself be waiting for the up we owe it.
+        // A lone press still needs its up if the path changed.
+        let target = side.take().or_else(|| other.take());
+        match target {
+            Some(to) => {
+                // Finish a down already sent, even if its up took a longer path.
+                // We consumed the route above. Keep the limit on the wire so a
+                // receiver without another matching hold cannot forward it.
+                ReceiverDirective::Relay { to, hops: (hops + 1).min(MAX_RELAY_HOPS) }
+            }
+            None => ReceiverDirective::Ignore,
+        }
+    }
+
+    fn forget_recipient(
+        &mut self,
+        host: HostId,
+        origin: HostId,
+        what: Pressed,
+        drained: &mut HashMap<HostId, PeerHeld>,
+    ) -> bool {
+        for (hops, path) in [(0, &mut self.direct), (1, &mut self.behind)] {
+            if *path == Some(host) {
+                *path = None;
+                drained.entry(origin).or_default().remember_release(what, hops);
+            }
+        }
+        self.direct.is_some() || self.behind.is_some()
+    }
+
+    fn remember_paths(&self, drained: &mut PeerHeld, what: Pressed) {
+        if self.direct.is_some() {
+            drained.remember_release(what, 0);
+        }
+        if self.behind.is_some() {
+            drained.remember_release(what, 1);
+        }
+    }
+}
+
+/// A replacement can already be used by the control thread while its loss
+/// and greeting are still queued behind a press on the inject thread.
+#[derive(Debug)]
+struct RelayLink {
+    ordered: u64,
+    outbound: u64,
 }
 
 /// Pure receiver-side tracker owned exclusively by the dedicated inject thread.
@@ -3362,8 +3580,13 @@ impl PeerHeld {
 #[derive(Debug, Default)]
 pub struct ReceiverTracker<T = ()> {
     held_by_peer: HashMap<HostId, PeerHeld>,
-    relayed_keys: HashMap<(HostId, u16), HostId>,
-    relayed_buttons: HashMap<(HostId, Button), HostId>,
+    /// Holds ended here by emergencies or recipient loss, awaiting their original releases.
+    drained_by_peer: HashMap<HostId, PeerHeld>,
+    /// Links in inject-queue order. The control thread can still have an old
+    /// route after a loss, or already have its replacement before the next greeting.
+    relay_links: BTreeMap<HostId, RelayLink>,
+    relayed_keys: HashMap<(HostId, u16), RelayTarget>,
+    relayed_buttons: HashMap<(HostId, Button), RelayTarget>,
     peer_motion: HashMap<HostId, PeerMotionCursor>,
     handoff: Option<Handoff>,
     /// Motion samples per peer for one epoch this host has not reached, oldest first, each with
@@ -3411,6 +3634,12 @@ impl FocusSession {
 }
 
 impl<T> ReceiverTracker<T> {
+    /// Pointer state for the crossing log, before handing off or releasing inputs.
+    pub fn pointer_down(&self) -> bool {
+        !self.relayed_buttons.is_empty() || self.held_by_peer.values().any(|h|
+            !h.own.held_buttons().is_empty() || !h.behind.held_buttons().is_empty())
+    }
+
     /// A run cannot start while a key or button is held on any input path, or until a
     /// reconnected sender has established whether it restarted its sequence.
     pub fn unheld_baseline(&self, from: HostId, epoch: u64) -> Option<Motion> {
@@ -3666,6 +3895,124 @@ impl<T> ReceiverTracker<T> {
         (dx != 0.0 || dy != 0.0).then_some((dx, dy))
     }
 
+    fn relay_target(&self, from: HostId, release: ReleaseEvent) -> Option<&RelayTarget> {
+        match release {
+            ReleaseEvent::KeyUp { usage } => self.relayed_keys.get(&(from, usage)),
+            ReleaseEvent::MouseButtonUp { button } => self.relayed_buttons.get(&(from, button)),
+        }
+    }
+
+    fn relay_ahead(&self, peer: HostId) -> bool {
+        self.relay_links.get(&peer).is_some_and(|link| link.outbound > link.ordered)
+    }
+
+    pub fn set_relay_link(&mut self, peer: HostId, connection: Option<u64>) {
+        if let Some(id) = connection {
+            let link = self.relay_links.entry(peer).or_insert(RelayLink { ordered: id, outbound: id });
+            link.ordered = id;
+        } else if !self.relay_ahead(peer) {
+            self.relay_links.remove(&peer);
+        }
+    }
+
+    /// Retire the old recipient before sending the first down on a replacement.
+    /// Its deferred loss must still release inputs originating on the old link.
+    pub fn use_relay_link(&mut self, peer: HostId, id: u64) -> bool {
+        let Some(link) = self.relay_links.get_mut(&peer) else { return false };
+        if id < link.outbound {
+            return false;
+        }
+        if id > link.outbound {
+            link.outbound = id;
+            self.forget_relay_recipient(peer, |_| {});
+        }
+        true
+    }
+
+    /// Before accepting a down on the ordered input queue, end any previous
+    /// hold on that path at a different destination. None refuses this press.
+    pub fn prepare_press(
+        &mut self,
+        from: HostId,
+        release: ReleaseEvent,
+        hops: u8,
+        local: bool,
+        host: HostId,
+    ) -> Option<ReceiverDirective> {
+        if hops > MAX_RELAY_HOPS {
+            return None;
+        }
+        if !local && (hops == MAX_RELAY_HOPS || host == from) {
+            self.rejected_press(from, release, hops);
+            return None;
+        }
+        let what = match release {
+            ReleaseEvent::KeyUp { usage } => Pressed::Key(usage),
+            ReleaseEvent::MouseButtonUp { button } => Pressed::Button(button),
+        };
+        let old = self.relay_target(from, release).and_then(|target| target.paths(hops).0);
+        if old.is_some_and(|to| local || to != host)
+            || (!local && self.held_by_peer.get(&from).is_some_and(|h| h.holds_on(what, hops)))
+        {
+            return self.release_tracked(from, what, hops);
+        }
+        Some(ReceiverDirective::Ignore)
+    }
+
+    /// A press was refused, but its up can still arrive
+    /// without an epoch. Never swallow a release owed to a live press on that path.
+    pub fn rejected_press(&mut self, from: HostId, release: ReleaseEvent, hops: u8) {
+        if hops > MAX_RELAY_HOPS {
+            return;
+        }
+        let what = match release {
+            ReleaseEvent::KeyUp { usage: 0 } => return,
+            ReleaseEvent::KeyUp { usage } => Pressed::Key(usage),
+            ReleaseEvent::MouseButtonUp { button } => Pressed::Button(button),
+        };
+        if self.held_by_peer.get(&from).is_some_and(|held| held.holds_on(what, hops))
+            || self.relay_target(from, release).is_some_and(|target| target.paths(hops).0.is_some())
+        {
+            return;
+        }
+        self.drained_by_peer.entry(from).or_default().remember_release(what, hops);
+    }
+
+    /// A late up for a press already released here is not a path change for
+    /// a new press on the other side. A new down on the original path supersedes it.
+    fn already_released(&mut self, from: HostId, what: Pressed, hops: u8, down: bool) -> bool {
+        let Some(drained) = self.drained_by_peer.get_mut(&from) else { return false };
+        let (side, _) = drained.side(hops);
+        if !side.holds(what) {
+            return false;
+        }
+        side.set(what, false);
+        !down
+    }
+
+    /// Match the original path before falling back to a press on the other
+    /// one. The first press may have landed here and the second elsewhere.
+    fn release_tracked(&mut self, from: HostId, what: Pressed, hops: u8) -> Option<ReceiverDirective> {
+        let target = match what {
+            Pressed::Key(key) => self.relayed_keys.get_mut(&(from, key)),
+            Pressed::Button(button) => self.relayed_buttons.get_mut(&(from, button)),
+        };
+        if let Some(held) = self.held_by_peer.get_mut(&from) {
+            if held.matches_path(what, hops, target.as_deref()) {
+                return Some(inject_if(held.release(what, hops)));
+            }
+        }
+        let target = target?;
+        let action = target.release(hops);
+        if target.direct.is_none() && target.behind.is_none() {
+            match what {
+                Pressed::Key(key) => self.relayed_keys.remove(&(from, key)),
+                Pressed::Button(button) => self.relayed_buttons.remove(&(from, button)),
+            };
+        }
+        Some(action)
+    }
+
     /// Decide whether an incoming `Message::Key` from `from` should be injected locally,
     /// relayed to the current focus host, or ignored.
     pub fn on_key(
@@ -3677,28 +4024,14 @@ impl<T> ReceiverTracker<T> {
         focus_host: HostId,
         hops: u8,
     ) -> ReceiverDirective {
-        if usage == 0 {
+        if usage == 0 || hops > MAX_RELAY_HOPS || self.already_released(from, Pressed::Key(usage), hops, down) {
             return ReceiverDirective::Ignore;
         }
         if !down {
-            // 1. If WE injected the matching key-down from `from`, ALWAYS release locally even
-            //    if focus has since moved elsewhere!
-            if let Some(held) = self.held_by_peer.get_mut(&from) {
-                if held.holds(Pressed::Key(usage)) {
-                    return inject_if(held.release(Pressed::Key(usage), hops));
-                }
+            if let Some(action) = self.release_tracked(from, Pressed::Key(usage), hops) {
+                return action;
             }
-            // 2. If we relayed the matching key-down to another host, relay key-up there too.
-            if let Some(relayed_to) = self.relayed_keys.remove(&(from, usage)) {
-                if hops < MAX_RELAY_HOPS {
-                    return ReceiverDirective::Relay {
-                        to: relayed_to,
-                        hops: hops + 1,
-                    };
-                }
-                return ReceiverDirective::Ignore;
-            }
-            // 3. Not held locally and not previously relayed: if not focus, relay best-effort so
+            // Not held locally and not previously relayed: if not focus, relay best-effort so
             //    a key-up is never dropped during a switch.
             if !is_focus && hops < MAX_RELAY_HOPS && focus_host != from {
                 return ReceiverDirective::Relay {
@@ -3728,11 +4061,7 @@ impl<T> ReceiverTracker<T> {
                     return ReceiverDirective::Ignore;
                 }
             }
-            self.relayed_keys.insert((from, usage), focus_host);
-            return ReceiverDirective::Relay {
-                to: focus_host,
-                hops: hops + 1,
-            };
+            return self.relayed_keys.entry((from, usage)).or_default().press(focus_host, hops);
         }
         ReceiverDirective::Ignore
     }
@@ -3749,22 +4078,19 @@ impl<T> ReceiverTracker<T> {
         _focus_host: HostId,
         hops: u8,
     ) -> ReceiverDirective {
-        if usage == 0 {
+        if usage == 0 || hops > MAX_RELAY_HOPS
+            || self.drained_by_peer.get(&from).is_some_and(|h| h.holds_on(Pressed::Key(usage), hops))
+        {
             return ReceiverDirective::Ignore;
         }
-        if self
-            .held_by_peer
-            .get(&from)
-            .is_some_and(|h| h.holds(Pressed::Key(usage)))
-        {
+        let target = self.relayed_keys.get(&(from, usage));
+        if self.held_by_peer.get(&from).is_some_and(|h| h.matches_path(Pressed::Key(usage), hops, target)) {
             return ReceiverDirective::InjectLocal;
         }
-        if let Some(&relayed_to) = self.relayed_keys.get(&(from, usage)) {
-            if hops < MAX_RELAY_HOPS {
-                return ReceiverDirective::Relay {
-                    to: relayed_to,
-                    hops: hops + 1,
-                };
+        if let Some(relayed_to) = target {
+            let (side, other) = relayed_to.paths(hops);
+            if let Some(to) = side.or(other).filter(|_| hops < MAX_RELAY_HOPS) {
+                return ReceiverDirective::Relay { to, hops: hops + 1 };
             }
         }
         ReceiverDirective::Ignore
@@ -3780,20 +4106,12 @@ impl<T> ReceiverTracker<T> {
         focus_host: HostId,
         hops: u8,
     ) -> ReceiverDirective {
+        if hops > MAX_RELAY_HOPS || self.already_released(from, Pressed::Button(button), hops, down) {
+            return ReceiverDirective::Ignore;
+        }
         if !down {
-            if let Some(held) = self.held_by_peer.get_mut(&from) {
-                if held.holds(Pressed::Button(button)) {
-                    return inject_if(held.release(Pressed::Button(button), hops));
-                }
-            }
-            if let Some(relayed_to) = self.relayed_buttons.remove(&(from, button)) {
-                if hops < MAX_RELAY_HOPS {
-                    return ReceiverDirective::Relay {
-                        to: relayed_to,
-                        hops: hops + 1,
-                    };
-                }
-                return ReceiverDirective::Ignore;
+            if let Some(action) = self.release_tracked(from, Pressed::Button(button), hops) {
+                return action;
             }
             if !is_focus && hops < MAX_RELAY_HOPS && focus_host != from {
                 return ReceiverDirective::Relay {
@@ -3810,11 +4128,7 @@ impl<T> ReceiverTracker<T> {
         }
 
         if hops < MAX_RELAY_HOPS && focus_host != from {
-            self.relayed_buttons.insert((from, button), focus_host);
-            return ReceiverDirective::Relay {
-                to: focus_host,
-                hops: hops + 1,
-            };
+            return self.relayed_buttons.entry((from, button)).or_default().press(focus_host, hops);
         }
         ReceiverDirective::Ignore
     }
@@ -3846,7 +4160,28 @@ impl<T> ReceiverTracker<T> {
         &mut self,
         from: HostId,
     ) -> (Vec<ReleaseEvent>, Vec<(HostId, ReleaseEvent)>) {
-        self.drain_peer_held_and_relayed(from)
+        self.drain_peer_held_and_relayed(from, false)
+    }
+
+    /// Missing availability reports do not close the connection. Send ups to
+    /// the live recipient and remember which physical ups can still arrive.
+    /// The outbound route can be ahead of the ordered input queue.
+    pub fn on_peer_lease_expired(
+        &mut self,
+        peer: HostId,
+        connection: u64,
+        release_to_peer: impl FnMut(ReleaseEvent),
+    ) -> (Vec<ReleaseEvent>, Vec<(HostId, ReleaseEvent)>) {
+        let Some(link) = self.relay_links.get(&peer) else { return (vec![], vec![]) };
+        let from_peer = link.ordered == connection;
+        if link.outbound == connection {
+            self.forget_relay_recipient(peer, release_to_peer);
+        }
+        if from_peer {
+            self.drain_peer_held_and_relayed(peer, true)
+        } else {
+            (vec![], vec![])
+        }
     }
 
     /// Release all locally held inputs and relayed inputs attributed to `from` when `from`'s link
@@ -3871,7 +4206,28 @@ impl<T> ReceiverTracker<T> {
         if let Some(cursor) = self.peer_motion.get_mut(&from) {
             cursor.reconnecting = true;
         }
-        self.drain_peer_held_and_relayed(from)
+        if !self.relay_ahead(from) {
+            self.forget_relay_recipient(from, |_| {});
+        }
+        self.drain_peer_held_and_relayed(from, false)
+    }
+
+    fn forget_relay_recipient(&mut self, from: HostId, mut release: impl FnMut(ReleaseEvent)) {
+        // This peer can also be the recipient of someone else's presses.
+        // Release once per destination, even when both paths end there.
+        // On disconnect the other end already does this itself.
+        self.relayed_keys.retain(|&(origin, key), target| {
+            if target.recipients().any(|host| host == from) {
+                release(ReleaseEvent::KeyUp { usage: key });
+            }
+            target.forget_recipient(from, origin, Pressed::Key(key), &mut self.drained_by_peer)
+        });
+        self.relayed_buttons.retain(|&(origin, button), target| {
+            if target.recipients().any(|host| host == from) {
+                release(ReleaseEvent::MouseButtonUp { button });
+            }
+            target.forget_recipient(from, origin, Pressed::Button(button), &mut self.drained_by_peer)
+        });
     }
 
     /// `from`'s control stream has brought nothing for a while, so the release of a key it
@@ -3885,13 +4241,13 @@ impl<T> ReceiverTracker<T> {
         let local = self
             .held_by_peer
             .get_mut(&from)
-            .map(|held| held.join().drain_repeating_keys())
+            .map(PeerHeld::drain_repeating_keys)
             .unwrap_or_default();
         let mut relayed: Vec<(HostId, u16)> = self
             .relayed_keys
             .iter()
             .filter(|((origin, usage), _)| *origin == from && !seam_proto::keymap::is_modifier(*usage))
-            .map(|((_, usage), target)| (*target, *usage))
+            .flat_map(|((_, usage), target)| target.recipients().map(move |host| (host, *usage)))
             .collect();
         relayed.sort_unstable();
         for (_, usage) in &relayed {
@@ -3905,12 +4261,12 @@ impl<T> ReceiverTracker<T> {
     fn drain_peer_held_and_relayed(
         &mut self,
         from: HostId,
+        remember: bool,
     ) -> (Vec<ReleaseEvent>, Vec<(HostId, ReleaseEvent)>) {
-        let local_releases = self
-            .held_by_peer
-            .remove(&from)
-            .map(|mut h| h.join().drain_releases())
-            .unwrap_or_default();
+        if !remember {
+            self.drained_by_peer.remove(&from);
+        }
+        let local_releases = self.drain_local_peer(from, remember);
 
         let mut relayed_releases = Vec::new();
         let relayed_btn_keys: Vec<(HostId, Button)> = self
@@ -3921,7 +4277,10 @@ impl<T> ReceiverTracker<T> {
             .collect();
         for key in relayed_btn_keys {
             if let Some(target) = self.relayed_buttons.remove(&key) {
-                relayed_releases.push((target, ReleaseEvent::MouseButtonUp { button: key.1 }));
+                if remember {
+                    target.remember_paths(self.drained_by_peer.entry(from).or_default(), Pressed::Button(key.1));
+                }
+                relayed_releases.extend(target.recipients().map(|host| (host, ReleaseEvent::MouseButtonUp { button: key.1 })));
             }
         }
         let relayed_key_keys: Vec<(HostId, u16)> = self
@@ -3932,21 +4291,27 @@ impl<T> ReceiverTracker<T> {
             .collect();
         for key in relayed_key_keys {
             if let Some(target) = self.relayed_keys.remove(&key) {
-                relayed_releases.push((target, ReleaseEvent::KeyUp { usage: key.1 }));
+                if remember {
+                    target.remember_paths(self.drained_by_peer.entry(from).or_default(), Pressed::Key(key.1));
+                }
+                relayed_releases.extend(target.recipients().map(|host| (host, ReleaseEvent::KeyUp { usage: key.1 })));
             }
         }
 
         (local_releases, relayed_releases)
     }
 
-    /// Release inputs forwarded on behalf of other hosts before local sleep.
+    /// Release forwarded inputs on emergency or sleep. A full reset also clears
+    /// the pending original releases in `release_all_local`.
     pub fn release_all_relayed(&mut self) -> Vec<(HostId, ReleaseEvent)> {
         let mut releases = Vec::new();
-        for ((_, usage), host) in self.relayed_keys.drain() {
-            releases.push((host, ReleaseEvent::KeyUp { usage }));
+        for ((from, usage), target) in self.relayed_keys.drain() {
+            target.remember_paths(self.drained_by_peer.entry(from).or_default(), Pressed::Key(usage));
+            releases.extend(target.recipients().map(|host| (host, ReleaseEvent::KeyUp { usage })));
         }
-        for ((_, button), host) in self.relayed_buttons.drain() {
-            releases.push((host, ReleaseEvent::MouseButtonUp { button }));
+        for ((from, button), target) in self.relayed_buttons.drain() {
+            target.remember_paths(self.drained_by_peer.entry(from).or_default(), Pressed::Button(button));
+            releases.extend(target.recipients().map(|host| (host, ReleaseEvent::MouseButtonUp { button })));
         }
         releases
     }
@@ -3955,15 +4320,40 @@ impl<T> ReceiverTracker<T> {
         self.peer_motion.clear();
         self.relayed_keys.clear();
         self.relayed_buttons.clear();
+        self.drained_by_peer.clear();
+        self.drain_local(false)
+    }
+
+    /// An emergency release can leave the same cursor epoch in use. Keep cumulative
+    /// motion intact so the next report only moves the distance since the last one.
+    pub fn release_held_local(&mut self) -> Vec<ReleaseEvent> {
+        self.drain_local(true)
+    }
+
+    fn drain_local(&mut self, remember: bool) -> Vec<ReleaseEvent> {
         let mut all = Vec::new();
         let mut peers: Vec<HostId> = self.held_by_peer.keys().copied().collect();
         peers.sort();
         for p in peers {
-            if let Some(mut held) = self.held_by_peer.remove(&p) {
-                all.extend(held.join().drain_releases());
-            }
+            all.extend(self.drain_local_peer(p, remember));
         }
         all
+    }
+
+    fn drain_local_peer(&mut self, peer: HostId, remember: bool) -> Vec<ReleaseEvent> {
+        let Some(mut held) = self.held_by_peer.remove(&peer) else { return Vec::new() };
+        if remember && (!held.own.is_empty() || !held.behind.is_empty()) {
+            let drained = self.drained_by_peer.entry(peer).or_default();
+            for (hops, side) in [(0, &held.own), (1, &held.behind)] {
+                for &key in &side.keys {
+                    drained.remember_release(Pressed::Key(key), hops);
+                }
+                for &button in &side.buttons {
+                    drained.remember_release(Pressed::Button(button), hops);
+                }
+            }
+        }
+        held.join().drain_releases()
     }
 }
 
@@ -4522,6 +4912,53 @@ mod tests {
     }
 
     #[test]
+    fn capped_release_consumes_each_route_once_even_with_cyclic_focus() {
+        let hosts = [h(1), h(2), h(3)];
+        let mut nodes = hosts.map(|_| ReceiverTracker::new());
+        // Three earlier downs while the hosts disagreed on focus. The release
+        // may visit each recorded destination, but cannot start another lap.
+        for (i, rx) in nodes.iter_mut().enumerate() {
+            let (from, to) = (hosts[(i + 2) % 3], hosts[(i + 1) % 3]);
+            assert_eq!(rx.on_key(from, hid::KEY_A, true, false, to, 1),
+                ReceiverDirective::Relay { to, hops: MAX_RELAY_HOPS });
+        }
+        for (i, rx) in nodes.iter_mut().enumerate() {
+            let (from, to) = (hosts[(i + 2) % 3], hosts[(i + 1) % 3]);
+            assert_eq!(rx.on_key(from, hid::KEY_A, false, false, to, MAX_RELAY_HOPS),
+                ReceiverDirective::Relay { to, hops: MAX_RELAY_HOPS });
+            assert!(rx.relayed_keys.is_empty());
+        }
+        assert_eq!(nodes[0].on_key(hosts[2], hid::KEY_A, false, false, hosts[1], MAX_RELAY_HOPS),
+            ReceiverDirective::Ignore);
+    }
+
+    #[test]
+    fn lost_recipients_leave_only_bounded_pending_ups_until_source_disconnects() {
+        let mut rx = ReceiverTracker::new();
+        let from = h(1);
+        for usage in 1..=2 * MAX_HELD_KEYS_PER_PEER as u16 {
+            let to = HostId::from_u128(1000 + u128::from(usage));
+            rx.set_relay_link(to, Some(1));
+            for path in [0, 1] {
+                rx.on_key(from, usage, true, false, to, path);
+                rx.on_button(from, Button::Left, true, false, to, path);
+            }
+            rx.set_relay_link(to, None);
+            assert_eq!(rx.on_peer_release_or_disconnect(to), (vec![], vec![]));
+            assert!(rx.relay_links.is_empty() && rx.relayed_keys.is_empty() && rx.relayed_buttons.is_empty());
+            assert!(!rx.pointer_down());
+        }
+        assert_eq!(rx.drained_by_peer.len(), 1);
+        let held = &rx.drained_by_peer[&from];
+        for path in [&held.own, &held.behind] {
+            assert_eq!(path.keys.len(), MAX_HELD_KEYS_PER_PEER);
+            assert_eq!(path.buttons.len(), 1);
+        }
+        rx.on_peer_release_or_disconnect(from);
+        assert!(rx.drained_by_peer.is_empty());
+    }
+
+    #[test]
     fn receiver_tracker_motion_loss_reorder_catchup_and_relay() {
         let a = h(1);
         let b = h(2);
@@ -4953,6 +5390,54 @@ mod tests {
         );
         assert_eq!(sb.active_host(), a);
         assert!(!ret_expired.is_empty());
+    }
+
+    #[test]
+    fn crossing_record_button_remains_down_until_the_physical_release() {
+        let mut s = FocusSession::new(h(1), Os::MacOs);
+        s.on_local_button_at(Button::Left, true, 0, |_| true);
+        s.release_held_on_focus_change();
+        s.observe_exit(Edge::Right, 1, None);
+        assert!(s.last_exit().unwrap().button);
+        s.on_local_button_at(Button::Left, false, 2, |_| true);
+        s.observe_exit(Edge::Right, 3, None);
+        assert!(!s.last_exit().unwrap().button);
+    }
+
+    #[test]
+    fn crossing_record_keeps_the_guard_reason_that_preceded_the_grant() {
+        let local = h(1);
+        let peer = h(2);
+        let layout = Layout::new(1, local, vec![
+            Placement { host: local, display_id: 1, gx: 0, gy: 0, w: 1440, h: 900 },
+            Placement { host: peer, display_id: 2, gx: 1440, gy: 0, w: 1440, h: 900 },
+        ]);
+        for (source, at) in [
+            (Clearance::Hand, 3), (Clearance::Injection, 3), (Clearance::Echo, 3),
+            (Clearance::Provisional, 3), (Clearance::Expired, 150),
+            (Clearance::OtherDisplay, 3), (Clearance::Other, 3),
+        ] {
+            let mut s = FocusSession::new(local, Os::MacOs);
+            s.on_focus_grant_at(FocusState::new(local, 5), 1, 1439.0, 450.0, 0);
+            match source {
+                Clearance::Hand | Clearance::Provisional => {
+                    let x = if source == Clearance::Hand { 1430.0 } else { 1399.0 };
+                    s.on_local_move_at(&layout, Some(1), x, 450.0, -3.0, 0.0, 2, |_| true);
+                }
+                Clearance::Injection => s.set_injected_cursor(peer, 1, 1430.0, 450.0),
+                Clearance::Echo => s.set_injected_cursor(local, 1, 1430.0, 450.0),
+                Clearance::OtherDisplay => s.set_last_local_cursor(3, 400.0, 450.0),
+                Clearance::Other => s.set_last_local_cursor(1, 1430.0, 450.0),
+                _ => {}
+            }
+            let (sent, _) = s.on_local_move_at(&layout, Some(1), 1439.0, 450.0, 1.0, 0.0, at, |_| true);
+            assert!(sent);
+            assert_eq!(s.last_exit(), Some(ExitObservation {
+                edge: Edge::Right, clearance: source, doubted: source == Clearance::Provisional,
+                continued: source == Clearance::Provisional,
+                button: false,
+            }));
+        }
     }
 
     // Feed the same two hands to the beta.3 and beta.4 rules. No sleep, OS or engine

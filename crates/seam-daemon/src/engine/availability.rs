@@ -19,6 +19,9 @@ pub(super) struct InputStatus {
     serial: u64,
     fence: Option<u64>,
     last_seen: HashMap<HostId, Instant>,
+    /// A lease that ended on the control thread still needs its releases
+    /// on the inject thread. A new connection never inherits this work.
+    expired: HashSet<HostId>,
     pending: HashSet<HostId>,
     /// Connected peers whose view of the focus has not been heard yet. Every computer sends
     /// `Focus` when a link comes up; until it is processed this computer may wrongly believe
@@ -46,6 +49,7 @@ impl InputStatus {
             serial: 0,
             fence: None,
             last_seen: HashMap::new(),
+            expired: HashSet::new(),
             pending: HashSet::new(),
             focus_unheard: HashSet::new(),
             focus_said: None,
@@ -62,6 +66,7 @@ impl InputStatus {
     pub(super) fn reset_space(&mut self) {
         self.hosts = Arc::default();
         self.last_seen.clear();
+        self.expired.clear();
         self.routes_before_sleep.clear();
         self.pending.clear();
         self.focus_unheard.clear();
@@ -142,6 +147,7 @@ impl InputStatus {
     }
 
     pub(super) fn connected(&mut self, id: HostId) {
+        self.expired.remove(&id);
         self.focus_in_doubt();
         Arc::make_mut(&mut self.hosts).forget(id);
         self.pending.insert(id);
@@ -192,6 +198,7 @@ impl HotState {
     }
 
     fn resume_local_devices(&mut self) -> Vec<FocusAction> {
+        self.return_fix.cancel();
         let grabbed = self.session.is_grabbed();
         let mut actions = self.session.keep_input_local();
         self.session.resume_input();
@@ -273,7 +280,9 @@ impl HotState {
     }
 
     pub(super) fn lost_route(&mut self, id: HostId, timed_out: bool) -> Vec<FocusAction> {
+        self.return_fix.cancel();
         self.input.last_seen.remove(&id);
+        self.input.expired.remove(&id);
         self.input.routes_before_sleep.remove(&id);
         self.input.pending.remove(&id);
         self.input.focus_unheard.remove(&id);
@@ -371,6 +380,7 @@ fn update_block(shared: &Arc<SharedEngine>, reason: InputBlock, blocked: bool, r
     let resume_signal = matches!(reason, InputBlock::System | InputBlock::Lock);
     let first_wake = resume_signal && !blocked && hot.input.resumed & bit == 0;
     if blocked {
+        hot.return_fix.cancel();
         shared.focus_cue.clear();
     }
     // A locked Mac with its display on still accepts Quartz input, so a peer may keep
@@ -479,6 +489,23 @@ pub(super) fn heartbeat(shared: &SharedEngine) {
     }
 }
 
+pub(super) fn release_expired(shared: &Arc<SharedEngine>, receiver: &mut ReceiverTracker, peer: HostId) {
+    let sender = {
+        let mut hot = shared.hot.lock().expect("hot lock");
+        if !hot.input.expired.remove(&peer) {
+            return;
+        }
+        let Some((_, sender)) = hot.peer_routes.get(&peer) else { return };
+        sender.clone()
+    };
+    // A timeout here says nothing about the other end. Finish what we
+    // forwarded there on this exact link, as well as what it sent to us.
+    let releases = receiver.on_peer_lease_expired(peer, sender.conn_id(), |up| {
+        let _ = sender.send(up.into_message(1));
+    });
+    release_for_peer(shared, peer, releases, true);
+}
+
 pub(super) fn receive(
     shared: &Arc<SharedEngine>,
     receiver: &mut ReceiverTracker,
@@ -507,7 +534,8 @@ pub(super) fn receive(
     }
     let first = hot.input.pending.remove(&from);
     hot.input.last_seen.insert(from, Instant::now());
-    if !first && !changed && hot.input.hosts.accepts(hot.session.focus()) {
+    let expired = hot.input.expired.contains(&from);
+    if !expired && !first && !changed && hot.input.hosts.accepts(hot.session.focus()) {
         return;
     }
     let actions = hot.status_changed();
@@ -516,7 +544,11 @@ pub(super) fn receive(
         && hot.session.is_focus();
     let effects = resolve_focus_actions(&mut hot, actions);
     drop(hot);
-    if status != InputAvailability::Available {
+    if expired {
+        // A renewal can already be queued when tick schedules the cleanup.
+        // Complete it here before accepting input under the renewed lease.
+        release_expired(shared, receiver, from);
+    } else if status != InputAvailability::Available {
         let (local, relayed) = receiver.on_peer_release_or_disconnect(from);
         inject_remote_releases(shared, Some(from), &local, true);
         for (to, rel) in relayed {
@@ -533,6 +565,7 @@ pub(super) fn receive(
 pub(super) fn tick(shared: &Arc<SharedEngine>) {
     let now = Instant::now();
     let mut hot = shared.hot.lock().expect("hot lock");
+    hot.crossings.tick(now);
     let resumed = hot.resume_after_gap(seam_platform::uptime_ms());
     if !resumed.is_empty() {
         let effects = resolve_focus_actions(&mut hot, resumed);
@@ -565,6 +598,7 @@ pub(super) fn tick(shared: &Arc<SharedEngine>) {
     if !expired.is_empty() {
         for &target in &expired {
             Arc::make_mut(&mut hot.input.hosts).expire(target, epoch);
+            hot.input.expired.insert(target);
             hot.input.pending.remove(&target);
         }
         let mut actions = hot.status_changed();
@@ -577,7 +611,7 @@ pub(super) fn tick(shared: &Arc<SharedEngine>) {
         for peer_id in expired {
             let _ = shared
                 .inject_tx
-                .send(InjectJob::PeerConnectionLost { peer_id });
+                .send(InjectJob::PeerLeaseExpired { peer_id });
         }
         let _ = shared.events_tx.send(EngineEvent::SnapshotChanged);
     } else {
@@ -616,6 +650,8 @@ mod tests {
         for os in [Os::MacOs, Os::Windows] {
             for replace in [false, true] {
                 let mut hot = HotState {
+                    return_fix: Default::default(),
+                    crossings: Default::default(),
                     session: FocusSession::new(local, os),
                     local_displays: vec![],
                     full_layout: layout.clone(),

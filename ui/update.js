@@ -25,16 +25,28 @@ let announcingFailure = false;
 // An update that did not install. Contract: ARCHITECTURE.md, "A failed update".
 // `u.blocked` (with state 'error'): Windows refused the installer, Seam never closed.
 // `u.failed`: Seam closed for the update and came back in the old version.
-let retryStep = false;       // Retry found the update again: show the usual install step
-let retryNote = '';          // Retry found nothing to install: why
+let retryStep = false;       // Try again needs the usual install step
+let retryNote = '';          // Try again found nothing to install: why
 let hiddenBlockKey = null;   // the refusal whose pill was dismissed; Settings still says it
 
-// Neither a new attempt nor a download by hand gets past these on this computer.
-const FINAL_BLOCKS = ['smartAppControl', 'appControl', 'policy'];
+const POLICY_TEXT = 'The update can be installed only if that policy allows it. '
+  + 'If an organization manages this computer, its administrator can help.';
+// A protection of this computer refused the installer. The page has its own words for these codes.
+// A download by hand meets the same refusal, so only another attempt is offered. The words never
+// suggest switching a protection off, and only Smart App Control may change its mind by itself.
+// A Map, so that a code like "constructor" finds nothing.
+const REFUSALS = new Map([
+  ['smartAppControl', to => "Smart App Control, a Windows protection, didn't let the installer run. "
+    + 'Windows could not confirm that Seam ' + to + ' is safe. It may allow it later.'],
+  ['appControl', () => "An app control policy on this computer didn't let the installer run. " + POLICY_TEXT],
+  ['policy', () => "A policy on this computer doesn't allow the installer to run. " + POLICY_TEXT]
+]);
 const OTHER_COPY_TEXT = 'Another copy of Seam on this computer may have been updated instead of this one.';
 
 const isBlocked = u => u?.state === 'error' && !!u.blocked;
 const blockKey = u => isBlocked(u) ? u.available + '|' + u.blocked : null;
+// Only an explicit true keeps a remembered refusal in Settings until Details is opened.
+const isKnownBlock = u => isBlocked(u) && u.blockedKnown === true && !u.failed;
 
 function blockedTitle(code) {
   if (code === 'antivirus') return 'Security software blocked the update';
@@ -48,13 +60,19 @@ function blockedRowText(u) {
   return u.available + ' was blocked by Windows';
 }
 
+const stillText = u => 'Seam is still on ' + u.current + ' and works as before.';
+
+function blockedText(u) {
+  const refusal = REFUSALS.get(u.blocked);
+  return refusal ? refusal(u.available) + ' ' + stillText(u) : u.message || '';
+}
+
 function failedText(u) {
   const f = u.failed;
-  const still = 'Seam is still on ' + u.current + ' and works as before.';
+  const still = stillText(u);
   if (f.reason === 'notApplied') return 'Seam closed to update, but the new version did not start. ' + still;
-  if (FINAL_BLOCKS.includes(f.code)) {
-    return "Windows didn't let the installer run. Trying again or downloading it by hand will not help on this computer. " + still;
-  }
+  const refusal = REFUSALS.get(f.code);
+  if (refusal) return refusal(f.to) + ' ' + still;
   if (f.code === 'antivirus') return 'Security software on this computer stopped the installer. ' + still;
   return "The installer couldn't start. " + still;
 }
@@ -62,7 +80,7 @@ function failedText(u) {
 // One quiet toast per problem, and only when the window can be seen. The pill and Settings keep
 // saying it afterwards.
 async function announceUpdateProblem(u) {
-  const keyOf = d => d?.failed ? 'failed|' + d.failed.to + '|' + d.failed.reason : blockKey(d);
+  const keyOf = d => d?.failed ? 'failed|' + d.failed.to + '|' + d.failed.reason : isKnownBlock(d) ? null : blockKey(d);
   const key = keyOf(u);
   if (!key) { shownFailureKey = null; return; }
   if (key === shownFailureKey || announcingFailure) return;
@@ -90,6 +108,7 @@ function displayUpdateState(u) {
   if (u.state === 'ready') return 'ready';
   if (u.failed && !(retryStep && u.state === 'available')) return 'failed';
   if (u.state === 'available') return 'available';
+  if (isKnownBlock(u)) return updatePopoverOpen ? 'error' : '';
   if (u.state === 'error' && u.available) return blockKey(u) && blockKey(u) === hiddenBlockKey ? '' : 'error';
   return '';
 }
@@ -148,17 +167,24 @@ function openUpdatePopover(opener) {
     hiddenBlockKey = null;
     renderUpdate(updateData);
   }
-  if (!updateData || !displayUpdateState(updateData)) return;
+  if (!updateData || !(displayUpdateState(updateData) || isKnownBlock(updateData))) return;
   if (win.dataset.modal) return;
   closePop();
   setPicker(false);
   updatePopoverOpen = true;
   updatePopoverOpener = opener || $('#upd');
+  if (isKnownBlock(updateData)) renderUpdate(updateData);
   const pop = $('#upop');
   pop.classList.add('open');
   $('#upd').setAttribute('aria-expanded', 'true');
   renderUpdatePopover(updateData, true);
   focusPopoverOnOpen(updateData);
+}
+
+function focusTabIfLost() {
+  if (document.activeElement === document.body || !document.activeElement?.offsetWidth) {
+    $('.seg [role="tab"][aria-selected="true"]')?.focus();
+  }
 }
 
 function closeUpdatePopover(restoreFocus = false) {
@@ -168,8 +194,14 @@ function closeUpdatePopover(restoreFocus = false) {
   $('#upd').setAttribute('aria-expanded', 'false');
   const opener = updatePopoverOpener;
   updatePopoverOpener = null;
+  if (isKnownBlock(updateData)) {
+    // The title-bar button goes with the popover, so the focus cannot stay on it.
+    if (document.activeElement === $('#upd')) restoreFocus = true;
+    renderUpdate(updateData);
+  }
   if (restoreFocus && opener && opener.isConnected && !opener.hidden && !opener.disabled) {
     opener.focus();
+    focusTabIfLost();
   }
   retryNote = '';
   if (retryStep) {
@@ -181,7 +213,7 @@ function closeUpdatePopover(restoreFocus = false) {
 // The x of a failed or blocked update.
 async function dismissUpdateProblem() {
   const wasFailed = !!updateData?.failed;
-  hiddenBlockKey = wasFailed ? null : blockKey(updateData);
+  hiddenBlockKey = wasFailed || isKnownBlock(updateData) ? null : blockKey(updateData);
   closeUpdatePopover(true);
   if (wasFailed) {
     try {
@@ -192,14 +224,22 @@ async function dismissUpdateProblem() {
     renderUpdate(updateData);
   }
   // The pill that had the focus may be gone now.
-  if (document.activeElement === document.body || !document.activeElement?.offsetWidth) {
-    $('.seg [role="tab"][aria-selected="true"]')?.focus();
-  }
+  focusTabIfLost();
+}
+
+// Both download errors and refusals keep the offer. Work may have started since the last try.
+function retryInstallUpdate(expectedVersion) {
+  if (updateData?.state !== 'error' || expectedVersion !== updateData.available) return;
+  if (!interruptWarningText(updateData.interrupts)) return runInstallUpdate(expectedVersion);
+  retryStep = true;
+  renderUpdatePopover(updateData);
+  focusPopoverOnOpen(updateData);
 }
 
 // Looks for the update again, then shows the usual install step with its warning.
 async function retryFailedUpdate() {
   if (checkBusy) return;
+  const failedVersion = updateData?.failed?.to;
   retryNote = '';
   if (updateData?.state !== 'available') {
     const check = runCheckUpdate();
@@ -212,7 +252,10 @@ async function retryFailedUpdate() {
   else if (updateData.state === 'error') retryNote = updateData.message || "Couldn't check for updates.";
   else if (updateData.state === 'idle') retryNote = 'No update was found.';
   renderUpdate(updateData);
-  if (hadFocus && updatePopoverOpen) focusPopoverOnOpen(updateData);
+  if (!hadFocus || !updatePopoverOpen) return;
+  // Try again referred to the failed version. A different offer needs an explicit choice.
+  if (updateData.available !== failedVersion) $('#upop').focus();
+  else focusPopoverOnOpen(updateData);
 }
 
 function renderUpdatePill(u, disp, pctText) {
@@ -295,17 +338,16 @@ function updateProblemContent(u) {
   x.innerHTML = UPD_ICON.close;
   x.onclick = dismissUpdateProblem;
   head.append(node('h3', '', f ? 'Seam ' + f.to + ' was not installed' : blockedTitle(code)), x);
-  frag.append(head, node('p', 'sub', f ? failedText(u) : u.message || ''));
+  frag.append(head, node('p', 'sub', f ? failedText(u) : blockedText(u)));
   // Only an installer that ran can have updated another copy.
   if (f?.reason === 'notApplied' && ['loose', 'programFiles'].includes(f.exe)) {
     frag.append(node('p', 'sub', OTHER_COPY_TEXT));
   }
   if (f && retryNote) frag.append(node('p', 'msg', retryNote));
-  if (FINAL_BLOCKS.includes(code)) return frag;
 
   const acts = node('div', 'acts');
-  // Security software would stop a download by hand as well.
-  if (code !== 'antivirus') {
+  // Security software or a policy would stop a download by hand as well.
+  if (code !== 'antivirus' && !REFUSALS.has(code)) {
     const page = node('button', 'btn btn-secondary', 'Download page');
     page.id = 'upd-page';
     page.type = 'button';
@@ -313,11 +355,11 @@ function updateProblemContent(u) {
     acts.append(page);
   }
   const busy = f ? checkBusy || u.state === 'checking' : installBusy;
-  const go = node('button', 'btn btn-secondary' + (busy ? ' busy' : ''), 'Retry');
+  const go = node('button', 'btn btn-secondary' + (busy ? ' busy' : ''), 'Try again');
   go.id = 'upd-go';
   go.type = 'button';
   go.disabled = busy;
-  go.onclick = f ? retryFailedUpdate : runInstallUpdate;
+  go.onclick = f ? retryFailedUpdate : () => retryInstallUpdate(u.available);
   acts.append(go);
   frag.append(acts);
   return frag;
@@ -326,7 +368,7 @@ function updateProblemContent(u) {
 function renderUpdatePopover(u, force = false) {
   const pop = $('#upop');
   if (!pop || !updatePopoverOpen) return;
-  const disp = displayUpdateState(u);
+  const disp = retryStep && u.state === 'error' && u.available && !u.failed ? 'available' : displayUpdateState(u);
   if (!disp) {
     closeUpdatePopover(false);
     return;
@@ -343,7 +385,7 @@ function renderUpdatePopover(u, force = false) {
   const focusedId = focused && focused !== pop && pop.contains(focused) ? focused.id : '';
   const frag = document.createDocumentFragment();
 
-  if (disp === 'failed' || isBlocked(u)) {
+  if (disp === 'failed' || (disp === 'error' && isBlocked(u))) {
     frag.append(updateProblemContent(u));
   } else if (disp === 'error') {
     frag.append(node('h3', '', "Couldn't update"));
@@ -355,7 +397,7 @@ function renderUpdatePopover(u, force = false) {
     go.id = 'upd-go';
     go.type = 'button';
     go.disabled = installBusy;
-    go.onclick = runInstallUpdate;
+    go.onclick = () => retryInstallUpdate(u.available);
     acts.append(go);
     frag.append(acts);
   } else {
@@ -382,7 +424,7 @@ function renderUpdatePopover(u, force = false) {
         go.id = 'upd-go';
         go.type = 'button';
         go.disabled = installBusy;
-        go.onclick = runInstallUpdate;
+        go.onclick = () => runInstallUpdate(u.available);
         acts.append(go);
         frag.append(acts);
       }
@@ -406,7 +448,7 @@ function renderUpdatePopover(u, force = false) {
       go.id = 'upd-go';
       go.type = 'button';
       go.disabled = installBusy;
-      go.onclick = runInstallUpdate;
+      go.onclick = () => runInstallUpdate(u.available);
       acts.append(go);
       frag.append(acts);
     }
@@ -549,6 +591,10 @@ function renderVersionRow(u) {
 }
 
 function renderUpdate(u) {
+  const offerChanged = u?.available !== updateData?.available;
+  if (offerChanged || u?.state !== updateData?.state || u?.blocked !== updateData?.blocked) retryStep = false;
+  // The replacement action reuses the same id. Enter must not accept a different version.
+  if (offerChanged && updatePopoverOpen && document.activeElement === $('#upd-go')) $('#upop').focus();
   updateData = u || null;
   if (installBusy && u && u.state !== installBusyState) {
     installBusy = false;
@@ -598,15 +644,16 @@ async function runCheckUpdate() {
   }
 }
 
-async function runInstallUpdate() {
-  if (installBusy || !updateData) return;
+async function runInstallUpdate(expectedVersion) {
+  if (installBusy || !expectedVersion || expectedVersion !== updateData?.available) return;
   installBusy = true;
   installBusyState = updateData.state;
   renderUpdatePopover(updateData, true);
   try {
-    await invoke('install_update');
+    await invoke('install_update', {expectedVersion});
   } catch (_) {
-    // Rejection transitions state to 'error' via snapshot; no toast.
+    // A newer offer may have won the race. Refresh it without starting it.
+    if (updateData?.state === 'error') retryStep = false;
     installBusy = false;
     installBusyState = null;
     await refresh().catch(() => {});

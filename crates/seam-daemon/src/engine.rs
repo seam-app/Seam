@@ -41,6 +41,7 @@ use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime
 use tokio::sync::{broadcast, mpsc, Notify};
 
 use crate::audio::{AudioManager, AudioSnapshot};
+use crate::crossing_diagnostics::{Recorder, Step};
 use crate::clipboard::ClipboardManager;
 use crate::password_vault::{PasswordVault, PasswordVaultKind};
 use crate::config::{
@@ -65,17 +66,28 @@ mod focus_cue;
 mod feel;
 mod file_drag;
 mod jump_stay;
+// MockHandle::emit invokes the sink on its caller's thread. Sample the actual
+// choice under the hot lock, without taking a second snapshot in the race.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static JUMP_AT_KEY: std::cell::Cell<Option<(Option<usize>, &'static str)>> =
+        const { std::cell::Cell::new(None) };
+}
 mod motion_replay;
 mod motion_skip;
+mod return_fix;
 mod slow_channel;
 mod shortcuts;
 #[cfg(test)]
 mod weak_link_bench;
 #[cfg(test)] mod sender_cost_bench;
+#[cfg(test)] mod recorded_link_bench;
 #[cfg(test)]
 pub(crate) mod test_link;
 #[cfg(test)]
 mod focus_sim;
+#[cfg(test)]
+mod handoff_disconnect;
 use availability::InputStatus;
 use seam_platform::InputBlock;
 use seam_proto::InputAvailability;
@@ -460,6 +472,8 @@ impl NetIoRuntime {
 /// - Never held across `.await`, TCP writes, disk I/O, or platform `set_grab`/`Inject` calls.
 /// - Lock order: if both `EngineState` and `HotState` are locked, ALWAYS lock `EngineState` first.
 struct HotState {
+    return_fix: return_fix::ReturnFix,
+    crossings: Recorder,
     session: FocusSession,
     local_displays: Vec<DisplayInfo>,
     /// Layout filtered to `local_host` + currently online peers so the cursor never crosses onto
@@ -639,6 +653,7 @@ type ReceiverTracker = seam_core::ReceiverTracker<Stamp>;
 enum InjectJob {
     Heartbeat,
     ReleaseInputs,
+    ReleaseHeld,
     RestoreInputs,
     PeerConnected {
         peer_id: HostId,
@@ -646,6 +661,10 @@ enum InjectJob {
         sender: PeerHandle,
     },
     PeerConnectionLost {
+        peer_id: HostId,
+    },
+    /// We missed availability reports, but the transport can still carry releases.
+    PeerLeaseExpired {
         peer_id: HostId,
     },
     /// The peer's control stream stands still: let go of the keys it holds here that repeat.
@@ -955,6 +974,10 @@ fn set_capture_grab(shared: &SharedEngine, grab: bool) {
     if grab != desired { return; } // A newer focus transition already won.
     if !grab || (shared.capture_active.load(Ordering::Acquire) && capture.is_active()) {
         capture.set_grab(grab);
+        #[cfg(test)]
+        if !grab {
+            shared.test_releases.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -978,6 +1001,7 @@ fn resolve_focus_actions_traced(
         )
     });
     if prev_focus != next_focus || prev_grabbed != next_grabbed || has_focus_take {
+        hot.return_fix.cancel();
         log_focus_transition(
             reason,
             prev_focus,
@@ -989,10 +1013,14 @@ fn resolve_focus_actions_traced(
             detail,
         );
     }
-    resolve_focus_actions(hot, actions)
+    resolve_focus_actions_as(hot, actions, reason)
 }
 
 fn resolve_focus_actions(hot: &mut HotState, actions: Vec<FocusAction>) -> ResolvedEffects {
+    resolve_focus_actions_as(hot, actions, "recovery")
+}
+
+fn resolve_focus_actions_as(hot: &mut HotState, actions: Vec<FocusAction>, reason: &str) -> ResolvedEffects {
     let mut grab_before_send = None;
     let mut grab_after_send = None;
     let mut tcp_sends = Vec::new();
@@ -1034,6 +1062,15 @@ fn resolve_focus_actions(hot: &mut HotState, actions: Vec<FocusAction>) -> Resol
     }
 
     let now_active = hot.session.active_host();
+    let local = hot.session.local_host();
+    if !hot.shutting_down {
+        if now_active == local && hot.last_active_host != local && !matches!(reason, "grant" | "focus_msg") {
+            let conn = hot.peer_routes.get(&hot.last_active_host).map(|(_, peer)| peer.conn_id());
+            hot.crossings.arrive(reason, conn, hot.session.focus().epoch);
+        } else if now_active != local && hot.last_active_host == local {
+            hot.crossings.depart(reason);
+        }
+    }
     let active_host_changed = if now_active != hot.last_active_host {
         hot.last_active_host = now_active;
         Some(now_active)
@@ -1063,6 +1100,8 @@ struct SharedEngine {
     displays: Arc<dyn Displays>,
     inject: Arc<dyn Inject>,
     grab_effect: Mutex<()>,
+    #[cfg(test)]
+    test_releases: AtomicU64,
     /// Last value passed to `Inject::set_pointer_overlay_armed`. Lock order: before `hot`.
     pointer_overlay_armed: Mutex<bool>,
     capture: SharedCapture,
@@ -1084,6 +1123,7 @@ struct SharedEngine {
     /// network are called under it, never under `state`.
     access_change: Mutex<()>,
     inject_tx: flume::Sender<InjectJob>,
+    pending_release: Mutex<Option<flume::r#async::SendFut<'static, InjectJob>>>,
     inject_latency: Arc<Mutex<RingRecorder>>,
     persister: Arc<ConfigPersister>,
     events_tx: broadcast::Sender<EngineEvent>,
@@ -1118,6 +1158,24 @@ struct SharedEngine {
 }
 
 impl SharedEngine {
+    /// The capture hook must never wait for the injector, even when its queue is full.
+    fn release_remote_holds(&self) {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Waker};
+
+        // The first poll registers the send in flume's FIFO now, before a reconnect
+        // or a fresh press can pass it. The receiver takes the item itself. Keep
+        // the future alive until then, with at most one sender waiting for space.
+        let mut slot = self.pending_release.lock().expect("pending release");
+        let mut cx = Context::from_waker(Waker::noop());
+        if slot.as_mut().is_some_and(|send| Pin::new(send).poll(&mut cx).is_pending()) {
+            return;
+        }
+        let mut send = self.inject_tx.clone().into_send_async(InjectJob::ReleaseHeld);
+        *slot = Pin::new(&mut send).poll(&mut cx).is_pending().then_some(send);
+    }
+
     /// A peer announced what it really runs. Called on the inject thread: one small lock, and
     /// the saving is left to the link tick.
     fn note_peer_platform(&self, peer: HostId, platform: Platform) {
@@ -1169,7 +1227,13 @@ impl Engine {
             password_vault: PasswordVaultKind::Os,
             ..EngineStartOptions::default()
         };
-        Self::start_with_backend(config_dir, PlatformBackend::native(), start_opts)
+        let crossings = Recorder::start(config_dir.clone());
+        let fix = if cfg!(target_os = "macos") {
+            return_fix::ReturnFix::native()
+        } else {
+            return_fix::ReturnFix::default()
+        };
+        Self::start_inner(config_dir, PlatformBackend::native(), start_opts, crossings, fix)
     }
 
     /// Start the Seam engine with an injected [`PlatformBackend`] and [`EngineStartOptions`].
@@ -1177,6 +1241,16 @@ impl Engine {
         config_dir: PathBuf,
         backend: PlatformBackend,
         start_opts: EngineStartOptions,
+    ) -> Result<Self> {
+        Self::start_inner(config_dir, backend, start_opts, Recorder::default(), return_fix::ReturnFix::default())
+    }
+
+    fn start_inner(
+        config_dir: PathBuf,
+        backend: PlatformBackend,
+        start_opts: EngineStartOptions,
+        mut crossings: Recorder,
+        return_fix: return_fix::ReturnFix,
     ) -> Result<Self> {
         let runtime = RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
@@ -1384,8 +1458,10 @@ impl Engine {
         let password_vault =
             PasswordVault::new(start_opts.password_vault, persister.config_dir.clone());
 
+        let started_at = Instant::now();
+        crossings.clock_origin = Some(started_at);
         let shared = Arc::new(SharedEngine {
-            started_at: Instant::now(),
+            started_at,
             start_opts,
             identity,
             join_cancel: tokio::sync::Notify::new(),
@@ -1394,6 +1470,8 @@ impl Engine {
             inject,
             capture,
             grab_effect: Mutex::new(()),
+            #[cfg(test)]
+            test_releases: AtomicU64::new(0),
             pointer_overlay_armed: Mutex::new(false),
             permissions_fn: backend.permissions,
             request_permissions_fn: backend.request_permissions,
@@ -1423,6 +1501,8 @@ impl Engine {
                 manual_addrs: Vec::new(),
             }),
             hot: Mutex::new(HotState {
+                return_fix,
+                crossings,
                 session,
                 local_displays,
                 full_layout,
@@ -1440,6 +1520,7 @@ impl Engine {
             }),
             access_change: Mutex::new(()),
             inject_tx,
+            pending_release: Mutex::new(None),
             inject_latency,
             persister: Arc::clone(&persister),
             events_tx,
@@ -2865,6 +2946,8 @@ impl Engine {
             let prev_focus = hot.session.focus();
             let prev_grabbed = hot.session.is_grabbed();
             let actions = hot.session.force_local();
+            // Even when already local, a peer can be holding a key or dragging here.
+            self.shared.release_remote_holds();
             if actions.is_empty() {
                 None
             } else {
@@ -3029,6 +3112,8 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             hot.shutting_down = true;
+            hot.return_fix.cancel();
+            hot.crossings = Recorder::default();
             let prev_focus = hot.session.focus();
             let prev_grabbed = hot.session.is_grabbed();
             let actions = hot.session.leave_space();
@@ -3489,6 +3574,10 @@ fn make_capture_sink(
             let mut cue = None;
             let mut hotkey_fired = false;
             let (reason, suppress, actions) = match event {
+                CapturedEvent::ReturnJump => {
+                    hot.crossings.report(now_ms);
+                    return false;
+                }
                 CapturedEvent::Move { x, y, dx, dy } => {
                     let local_pos = if hot.session.local_pointer() {
                         find_display_at_host_point(&hot.local_displays, x, y)
@@ -3499,6 +3588,8 @@ fn make_capture_sink(
                         Some((d, lx, ly)) => (Some(d), lx, ly),
                         None => (None, 0.0, 0.0),
                     };
+                    let before = hot.session.last_local_cursor();
+                    let guarded = hot.session.entry_guard_armed();
                     let (sup, acts) = hot.session.on_local_move_at(
                         &hot.effective_layout,
                         did,
@@ -3509,6 +3600,14 @@ fn make_capture_sink(
                         now_ms,
                         |p| hot.peer_routes.contains_key(&p),
                     );
+                    if local_pos.is_some() {
+                        let exit = if hot.session.is_focus() { None } else { hot.session.last_exit() };
+                        let doubt = guarded.then(|| exit.map_or_else(|| hot.session.entry_report_doubted(), |e| e.doubted));
+                        hot.crossings.step(Step::Hand(now_ms, doubt), &hot.local_displays, before,
+                            hot.session.last_local_cursor(), (dx, dy), exit);
+                    } else {
+                        hot.crossings.report(now_ms);
+                    }
                     if local_pos.is_some() && hot.session.entry_report_doubted() {
                         shared.input_gauges.note_doubted();
                     }
@@ -3533,6 +3632,7 @@ fn make_capture_sink(
                     (r, sup, acts)
                 }
                 CapturedEvent::Button { button, down } => {
+                    hot.return_fix.cancel();
                     let (sup, acts) = hot.session.on_local_button_at(
                         button,
                         down,
@@ -3572,6 +3672,14 @@ fn make_capture_sink(
                         now_ms,
                         |p| hot.peer_routes.get(&p).map(|(os, _)| *os),
                     );
+                    // The chord also works while already local. A held Esc repeat does
+                    // not take focus again and must not release newly pressed inputs.
+                    if down && usage == seam_proto::keymap::hid::KEY_ESCAPE
+                        && hot.session.is_emergency_released()
+                        && acts.iter().any(|a| matches!(a, FocusAction::SetGrab(false)))
+                    {
+                        shared.release_remote_holds();
+                    }
                     if let Some(hotkey) = hot.session.take_fired_hotkey() {
                         let stayed = hot.session.staying_host().is_some_and(|(_, auto)| !auto);
                         let (more, refused) = hot.run_hotkey(hotkey);
@@ -3612,6 +3720,8 @@ fn make_capture_sink(
                     ("synthetic_forward", sup, acts)
                 }
                 CapturedEvent::EmergencyRelease => {
+                    hot.return_fix.cancel();
+                    shared.release_remote_holds();
                     ("emergency", false, hot.session.on_emergency_release())
                 }
                 CapturedEvent::CarryMove { dx, dy, drag, from } => {
@@ -3629,6 +3739,9 @@ fn make_capture_sink(
                                 epoch: hot.session.focus().epoch,
                             })
                             .is_ok();
+                    if taken && from.is_none() {
+                        hot.crossings.report(now_ms);
+                    }
                     ("carry", taken, Vec::new())
                 }
             };
@@ -4062,6 +4175,10 @@ fn run_inject_job(
         InjectJob::RestoreInputs => restore_inputs(shared),
         InjectJob::Heartbeat => availability::heartbeat(shared),
         InjectJob::ReleaseInputs => release_receiver_inputs(shared, receiver),
+        InjectJob::ReleaseHeld => {
+            release_relayed_inputs(shared, receiver);
+            inject_remote_releases(shared, None, &receiver.release_held_local(), true);
+        }
         InjectJob::Shutdown => {
             let releases = receiver.release_all_local();
             inject_remote_releases(shared, None, &releases, true);
@@ -4080,6 +4197,7 @@ fn run_inject_job(
             os,
             sender,
         } => {
+            receiver.set_relay_link(peer_id, Some(sender.conn_id()));
             if handoff_echo {
                 // Older computers ignore it; see `seam_core::handoff_echo_beacon`.
                 let _ = sender.send(Message::Motion(seam_core::handoff_echo_beacon()));
@@ -4100,6 +4218,7 @@ fn run_inject_job(
             hot.connect_route_in_order(peer_id, os, sender);
         }
         InjectJob::PeerConnectionLost { peer_id } => {
+            receiver.set_relay_link(peer_id, None);
             replay.forget_link(peer_id);
             let mut hot = shared.hot.lock().expect("hot lock");
             hot.session.forget_echo_peer(peer_id);
@@ -4109,6 +4228,9 @@ fn run_inject_job(
             file_drag::forget(shared, peer_id);
             let releases = receiver.on_peer_release_or_disconnect(peer_id);
             release_for_peer(shared, peer_id, releases, true);
+        }
+        InjectJob::PeerLeaseExpired { peer_id } => {
+            availability::release_expired(shared, receiver, peer_id);
         }
         InjectJob::PeerControlSilent { peer_id } => {
             let releases = receiver.on_peer_control_silent(peer_id);
@@ -4185,6 +4307,10 @@ fn carry_local(
         if actions.is_empty() {
             return;
         }
+        if !hot.session.is_focus() {
+            hot.crossings.step(Step::Repair, &hot.local_displays, hot.session.last_local_cursor(),
+                (at.display_id, at.x, at.y), (dx, dy), hot.session.last_exit());
+        }
         resolve_focus_actions_traced(hot, "crossing_local", prev_focus, prev_grabbed, "carried move", actions)
     };
     effects.execute_on_inject_thread(shared);
@@ -4219,10 +4345,14 @@ fn next_job_before(
     }
 }
 
-fn release_receiver_inputs(shared: &Arc<SharedEngine>, receiver: &mut ReceiverTracker) {
+fn release_relayed_inputs(shared: &Arc<SharedEngine>, receiver: &mut ReceiverTracker) {
     for (to, rel) in receiver.release_all_relayed() {
         relay_tcp(shared, to, rel.into_message(1));
     }
+}
+
+fn release_receiver_inputs(shared: &Arc<SharedEngine>, receiver: &mut ReceiverTracker) {
+    release_relayed_inputs(shared, receiver);
     inject_remote_releases(shared, None, &receiver.release_all_local(), true);
 }
 
@@ -4418,6 +4548,13 @@ fn apply_injected_motion_and_check_crossing(
             let prev_grabbed = hot.session.is_grabbed();
             let edge = blocked_to_edge(blocked_edge);
             let before = hot.session.last_local_cursor();
+            let source = if from == hot.session.local_host() {
+                Step::Echo
+            } else if at_grant || hot.session.accepts_handoff_motion(from, now_ms) {
+                Step::Grant
+            } else {
+                Step::Peer
+            };
             let mut actions = hot.session.on_injected_move_blocked_at(
                 from,
                 &hot.effective_layout,
@@ -4437,6 +4574,11 @@ fn apply_injected_motion_and_check_crossing(
                     // this move, and what the driver still sends for the old epoch.
                     receiver.begin_handoff(prev_focus.epoch, now_focus.epoch, now_ms);
                     let after = (outcome.display_id, outcome.x, outcome.y);
+                    let exit = hot.session.last_exit().map(|mut exit| {
+                        exit.button |= receiver.pointer_down();
+                        exit
+                    });
+                    hot.crossings.step(source, &hot.local_displays, before, after, (dx, dy), exit);
                     let (rest_dx, rest_dy) = seam_core::focus::injected_remainder(
                         &hot.local_displays, before, after, dx, dy, edge,
                     );
@@ -4485,7 +4627,7 @@ fn apply_injected_motion_and_check_crossing(
             }
         } else {
             hot.session
-                .set_last_local_cursor(outcome.display_id, outcome.x, outcome.y);
+                .set_injected_cursor(from, outcome.display_id, outcome.x, outcome.y);
             None
         }
     };
@@ -4606,15 +4748,19 @@ fn handle_inject_message(
                     None
                 } else {
                     hot.session.note_grant_sender(from, now_ms);
+                    let hot = &mut *hot;
+                    let conn = hot.peer_routes.get(&from).map(|(_, peer)| peer.conn_id());
+                    hot.crossings.grant(granted, (from, conn), prev_focus.host != to, &hot.local_displays, &hot.effective_layout,
+                        (asked_display, f64::from(x), f64::from(y)));
                     shared.focus_cue.entering(
-                        &hot,
+                        hot,
                         from,
                         (asked_display, f64::from(x), f64::from(y)),
                         (display_id, entry_x, entry_y),
                     );
                     hot.deferred_focus = None;
                     Some(resolve_focus_actions_traced(
-                        &mut hot,
+                        hot,
                         "grant",
                         prev_focus,
                         prev_grabbed,
@@ -4703,6 +4849,10 @@ fn handle_inject_message(
                         .session
                         .on_focus_message(incoming, |p| hot.peer_routes.contains_key(&p));
                     let focus_changed = hot.session.active_host() != hot.last_active_host;
+                    if focus_changed && hot.session.is_focus() && !hot.shutting_down {
+                        let conn = hot.peer_routes.get(&from).map(|(_, peer)| peer.conn_id());
+                        hot.crossings.arrive("focus_msg", conn, hot.session.focus().epoch);
+                    }
                     if hot.session.focus() != incoming {
                         // The peer believes something older: tell it soon.
                         hot.input.focus_in_doubt();
@@ -4793,8 +4943,12 @@ fn handle_inject_message(
             down,
             hops,
         } => {
-            let (is_focus, _focus_host, focus_epoch, accepts_remote) =
-                current_focus_context(shared, from);
+            let Some((is_focus, _, focus_epoch, accepts_remote)) =
+                input_context(shared, from, down.then_some(epoch))
+            else {
+                receiver.rejected_press(from, ReleaseEvent::MouseButtonUp { button }, hops);
+                return;
+            };
             if down {
                 if !accepts_remote {
                     return;
@@ -4810,8 +4964,11 @@ fn handle_inject_message(
             } else if accepts_remote {
                 maybe_catch_up_motion(shared, receiver, from, Motion { epoch, seq: motion_seq, cum_dx, cum_dy }, receipt);
             }
-            let (is_focus, focus_host, focus_epoch, _) = current_focus_context(shared, from);
-            match receiver.on_button(from, button, down, is_focus, focus_host, hops) {
+            let up = ReleaseEvent::MouseButtonUp { button };
+            let Some((is_focus, focus, sender)) =
+                prepare_input(shared, receiver, from, up, hops, down)
+            else { return };
+            match receiver.on_button(from, button, down, is_focus, focus.host, hops) {
                 ReceiverDirective::InjectLocal => {
                     if can_inject_local(shared) {
                         shared.input_activity.store(true, Ordering::Relaxed);
@@ -4826,11 +4983,12 @@ fn handle_inject_message(
                     }
                 }
                 ReceiverDirective::Relay { to, hops: next_hops } => {
-                    relay_tcp(
+                    relay_input(
                         shared,
                         to,
+                        sender,
                         Message::MouseButton {
-                            epoch: if down { focus_epoch } else { 0 },
+                            epoch: if down { focus.epoch } else { 0 },
                             motion_seq: 0,
                             cum_dx: 0.0,
                             cum_dy: 0.0,
@@ -4905,8 +5063,12 @@ fn handle_inject_message(
             down,
             hops,
         } => {
-            let (is_focus, _focus_host, focus_epoch, accepts_remote) =
-                current_focus_context(shared, from);
+            let Some((is_focus, _, focus_epoch, accepts_remote)) =
+                input_context(shared, from, down.then_some(epoch))
+            else {
+                receiver.rejected_press(from, ReleaseEvent::KeyUp { usage }, hops);
+                return;
+            };
             if down {
                 if !accepts_remote {
                     return;
@@ -4922,14 +5084,17 @@ fn handle_inject_message(
             } else if accepts_remote {
                 maybe_catch_up_motion(shared, receiver, from, Motion { epoch, seq: motion_seq, cum_dx, cum_dy }, receipt);
             }
-            let (is_focus, focus_host, focus_epoch, _) = current_focus_context(shared, from);
-            match receiver.on_key(from, usage, down, is_focus, focus_host, hops) {
+            let up = ReleaseEvent::KeyUp { usage };
+            let Some((is_focus, focus, sender)) =
+                prepare_input(shared, receiver, from, up, hops, down)
+            else { return };
+            match receiver.on_key(from, usage, down, is_focus, focus.host, hops) {
                 ReceiverDirective::InjectLocal => {
                     if can_inject_local(shared) {
                         shared.input_activity.store(true, Ordering::Relaxed);
                         // The user let go of the key here and now, as opposed to a release
                         // Seam made up because the cursor left (those carry no epoch).
-                        let by_hand = hops == 0 && epoch != 0 && epoch == focus_epoch && is_focus;
+                        let by_hand = hops == 0 && epoch != 0 && epoch == focus.epoch && is_focus;
                         if !(shared.shortcuts.in_use()
                             && shortcuts::key(shared, from, usage, down, hops, by_hand))
                         {
@@ -4942,11 +5107,12 @@ fn handle_inject_message(
                     }
                 }
                 ReceiverDirective::Relay { to, hops: next_hops } => {
-                    relay_tcp(
+                    relay_input(
                         shared,
                         to,
+                        sender,
                         Message::Key {
-                            epoch: if down { focus_epoch } else { 0 },
+                            epoch: if down { focus.epoch } else { 0 },
                             motion_seq: 0,
                             cum_dx: 0.0,
                             cum_dy: 0.0,
@@ -4967,8 +5133,11 @@ fn handle_inject_message(
             usage,
             hops,
         } => {
-            let (is_focus, _focus_host, focus_epoch, accepts_remote) =
-                current_focus_context(shared, from);
+            let Some((is_focus, _, focus_epoch, accepts_remote)) =
+                input_context(shared, from, Some(epoch))
+            else {
+                return;
+            };
             if !accepts_remote {
                 return;
             }
@@ -5057,13 +5226,68 @@ fn maybe_catch_up_motion(
 }
 
 fn current_focus_context(shared: &Arc<SharedEngine>, from: HostId) -> (bool, HostId, u64, bool) {
+    focus_context(&shared.hot.lock().expect("hot lock"), from)
+}
+
+/// Only a press from before an emergency has to leave a record of its pending release.
+fn input_context(shared: &SharedEngine, from: HostId, press_epoch: Option<u64>) -> Option<(bool, HostId, u64, bool)> {
     let hot = shared.hot.lock().expect("hot lock");
+    if press_epoch.is_some_and(|epoch| !hot.session.accepts_press_epoch(epoch)) {
+        return None;
+    }
+    Some(focus_context(&hot, from))
+}
+
+fn focus_context(hot: &HotState, from: HostId) -> (bool, HostId, u64, bool) {
     (
         hot.session.is_focus(),
         hot.session.active_host(),
         hot.session.focus().epoch,
         !hot.input.blocked() && hot.session.accepts_remote_input(from),
     )
+}
+
+fn prepare_input(
+    shared: &Arc<SharedEngine>,
+    receiver: &mut ReceiverTracker,
+    from: HostId,
+    up: ReleaseEvent,
+    hops: u8,
+    down: bool,
+) -> Option<(bool, FocusState, Option<PeerHandle>)> {
+    // Keep the exact route used to register a down. The control thread can
+    // replace it between this snapshot and the actual send.
+    let (here, focus, sender) = {
+        let hot = shared.hot.lock().expect("hot lock");
+        let focus = hot.session.focus();
+        let here = hot.session.local_host();
+        let sender = if here != focus.host && down {
+            hot.peer_routes.get(&focus.host).map(|(_, s)| s.clone())
+        } else {
+            None
+        };
+        (here, focus, sender)
+    };
+    if down {
+        if here != focus.host && !sender.as_ref().is_some_and(|s| receiver.use_relay_link(focus.host, s.conn_id())) {
+            receiver.rejected_press(from, up, hops);
+            return None;
+        }
+        match receiver.prepare_press(from, up, hops, here == focus.host, focus.host)? {
+            ReceiverDirective::InjectLocal => inject_remote_releases(shared, Some(from), &[up], false),
+            ReceiverDirective::Relay { to, hops } => relay_tcp(shared, to, up.into_message(hops)),
+            ReceiverDirective::Ignore => {}
+        }
+    }
+    Some((here == focus.host, focus, sender))
+}
+
+fn relay_input(shared: &Arc<SharedEngine>, to: HostId, sender: Option<PeerHandle>, message: Message) {
+    if let Some(sender) = sender {
+        let _ = sender.send(message);
+    } else {
+        relay_tcp(shared, to, message);
+    }
 }
 
 fn relay_tcp(shared: &Arc<SharedEngine>, to: HostId, msg: Message) {
@@ -6361,6 +6585,184 @@ pub fn snapshot_from_config(config_dir: &Path) -> Result<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossing_record_return_jump_never_changes_focus_or_injection() {
+        fn play(mode: u8) -> (Vec<FocusState>, Vec<crate::mock::InjectedEvent>, u64) {
+            let local = HostId::from_u128(1);
+            let peer = HostId::from_u128(2);
+            let display = DisplayInfo {
+                id: 1, name: String::new(), local_x: 0, local_y: 0,
+                width: 1440, height: 900, scale: 1.0, primary: true,
+            };
+            let (cursor, backend) = crate::mock::MockPlatform::with_os(Os::MacOs, vec![display]);
+            let dir = std::env::temp_dir().join(format!("seam-observe-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let opts = EngineStartOptions {
+                enable_mdns: false, host_id: Some(local),
+                stepped: Some(Arc::new(AtomicU64::new(10_000))), ..Default::default()
+            };
+            let engine = Engine::start_with_backend(dir.clone(), backend, opts).unwrap();
+            engine.return_fix_parts(0);
+            let shared = &engine.shared;
+            let (sender, _far) = PeerHandle::unconnected(peer, 1, Os::Windows);
+            let mut decisions = Vec::new();
+            {
+                let mut hot = shared.hot.lock().unwrap();
+                hot.crossings = crate::crossing_diagnostics::Recorder::for_test(mode);
+                let _ = hot.session.enter_space_as_creator();
+                hot.peer_routes.insert(peer, (Os::Windows, sender));
+                hot.effective_layout = Layout::new(1, local, vec![
+                    seam_proto::Placement { host: local, display_id: 1, gx: 0, gy: 0, w: 1440, h: 900 },
+                    seam_proto::Placement { host: peer, display_id: 2, gx: 1440, gy: 0, w: 1440, h: 900 },
+                ]);
+            }
+            let movement = |x, dx| cursor.emit(CapturedEvent::Move { x, y: 450.0, dx, dy: 0.0 });
+            assert!(!movement(1435.0, 4.0));
+            assert!(movement(1439.0, 6.0));
+            let effects = {
+                let mut hot = shared.hot.lock().unwrap();
+                let before = hot.session.focus();
+                assert_eq!(before.host, peer);
+                decisions.push(before);
+                let focus = FocusState::new(local, before.epoch + 1);
+                let actions = hot.session.on_focus_grant_at(focus, 1, 1439.0, 450.0, 10_000);
+                hot.session.note_grant_sender(peer, 10_000);
+                let hot = &mut *hot;
+                hot.crossings.grant(focus, (peer, Some(1)), true, &hot.local_displays, &hot.effective_layout,
+                    (1, 1439.0, 450.0));
+                hot.crossings.test_start_ms(10_000);
+                decisions.push(hot.session.focus());
+                resolve_focus_actions_traced(hot, "grant", before, true, "test", actions)
+            };
+            let filter = std::sync::Mutex::new(seam_platform::warp::ParkWarpFilter::new());
+            filter.lock().unwrap().note_warp(Some((30., 90.)), (50., 90.), 0);
+            if mode != 0 {
+                seam_platform::warp::crossing::note_release(&filter);
+            }
+            assert_eq!(filter.lock().unwrap().pending_jump(), Some((20., 0.)));
+            assert!(effects.execute_on_inject_thread(shared));
+            assert!(!cursor.emit(CapturedEvent::ReturnJump));
+            let fields = shared.hot.lock().unwrap().crossings.test_fields();
+            if mode != 0 {
+                let (row, reports) = fields.unwrap();
+                assert_eq!((reports, row[25], row[26]), (1, 1, 0));
+                let hot = shared.hot.lock().unwrap();
+                assert_eq!(hot.session.last_local_cursor(), (1, 1439., 450.));
+                assert!(hot.session.entry_guard_armed());
+            }
+            for down in [true, false] {
+                cursor.emit(CapturedEvent::Key { usage: 4, down });
+                assert_eq!(shared.hot.lock().unwrap().crossings.test_fields(), fields);
+            }
+            let mut receiver = ReceiverTracker::default();
+            apply_injected_motion_and_check_crossing(shared, &mut receiver, peer, -9.0, 0.0, true, (None, None));
+            assert!(movement(1439.0, 1.0));
+            {
+                let hot = shared.hot.lock().unwrap();
+                decisions.push(hot.session.focus());
+                assert_eq!(decisions[2].host, peer);
+                hot.crossings.check_test_result(mode);
+            }
+            let result = (decisions, cursor.injected(), cursor.grab_true_calls());
+            assert!(result.1.iter().any(|ev| matches!(ev, crate::mock::InjectedEvent::MoveAbs { .. })));
+            assert!(result.1.iter().any(|ev| matches!(ev, crate::mock::InjectedEvent::MoveRel { .. })));
+            engine.shutdown();
+            std::fs::remove_dir_all(dir).unwrap();
+            result
+        }
+        let off = play(0);
+        assert_eq!(play(1), off);
+        assert_eq!(play(2), off);
+    }
+
+    #[test]
+    fn crossing_record_never_changes_focus_or_injection() {
+        #[derive(Debug, PartialEq)]
+        struct Run {
+            states: Vec<(FocusState, bool, bool, bool)>,
+            injected: Vec<crate::mock::InjectedEvent>,
+            grabs: u64,
+            releases: u64,
+        }
+        fn play(mode: u8) -> Run {
+            let local = HostId::from_u128(1);
+            let peer = HostId::from_u128(2);
+            let display = DisplayInfo {
+                id: 1, name: String::new(), local_x: 0, local_y: 0,
+                width: 1440, height: 900, scale: 1.0, primary: true,
+            };
+            let (cursor, backend) = crate::mock::MockPlatform::with_os(Os::MacOs, vec![display]);
+            let dir = std::env::temp_dir().join(format!("seam-observe-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let opts = EngineStartOptions {
+                enable_mdns: false, host_id: Some(local),
+                stepped: Some(Arc::new(AtomicU64::new(10_000))), ..Default::default()
+            };
+            let engine = Engine::start_with_backend(dir.clone(), backend, opts).unwrap();
+            let shared = &engine.shared;
+            let (sender, _far) = PeerHandle::unconnected(peer, 1, Os::Windows);
+            let mut states = Vec::new();
+            let snapshot = || {
+                let hot = shared.hot.lock().unwrap();
+                (hot.session.focus(), hot.session.entry_guard_armed(),
+                    hot.session.entry_report_doubted(), cursor.is_grabbed())
+            };
+            {
+                let mut hot = shared.hot.lock().unwrap();
+                hot.crossings = crate::crossing_diagnostics::Recorder::for_test(mode);
+                let _ = hot.session.enter_space_as_creator();
+                hot.peer_routes.insert(peer, (Os::Windows, sender));
+                hot.effective_layout = Layout::new(1, local, vec![
+                    seam_proto::Placement { host: local, display_id: 1, gx: 0, gy: 0, w: 1440, h: 900 },
+                    seam_proto::Placement { host: peer, display_id: 2, gx: 1440, gy: 0, w: 1440, h: 900 },
+                ]);
+            }
+            let movement = |x, dx| cursor.emit(CapturedEvent::Move { x, y: 450.0, dx, dy: 0.0 });
+            assert!(!movement(1435.0, 4.0));
+            assert!(movement(1439.0, 6.0));
+            let mut receiver = ReceiverTracker::default();
+            states.push(snapshot());
+            assert_eq!(states[0].0.host, peer);
+            assert!(states[0].3);
+            let releases = shared.test_releases.load(Ordering::Relaxed);
+            handle_inject_message(shared, &mut receiver, peer, Message::FocusGrant {
+                driver: local, epoch: states[0].0.epoch + 1, to: local, display_id: 1, x: 1439., y: 450.,
+            }, None);
+            states.push(snapshot());
+            assert_eq!(states[1].0.host, local);
+            assert!(states[1].1 && !states[1].3);
+            assert_eq!(shared.test_releases.load(Ordering::Relaxed), releases + 1);
+            let fields = shared.hot.lock().unwrap().crossings.test_fields();
+            for down in [true, false] {
+                cursor.emit(CapturedEvent::Key { usage: 4, down });
+                assert_eq!(shared.hot.lock().unwrap().crossings.test_fields(), fields);
+            }
+            apply_injected_motion_and_check_crossing(shared, &mut receiver, peer, -9.0, 0.0, true, (None, None));
+            states.push(snapshot());
+            assert!(movement(1439.0, 1.0));
+            states.push(snapshot());
+            assert_eq!(states[3].0.host, peer);
+            assert!(states[3].3);
+            shared.hot.lock().unwrap().crossings.check_test_result(mode);
+            assert!(!cursor.emit(CapturedEvent::EmergencyRelease));
+            states.push(snapshot());
+            assert_eq!(states[4].0.host, local);
+            assert!(!states[4].3);
+            assert!(shared.hot.lock().unwrap().session.is_emergency_released());
+            let result = Run { states, injected: cursor.injected(), grabs: cursor.grab_true_calls(),
+                releases: shared.test_releases.load(Ordering::Relaxed) - releases };
+            assert_eq!(result.releases, 2);
+            assert!(result.injected.iter().any(|ev| matches!(ev, crate::mock::InjectedEvent::MoveAbs { .. })));
+            assert!(result.injected.iter().any(|ev| matches!(ev, crate::mock::InjectedEvent::MoveRel { .. })));
+            engine.shutdown();
+            std::fs::remove_dir_all(dir).unwrap();
+            result
+        }
+        let off = play(0);
+        assert_eq!(play(1), off);
+        assert_eq!(play(2), off);
+    }
 
     #[test]
     fn display_change_during_recross_cannot_replace_the_entry_with_the_primary_centre() {

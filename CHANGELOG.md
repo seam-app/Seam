@@ -10,6 +10,25 @@ notice in the app show, so it must be readable in fifteen seconds:
 - No Markdown beyond the bullets (no bold, code or links): the app shows this text as it is.
 - Everything else, with every number and caveat, goes under `### Details` in the same section.
 
+## 0.8.6-beta.7 (unreleased, protocol 8)
+- Fixed: Emergency return now releases remote keys and mouse buttons even when the cursor is already home.
+- Better: Seam remembers when Windows policy blocks an update and lets you try again in Settings.
+- Fixed: Retrying a failed download now warns you before interrupting active sharing.
+- New: Save logs can help explain why the cursor went straight back after crossing to Windows or a Mac.
+
+Works with 0.8.0 and newer. You can update one computer at a time. Only updated computers record the new details.
+
+### Details
+For a return and the first departure within a second, Seam records the local screen number, edge,
+rough position along it, rounded movement and whether a mouse button was held. No button identities,
+keys or typed text. On Mac, Seam counts large movements among the first five reports
+before and the first five after an identifiable entry callback. The records stay on this computer. Save logs includes a filtered copy.
+
+A retry applies only to the version shown. Changing the offer clears focus from the
+install confirmation. Seam cannot override Windows policy. These changes take effect
+after installing this build. The experimental Mac placement correction remains off.
+This beta does not claim to resolve the reported jump or long Wi-Fi stalls.
+
 ## 0.8.6-beta.6 (2026-12-26, protocol 8)
 - New: Seam says so when a computer has been on the slower connection for more than a few seconds, and in which direction.
 - New: Seam records more numbers about the connection, such as long gaps and how long received movement waited on this computer.

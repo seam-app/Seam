@@ -277,6 +277,18 @@ struct PendingWarp {
     park: (f64, f64),
 }
 
+pub mod crossing;
+mod return_jump;
+pub use return_jump::ReturnJump;
+#[cfg(target_os = "macos")]
+pub(crate) use return_jump::native;
+
+/// Cancel any unresolved displacement when this Mac's input ownership changes.
+pub fn cancel_return_jump() {
+    #[cfg(target_os = "macos")]
+    native::cancel();
+}
+
 /// Tracks park warps and takes their displacement out of the pointer event that carries it.
 #[derive(Debug, Default)]
 pub struct ParkWarpFilter {

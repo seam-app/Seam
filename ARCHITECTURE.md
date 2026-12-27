@@ -134,6 +134,13 @@ hands the result to `FocusSession::on_local_move_at`, so the border check sees t
 Every such release also gets one row in `cursor-return.tsv` in the config directory (`standstill::ReturnWatch` in the tap,
 `Capture::take_cursor_return_rows`, `seam-daemon/src/cursor_return_diagnostics.rs`; flushed by the safety loop and at shutdown):
 how many reports came, how many left the cursor standing and for how long, and what the repair did. Numbers and fixed words only.
+On Windows and macOS a separate `cursor-crossing.tsv` observes a focus return and its first departure
+within one second. It records the local display ordinal, edge, approximate position, rounded departure
+movement, any button held and closed reason codes. No keys or button identities. The Mac tap counts
+physical moves up to an attributable own entry in one atomic word. A busy park filter leaves its
+release observation unknown. No decision uses these observations. Under the hot lock one producer
+admits at most 60 rows per rolling minute to a 64-row ring. Only the detached `seam-crossing-log`
+thread touches the files (256 KiB each, one rotation). Save logs validates the full schema.
 `input-gauges.tsv` beside it has one row per active second, including an open capture gap (`seam-daemon/src/input_gauges.rs`, its own thread): on a Mac what the tap saw while grabbed
 (`warp::TapGauges`, relaxed atomics only), on every computer the travel applied in one step at a grant or a return.
 On Windows and macOS, `warp::CaptureGaps` also samples uncapped grabbed report gaps. A release closes the interval. A quiet hand can produce a long gap.
@@ -419,7 +426,7 @@ hotkeys live in `options.hotkeys` of `config.json` and are local. UI: `ui/hotkey
 ## App and UI
 **Updates (0.8).** `app/src-tauri/src/updater.rs` wraps `tauri-plugin-updater`: it checks the update manifest (`latest-v2.json`) in the latest GitHub release of the public repository at start and about every
 six hours, installs only a strictly newer, signed version from allowlisted GitHub hosts, and stops the engine through the normal shutdown path before restarting.
-State reaches the UI as `snapshot.update`; commands are `check_update`, `install_update` and `set_update_channel`; `ui/update.js` renders it. Releases are built by
+State reaches the UI as `snapshot.update`; commands are `check_update`, `install_update` (requires `expectedVersion` matching the displayed offer) and `set_update_channel`; `ui/update.js` renders it. Releases are built by
 `.github/workflows/release.yml` on a `v*` tag.
 
 **Save logs (0.8.6).** `app/src-tauri/src/diagnostics.rs`, used by `ui/diagnostics.js`. `save_diagnostics` (no arguments) copies the numeric logs named in one constant list into one file
@@ -438,9 +445,11 @@ stopped, Seam starts its own program again without `--background` and exits (`re
 `app/src-tauri/src/update_attempt.rs`. The next start reads and deletes the marker (`consume_restart_marker`). Contract with the UI:
 - `snapshot.update.blocked`: `null`, or a code, only together with `state` = `"error"` and `available` set. Windows refused the
   installer **before** Seam closed: Seam is running and unchanged, input sharing included. Codes: `smartAppControl` (Windows Smart
-  App Control, because the installer has no publisher signature; there is no way past it and none may be suggested), `appControl`
+  App Control; Seam cannot determine the exact cause or override it), `appControl`
   (another application-control policy), `antivirus`, `policy`, `accessDenied`, `other`. `message` holds a plain English sentence
-  for the same code. Trying again repeats the refusal until the installer is signed; `open_update_download_page` is the other way out.
+  for the same code. The retry button requests another install after checking for active sharing.
+  The page hides manual downloads for policy, application control and antivirus blocks.
+  `blockedKnown` distinguishes a remembered refusal from a fresh one. Missing means false.
 - `snapshot.update.failed`: `null`, or `{to, reason, code, exe, downloadUrl}`. Set at the one start after an update for which Seam
   closed and which is not the running version; it stays until `dismiss_update_failure` or a new download (`install_update`). A
   check does not clear it.
@@ -454,14 +463,13 @@ stopped, Seam starts its own program again without `--background` and exits (`re
   - `exe`, where the running copy sits: `default`, `custom`, `programFiles`, `temp`, `loose` on Windows; `applications`,
     `appImage`, `other` elsewhere. `loose` and `programFiles` mean the installer updates another copy than this one.
   - `downloadUrl`: the release page of `to`, always under `https://github.com/seam-app/Seam/releases`.
-- Ways out: try again (`check_update`, then `install_update` once `state` is `available`); `open_update_download_page` (opens the
-  page in the browser and returns its address; the mock app only returns it); `dismiss_update_failure`.
-- Shown by `ui/update.js`: one toast per problem, only while the window is visible and the update popover is closed; the title-bar pill
-  and the Version row in Settings ("Details") keep saying it. For `blocked` the popover shows `message`; for `failed` the texts are in
-  `failedText`. `smartAppControl`, `appControl` and `policy` get no Retry and no download page, `antivirus` gets Retry only.
-  Dismissing `failed` calls `dismiss_update_failure`; dismissing `blocked` hides the pill until the window reloads or the popover is
-  opened again, and Settings still says it. Retry after `failed` checks again, then shows the usual install step.
-- Mock: `SEAM_MOCK_UPDATE_STATE=blocked`, `blocked-policy`, `failed` or `launch-failed`.
+- After a failed handoff, retry checks again and shows the install step.
+  After a refusal, Try again requests the displayed offer and warns about active
+  sharing. Policy, application control and antivirus blocks have no download link.
+  Other errors can offer `open_update_download_page`. Dismissing a failure calls
+  `dismiss_update_failure`. A remembered refusal remains in Settings under Details
+  without repeating the fresh notification.
+- Mock: `SEAM_MOCK_UPDATE_STATE=blocked`, `blocked-policy`, `blocked-known`, `failed` or `launch-failed`.
 
 Every step is a row of `update-log.tsv` in the config folder (`unix_ms event from to running exe elevated detail`; events `start`,
 `blocked`, `launch-failed`, `install-failed`, `applied`, `not-applied`; `detail` is `os-error-N` or a fixed word;
@@ -606,3 +614,24 @@ in a Fedora container with dnf.
 The connection fault matrix (`seam-daemon/src/tests/connection_matrix.rs` over the relay in `tests/fault_link.rs`, Windows only) runs
 two or three engines with the product's timing through 41 scripted network faults with a scripted user, and checks reconnection, every
 key and button, the cursor, the focus and what is left behind.
+
+## Local beta.7 candidate - Windows update refusals
+
+The updater remembers the refused version and policy code locally. A repeated
+offer of that version can expose blockedKnown to the page after a visible
+refusal. Background checks continue so a newer offer can supersede the refusal.
+The retry action checks for active sharing before installation. A failed settings
+write can lose the reminder across restarts. The refusal cannot change Windows
+policy or help an older installed build start an installer that Windows blocks.
+
+## Beta.7 input recovery
+
+Emergency return schedules release of held remote keys and buttons even when
+focus is already local. A full injection queue registers a pending send in
+FIFO order without blocking the capture hook. ReceiverTracker keeps the local
+and forwarded holds separate from cumulative motion. Direct and relayed paths
+can have different destinations. A relay sends each release without waiting for another
+path, which could itself be waiting. Overlapping sources forwarded to a single
+destination can still cause duplicate presses or an early release. Losing a destination retires its routes. Only a tracked
+release can complete at the relay limit. No protocol field changed. A late
+release after a fresh press on the same path has no separate press identifier.

@@ -413,6 +413,19 @@ impl MacInject {
         CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaY, 0);
         CGEvent::set_flags(Some(&ev), flags);
         let before = (!allow_fallback || crate::trace_focus_enabled()).then(query_os_cursor_global).flatten();
+        if !allow_fallback && ev_type == CGEventType::MouseMoved {
+            crate::warp::native::mode().post((gx, gy), || {
+                let measured = before.filter(|&p| {
+                    x.is_finite() && y.is_finite()
+                        && super::logic::on_display(p, &st.displays)
+                        && super::logic::on_display((gx, gy), &st.displays)
+                });
+                (measured, ffi::capture_clock_ms())
+            });
+        } else {
+            crate::warp::native::cancel();
+        }
+        crate::warp::crossing::PLACEMENT.posting(!allow_fallback);
         stamp_and_post(&ev);
         st.placed_at = Some(Instant::now());
         st.placed_from_to = before.filter(|_| !allow_fallback).map(|before| (before, (gx, gy)));
@@ -687,6 +700,7 @@ impl MacInject {
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaX, delta_x);
             CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaY, delta_y);
             CGEvent::set_flags(Some(&ev), flags);
+            crate::warp::crossing::PLACEMENT.posting(false);
             stamp_and_post(&ev);
         }
 

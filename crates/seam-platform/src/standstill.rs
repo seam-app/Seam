@@ -54,7 +54,7 @@ const UNCLEAR_REPORTS: u32 = 3;
 /// place from before the last moves of our own, which pass the tap before they take effect.
 const KNOWN_PLACES: usize = 4;
 
-fn same_place(a: (f64, f64), b: (f64, f64)) -> bool {
+pub(crate) fn same_place(a: (f64, f64), b: (f64, f64)) -> bool {
     (a.0 - b.0).abs() <= SAME_PLACE && (a.1 - b.1).abs() <= SAME_PLACE
 }
 

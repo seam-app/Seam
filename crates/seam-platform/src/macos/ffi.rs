@@ -478,7 +478,7 @@ pub fn install_grab_restore_guards() {
 
 /// Dissociate mouse motion from cursor position and park the cursor at `park_pt` without
 /// transiently re-associating (`true`) while grabbed.
-fn park_and_dissociate(park_pt: Option<(f64, f64)>) {
+fn park_and_dissociate(park_pt: Option<(f64, f64)>, repeat: bool) {
     let assoc_err = CGAssociateMouseAndMouseCursorPosition(false);
     if assoc_err != CGError::Success {
         tracing::warn!(
@@ -489,6 +489,7 @@ fn park_and_dissociate(park_pt: Option<(f64, f64)>) {
     if let Some((px, py)) = park_pt {
         let before = cursor_location();
         let warp_ms = monotonic_ms();
+        let attempted = crate::uptime_ms();
         // The next pointer event will carry this displacement on top of the hand's motion.
         PARK_WARP
             .lock()
@@ -526,13 +527,14 @@ fn park_and_dissociate(park_pt: Option<(f64, f64)>) {
         PARK_X_BITS.store(actual_x.to_bits(), Ordering::Relaxed);
         PARK_Y_BITS.store(actual_y.to_bits(), Ordering::Relaxed);
         PARK_VALID.store(true, Ordering::Release);
+        crate::warp::crossing::parked((actual_x, actual_y), repeat, attempted);
     }
 }
 
 /// Initial parking is not a re-park. Count only calls that actually attempt a warp.
 fn repark(park_pt: Option<(f64, f64)>, drift: bool) {
     let start = Instant::now();
-    park_and_dissociate(park_pt);
+    park_and_dissociate(park_pt, true);
     if park_pt.is_some() {
         crate::warp::TAP.repark(drift, start.elapsed().as_micros() as u64);
     }
@@ -669,8 +671,10 @@ pub fn set_grab_os(grab: bool, park_pt: Option<(f64, f64)>) -> bool {
             .is_ok()
         {
             enable_background_cursor_control();
+            crate::warp::crossing::PLACEMENT.begin_grab();
+            crate::warp::native::cancel();
             PARK_WARP.lock().unwrap_or_else(|e| e.into_inner()).begin_grab();
-            park_and_dissociate(park_pt);
+            park_and_dissociate(park_pt, false);
             let hide_err = CGDisplayHideCursor(CGMainDisplayID());
             if hide_err != CGError::Success {
                 tracing::warn!(?hide_err, "CGDisplayHideCursor failed");
@@ -687,6 +691,10 @@ pub fn set_grab_os(grab: bool, park_pt: Option<(f64, f64)>) -> bool {
     } else {
         // An idempotent ungrab is not a return. Keep panic and exit paths untouched.
         if is_grab_active() {
+            crate::warp::crossing::note_release(&PARK_WARP);
+            crate::warp::native::mode().release(|| {
+                PARK_WARP.try_lock().ok().and_then(|filter| filter.pending_jump())
+            });
             set_local_events_suppression(CursorAction::Release);
         }
         force_ungrab_os()

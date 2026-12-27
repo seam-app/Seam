@@ -44,9 +44,24 @@ impl Pair {
 
     /// The key that jumps to the keyboard's own computer.
     fn home_key(&self) -> u16 {
-        let snapshot = self.keyboard.snapshot();
-        let at = snapshot.jump_order.iter().position(|id| *id == snapshot.local.id).expect("numbered");
-        hid::KEY_1 + at as u16
+        crate::engine::JUMP_AT_KEY.set(None);
+        // Focus can settle before the join has distributed the two displays.
+        // Take the number from the very snapshot that both computers agree on.
+        let mut slot = None;
+        assert!(wait_until(WAIT, || {
+            let k = self.keyboard.snapshot();
+            let c = self.controlled.snapshot();
+            if k.jump_order.len() != 2
+                || k.jump_order != c.jump_order
+                || k.jump_order != seam_core::hotkeys::jump_order(&k.layout)
+                || k.jump_order != seam_core::hotkeys::jump_order(&c.layout)
+            {
+                return false;
+            }
+            slot = k.jump_order.iter().position(|id| *id == k.local.id);
+            slot.is_some()
+        }), "the two computers did not agree on jump numbers");
+        hid::KEY_1 + slot.expect("numbered") as u16
     }
 
     /// Press the modifiers in `mods` that are not down yet, then `key`, and let go of all.
@@ -96,11 +111,18 @@ impl Pair {
     /// The keyboard's own computer has the cursor, was asked to press nothing, and types for
     /// itself again.
     #[track_caller]
-    fn arrived_home_clean(&self, what: &str) {
+    fn arrived_home_clean(&self, what: &str, selected: u16) {
         let id = self.keyboard_id();
+        let old_slot = usize::from(selected - hid::KEY_1);
+        let (slot, target) = crate::engine::JUMP_AT_KEY.take().expect("no jump choice observed on the emitting thread");
+        let mut active_home = false;
         assert!(
-            wait_until(WAIT, || self.keyboard.snapshot().active_host == id && !self.source.is_grabbed()),
-            "{what}: the cursor is not home"
+            wait_until(WAIT, || {
+                active_home = self.keyboard.snapshot().active_host == id;
+                active_home && !self.source.is_grabbed()
+            }),
+            "{what}: the cursor is not home, active_home={active_home}, grabbed={}, home slot at selection={old_slot}, at key-down={slot:?}, target={target}",
+            self.source.is_grabbed()
         );
         assert!(keys_of(&self.source.injected()).is_empty(), "{what}: keys pressed at home: {:?}", self.source.injected());
         assert!(!self.source.emit(CapturedEvent::Key { usage: hid::KEY_A, down: true }), "{what}: typing at home is taken");
@@ -112,8 +134,9 @@ impl Pair {
 fn a_jump_key_reaches_no_translator_and_leaves_nothing_down() {
     every_pair("hk-jump", |p, controlled, translate| {
         let what = format!("{controlled:?} controlled, translation {translate}");
-        assert!(p.hotkey(&HOTKEY_MODS, p.home_key()), "{what}: the jump key was not taken");
-        p.arrived_home_clean(&what);
+        let selected = p.home_key();
+        assert!(p.hotkey(&HOTKEY_MODS, selected), "{what}: the jump key was not taken");
+        p.arrived_home_clean(&what, selected);
         let keys = p.nothing_left_behind(controlled, &what);
         // The modifiers did arrive, as modifiers do, and each came up once.
         assert!(!keys.is_empty(), "{what}");
@@ -128,6 +151,7 @@ fn a_jump_key_reaches_no_translator_and_leaves_nothing_down() {
 fn a_jump_while_a_translated_chord_is_held_leaves_nothing_down_anywhere() {
     every_pair("hk-held", |p, controlled, translate| {
         let what = format!("{controlled:?} controlled, translation {translate}");
+        let selected = p.home_key();
         // A chord whose modifier stays down afterwards. From a PC keyboard: Alt+Tab, the app
         // switcher, which a Mac holds open with Command. From a Mac keyboard: Option+Left, a
         // word to the left, which Windows gets as Ctrl+Left.
@@ -135,8 +159,8 @@ fn a_jump_while_a_translated_chord_is_held_leaves_nothing_down_anywhere() {
         p.stroke(&[if controlled == Os::MacOs { hid::KEY_TAB } else { hid::KEY_LEFT_ARROW }]);
         assert!(p.sink.wait_for_injected(WAIT, |events| keys_of(events).len() >= 3), "{what}: the chord arrived");
         // Alt is still down: add the rest of the jump key.
-        assert!(p.hotkey(&[LCTRL, LSHIFT], p.home_key()), "{what}: the jump key was not taken");
-        p.arrived_home_clean(&what);
+        assert!(p.hotkey(&[LCTRL, LSHIFT], selected), "{what}: the jump key was not taken");
+        p.arrived_home_clean(&what, selected);
         let events = p.settled();
         let keys = keys_of(&events);
         assert!(held_after(&events).is_empty(), "{what}: keys left down: {keys:02X?}");

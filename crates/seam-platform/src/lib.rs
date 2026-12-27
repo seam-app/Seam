@@ -149,6 +149,9 @@ pub enum CapturedEvent {
     /// - `(dx, dy)`: relative movement delta in logical units, already accelerated by the
     ///   source OS. While grabbed, `(dx, dy)` continues to report raw/unclamped movement deltas.
     Move { x: f64, y: f64, dx: f64, dy: f64 },
+    /// A physical report consisting entirely of our own placement displacement.
+    /// Count it without using its position as a new cursor or crossing baseline.
+    ReturnJump,
     /// Mouse button press (`down = true`) or release (`down = false`).
     Button { button: Button, down: bool },
     /// Scroll wheel or trackpad scroll event.

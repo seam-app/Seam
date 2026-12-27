@@ -193,6 +193,9 @@ pub struct UpdateSnapshot {
     /// still running and unchanged when this is set.
     #[serde(default)]
     pub blocked: Option<BlockCode>,
+    /// This version was refused before and the window has already shown that refusal.
+    #[serde(default)]
+    pub blocked_known: bool,
 }
 
 /// What `begin_download` answers on a copy that does not install updates itself.
@@ -443,7 +446,39 @@ pub fn compute_interrupts(base_snapshot: &Value) -> UpdateInterrupts {
     }
 }
 
-/// Pure, unit-testable state machine for update check and installation lifecycle.
+/// A local UI hint only. Never persist a download URL, signature or installer here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Refusal {
+    version: String,
+    code: BlockCode,
+    seen: bool,
+}
+
+#[cfg(any(test, all(windows, feature = "real-engine")))]
+fn open_refusal(path: &Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    // Open the entry itself and check that same handle. A separate path check
+    // could race a replacement before the read.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.read(true).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    (meta.is_file() && meta.len() <= 1024).then_some(file)
+}
+
+/// Update check and installation lifecycle. No persistence unless a path is supplied.
 #[derive(Debug, Clone)]
 pub struct UpdateMachine {
     current: String,
@@ -460,6 +495,10 @@ pub struct UpdateMachine {
     manual: bool,
     failed: Option<UpdateFailure>,
     blocked: Option<BlockCode>,
+    blocked_known: bool,
+    refusal: Option<Refusal>,
+    refusal_path: Option<PathBuf>,
+    check_id: u64,
 }
 
 impl UpdateMachine {
@@ -479,6 +518,59 @@ impl UpdateMachine {
             manual: false,
             failed: None,
             blocked: None,
+            blocked_known: false,
+            refusal: None,
+            refusal_path: None,
+            check_id: 0,
+        }
+    }
+
+    #[cfg(any(test, all(windows, feature = "real-engine")))]
+    fn load_refusal(&mut self, dir: &Path) {
+        let path = dir.join("update-refusal.json");
+        self.refusal = open_refusal(&path)
+            .and_then(|f| serde_json::from_reader::<_, Refusal>(std::io::Read::take(f, 1024)).ok())
+            .filter(|r| {
+                r.code.remember_refusal()
+                    && is_update_for_channel(UpdateChannel::Beta, &self.current, &r.version) == Ok(true)
+            });
+        self.refusal_path = Some(path);
+        // A handoff marker takes precedence even if removing the old hint failed.
+        if self.failed.is_some() {
+            self.remember(None);
+        }
+    }
+
+    fn remember(&mut self, refusal: Option<Refusal>) {
+        if self.refusal == refusal {
+            return;
+        }
+        self.refusal = refusal;
+        let Some(path) = &self.refusal_path else { return };
+        // Best effort. An unwritable config folder must never prevent a retry or shutdown.
+        if let Some(r) = &self.refusal {
+            // Replace the directory entry, never truncate an existing file through a link.
+            let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+            if let Ok(file) = std::fs::File::create_new(&temp) {
+                if serde_json::to_writer(file, r).is_err() || std::fs::rename(&temp, path).is_err() {
+                    let _ = std::fs::remove_file(temp);
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    // Keep the current snapshot fresh. Only a subsequent matching check can quiet it.
+    #[cfg(any(test, windows, not(feature = "real-engine")))]
+    fn note_visibility(&mut self, visible: bool) {
+        if !visible || self.state != UpdateState::Error || self.failed.is_some() {
+            return;
+        }
+        if let Some(r) = &self.refusal {
+            if !r.seen && Some(r.code) == self.blocked && Some(&r.version) == self.available.as_ref() {
+                self.remember(Some(Refusal { seen: true, ..r.clone() }));
+            }
         }
     }
 
@@ -524,6 +616,7 @@ impl UpdateMachine {
             return Ok(false);
         }
         self.can_switch_channel()?;
+        self.check_id = self.check_id.wrapping_add(1);
         self.channel = channel;
         self.finish_check_up_to_date();
         Ok(true)
@@ -544,7 +637,7 @@ impl UpdateMachine {
         };
         let state = serde_json::from_value(v["state"].clone()).unwrap_or(UpdateState::Idle);
         let progress = v["progress"].as_f64().map(|p| p.clamp(0.0, 1.0));
-        Self {
+        let mut machine = Self {
             current: v["current"]
                 .as_str()
                 .unwrap_or(fallback_version)
@@ -562,7 +655,14 @@ impl UpdateMachine {
             manual: v["manual"].as_bool().unwrap_or(false),
             failed: serde_json::from_value(v["failed"].clone()).ok().flatten(),
             blocked: serde_json::from_value(v["blocked"].clone()).ok().flatten(),
+            ..Self::new(fallback_version, true)
+        };
+        if let Some(code) = machine.blocked.filter(|_| state == UpdateState::Error) {
+            machine.fail_install_blocked(code);
+            machine.note_visibility(v["blockedKnown"] == true);
+            machine.blocked_known = machine.refusal.as_ref().is_some_and(|r| r.seen);
         }
+        machine
     }
 
     /// Applies an optional `SEAM_MOCK_UPDATE_STATE` preset for quick UI preview in mock mode.
@@ -677,19 +777,19 @@ impl UpdateMachine {
                 });
             }
             // Windows refused the installer before Seam closed: Seam is still running.
-            "blocked" | "blocked-policy" => {
-                let code = if preset.trim().eq_ignore_ascii_case("blocked") {
-                    BlockCode::SmartAppControl
-                } else {
+            "blocked" | "blocked-policy" | "blocked-known" => {
+                let code = if preset.trim().eq_ignore_ascii_case("blocked-policy") {
                     BlockCode::Policy
+                } else {
+                    BlockCode::SmartAppControl
                 };
                 self.configured = true;
-                self.state = UpdateState::Error;
+                self.failed = None;
                 self.available = Some(next_mock_patch_version(&self.current));
                 self.notes = None;
-                self.progress_override = None;
-                self.message = Some(code.message().into());
-                self.blocked = Some(code);
+                self.fail_install_blocked(code);
+                self.blocked_known = preset.trim().eq_ignore_ascii_case("blocked-known");
+                self.note_visibility(self.blocked_known);
             }
             "unconfigured" => {
                 self.configured = false;
@@ -708,6 +808,7 @@ impl UpdateMachine {
         self.configured
     }
 
+    #[cfg(any(test, not(feature = "real-engine")))]
     pub fn state(&self) -> UpdateState {
         self.state
     }
@@ -730,6 +831,7 @@ impl UpdateMachine {
             UpdateState::Ready => Some(1.0),
             _ => None,
         };
+        let blocked = self.blocked.filter(|_| self.state == UpdateState::Error && self.available.is_some());
         UpdateSnapshot {
             current: self.current.clone(),
             channel: self.channel,
@@ -747,7 +849,8 @@ impl UpdateMachine {
             interrupts: compute_interrupts(base_snapshot),
             manual: self.manual,
             failed: self.failed.clone(),
-            blocked: self.blocked.filter(|_| self.state == UpdateState::Error),
+            blocked,
+            blocked_known: blocked.is_some() && self.blocked_known && self.failed.is_none(),
         }
     }
 
@@ -768,8 +871,10 @@ impl UpdateMachine {
         ) {
             return Ok(false);
         }
-        // Background checks stay quiet when an update is already advertised.
-        if manual || self.state != UpdateState::Available {
+        self.check_id = self.check_id.wrapping_add(1);
+        // A silent check can run while the person retries the current offer.
+        let quiet = self.state == UpdateState::Available || self.blocked.is_some_and(BlockCode::remember_refusal);
+        if manual || !quiet {
             self.state = UpdateState::Checking;
             self.message = None;
         }
@@ -792,10 +897,24 @@ impl UpdateMachine {
         self.total_bytes = None;
         self.progress_override = None;
         self.message = None;
+        self.blocked = None;
+        self.blocked_known = false;
+        if let (Some(r), Some(next)) = (&self.refusal, &self.available) {
+            if r.version == *next {
+                self.state = UpdateState::Error;
+                self.blocked = Some(r.code);
+                self.blocked_known = r.seen;
+                self.message = Some(r.code.message().into());
+            } else if is_update_for_channel(UpdateChannel::Beta, &r.version, next) == Ok(true) {
+                self.remember(None);
+            }
+        }
         Ok(())
     }
 
     pub fn finish_check_up_to_date(&mut self) {
+        self.blocked = None;
+        self.blocked_known = false;
         self.state = UpdateState::Idle;
         self.available = None;
         self.notes = None;
@@ -807,6 +926,11 @@ impl UpdateMachine {
 
     #[cfg(any(test, feature = "real-engine"))]
     pub fn finish_check_error(&mut self, manual: bool, message: String) {
+        if let Some(code) = self.blocked.filter(|code| code.remember_refusal()) {
+            self.state = UpdateState::Error;
+            self.message = Some(code.message().into());
+            return;
+        }
         self.blocked = None;
         if manual {
             self.state = UpdateState::Error;
@@ -822,7 +946,74 @@ impl UpdateMachine {
         }
     }
 
-    pub fn begin_download(&mut self) -> Result<(), String> {
+    /// Commit a check and its verified offer under the same lock. A retry or channel
+    /// change during a quiet check invalidates even a successful late response.
+    #[cfg(any(test, feature = "real-engine"))]
+    fn complete_check<T>(
+        &mut self,
+        id: u64,
+        manual: bool,
+        pending: &mut Option<T>,
+        result: Result<Option<T>, String>,
+        partial: bool,
+        describe: impl FnOnce(&T) -> (String, Option<String>),
+    ) -> Result<(), String> {
+        if id != self.check_id {
+            return Ok(());
+        }
+        let result = result.and_then(|offer| {
+            let offer = offer.map(|update| {
+                let (version, notes) = describe(&update);
+                (update, version, notes)
+            });
+            // A surviving manifest cannot withdraw a refused offer from the missing one.
+            // It can still confirm the same version or advertise a newer one.
+            if partial && pending.is_some() && self.blocked.is_some_and(BlockCode::remember_refusal) {
+                if let Some(current) = self.available.as_deref() {
+                    let replaces = offer.as_ref().is_some_and(|(_, next, _)| {
+                        current == next || is_update_for_channel(self.channel, current, next) == Ok(true)
+                    });
+                    if !replaces {
+                        return Err("Could not check all update sources.".into());
+                    }
+                }
+            }
+            if let Some((update, version, notes)) = offer {
+                self.finish_check_available(version, notes)?;
+                // A refused version is still an offer, including after a restart.
+                *pending = self.available.is_some().then_some(update);
+            } else {
+                self.finish_check_up_to_date();
+                *pending = None;
+            }
+            Ok(())
+        });
+        if let Err(msg) = result {
+            self.finish_check_error(manual, msg.clone());
+            if self.blocked.is_none() {
+                *pending = None;
+            }
+            if manual {
+                return Err(msg);
+            }
+        }
+        Ok(())
+    }
+
+    // Compare under the same lock that selects the installer. The page may still be
+    // showing an older snapshot when a background check replaces the offer.
+    fn begin_install(&mut self, expected_version: &str) -> Result<(), String> {
+        if self.available.as_deref() != Some(expected_version) {
+            return Err("The update changed. Review the current offer and try again.".into());
+        }
+        #[cfg(not(feature = "real-engine"))]
+        if self.state == UpdateState::Ready {
+            return Ok(());
+        }
+        self.begin_download()
+    }
+
+    fn begin_download(&mut self) -> Result<(), String> {
         if !self.configured {
             return Err("Automatic updates are not configured in this build.".into());
         }
@@ -838,6 +1029,7 @@ impl UpdateMachine {
         if !is_update_for_channel(self.channel, &self.current, avail)? {
             return Err("Refusing to install a version that is not newer than the current one.".into());
         }
+        self.check_id = self.check_id.wrapping_add(1);
         self.state = UpdateState::Downloading;
         self.downloaded_bytes = 0;
         self.total_bytes = None;
@@ -846,6 +1038,7 @@ impl UpdateMachine {
         // A new attempt: what is said from here on is about this one.
         self.failed = None;
         self.blocked = None;
+        self.blocked_known = false;
         Ok(())
     }
 
@@ -869,7 +1062,6 @@ impl UpdateMachine {
         }
     }
 
-    #[cfg(any(test, feature = "real-engine"))]
     pub fn fail_install(&mut self, message: String) {
         // Keep `available` and `notes` so the UI can offer Retry.
         self.state = UpdateState::Error;
@@ -878,18 +1070,28 @@ impl UpdateMachine {
         self.progress_override = None;
         self.message = Some(message);
         self.blocked = None;
+        self.blocked_known = false;
     }
 
     /// Windows refused to run the installer while Seam was still open. The update stays on
     /// offer; the error says what kind of refusal it was.
-    #[cfg(any(test, feature = "real-engine"))]
     pub fn fail_install_blocked(&mut self, code: BlockCode) {
         self.fail_install(code.message().into());
         self.blocked = Some(code);
+        self.remember(self.available.as_ref().filter(|_| code.remember_refusal()).map(|version| {
+            Refusal { version: version.clone(), code, seen: false }
+        }));
+    }
+
+    /// The installer was accepted. Even if the old version comes back, it can try again.
+    #[cfg(any(test, windows, not(feature = "real-engine")))]
+    fn installer_accepted(&mut self) {
+        self.remember(None);
     }
 
     #[cfg(any(test, all(feature = "mock-engine", not(feature = "real-engine"))))]
     pub fn finish_mock_install(&mut self) {
+        self.installer_accepted();
         if let Some(next) = self.available.take() {
             self.current = next;
         }
@@ -934,6 +1136,8 @@ impl UpdateController {
             .with_manual_install(!own_updates);
         machine.set_updated_notice(startup.show_updated_notice);
         machine.set_failure(startup.failure.clone());
+        #[cfg(windows)]
+        machine.load_refusal(&config_dir_for_marker());
         Self {
             inner: Mutex::new(ControllerInner {
                 machine,
@@ -1213,12 +1417,7 @@ fn build_updater(
         // update that is not a plain program file (see `install_on_windows`).
         let app_for_exit = app.clone();
         builder.on_before_exit(move || {
-            app_for_exit
-                .state::<UpdateController>()
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .handoff_started = true;
+            begin_windows_handoff(&app_for_exit);
             // Persist visibility, both versions and the log row before exiting into NSIS.
             save_restart_marker_for_app(&app_for_exit, None);
             // Always stop the engine cleanly (return cursor, release held keys, unmute speakers,
@@ -1230,42 +1429,34 @@ fn build_updater(
     builder.build().map_err(|e| describe_updater_error(&e))
 }
 
-/// Records a failed check and returns what the caller should get: the error for a manual check,
-/// the unchanged snapshot for a background one.
-#[cfg(feature = "real-engine")]
-fn check_failed(app: &AppHandle, manual: bool, msg: String) -> Reply<UpdateSnapshot> {
-    {
-        let ctrl = app.state::<UpdateController>();
-        let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending = None;
-        inner.machine.finish_check_error(manual, msg.clone());
-    }
-    crate::bridge::emit_snapshot(app);
-    if manual {
-        Err(msg)
-    } else {
-        current_update_snapshot(app)
+/// Called after presenting a refusal and when a hidden window returns to the foreground.
+#[cfg(all(windows, feature = "real-engine"))]
+pub(crate) fn note_visible_refusal(app: &AppHandle) {
+    let Some(ctrl) = app.try_state::<UpdateController>() else { return };
+    let visible = app.get_webview_window("main")
+        .is_some_and(|w| matches!(w.is_visible(), Ok(true)) && matches!(w.is_minimized(), Ok(false)));
+    if visible {
+        ctrl.inner.lock().unwrap_or_else(|e| e.into_inner()).machine.note_visibility(true);
     }
 }
 
 #[cfg(feature = "real-engine")]
 pub async fn run_check(app: &AppHandle, manual: bool) -> Reply<UpdateSnapshot> {
-    let channel = {
+    let check = {
         let ctrl = app.state::<UpdateController>();
         let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.installing || !inner.machine.begin_check(manual)? {
             None
         } else {
-            Some(inner.machine.channel())
+            Some((inner.machine.channel(), inner.machine.check_id))
         }
     };
-    let Some(channel) = channel else {
+    let Some((channel, id)) = check else {
         return current_update_snapshot(app);
     };
     crate::bridge::emit_snapshot(app);
 
-    // Every manifest of the channel is read on its own. One answer is enough: a manifest that is
-    // missing or unreachable only counts as a failure when no other manifest answered.
+    // One answer can announce an update. A partial answer cannot withdraw a pending retry.
     let mut found = Vec::new();
     let mut answered = false;
     let mut last_error = None;
@@ -1287,66 +1478,38 @@ pub async fn run_check(app: &AppHandle, manual: bool) -> Reply<UpdateSnapshot> {
         }
     }
 
-    // The channel was switched while the manifests were being read: this answer belongs to the
-    // old channel. The switch already cleared the state, so leave everything alone.
-    if app
-        .state::<UpdateController>()
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .machine
-        .channel()
-        != channel
-    {
-        return current_update_snapshot(app);
-    }
-
-    let newest = newest_candidate(found.iter().map(|u| u.version.as_str()));
-    let Some(update) = newest.map(|i| found.swap_remove(i)) else {
-        if !answered {
-            let msg = last_error.unwrap_or_else(|| "Could not reach the update server.".into());
-            return check_failed(app, manual, msg);
+    let partial = answered && last_error.is_some();
+    let result = match newest_candidate(found.iter().map(|u| u.version.as_str())) {
+        Some(i) => {
+            let update = found.swap_remove(i);
+            validate_download_url(update.download_url.as_str()).map(|()| Some(update))
         }
-        {
-            let ctrl = app.state::<UpdateController>();
-            let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.machine.finish_check_up_to_date();
-            inner.pending = None;
-        }
-        crate::bridge::emit_snapshot(app);
-        return current_update_snapshot(app);
+        None if answered => Ok(None),
+        None => Err(last_error.unwrap_or_else(|| "Could not reach the update server.".into())),
     };
-
-    if let Err(msg) = validate_download_url(update.download_url.as_str()) {
-        return check_failed(app, manual, msg);
-    }
-    let version = update.version.clone();
-    let notes = update.body.clone();
     let outcome = {
         let ctrl = app.state::<UpdateController>();
         let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = inner.machine.finish_check_available(version, notes);
-        inner.pending = (outcome.is_ok() && inner.machine.state() == UpdateState::Available)
-            .then_some(update);
-        outcome
+        let ControllerInner { machine, pending, .. } = &mut *inner;
+        machine.complete_check(id, manual, pending, result, partial, |u| (u.version.clone(), u.body.clone()))
     };
-    if let Err(msg) = outcome {
-        return check_failed(app, manual, msg);
-    }
     crate::bridge::emit_snapshot(app);
+    #[cfg(windows)]
+    note_visible_refusal(app);
+    outcome?;
     current_update_snapshot(app)
 }
 
 #[cfg(feature = "real-engine")]
-pub async fn run_install(app: &AppHandle) -> Reply<()> {
+pub async fn run_install(app: &AppHandle, expected_version: &str) -> Reply<()> {
     let (mut update, channel) = {
         let ctrl = app.state::<UpdateController>();
         let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.installing {
             return Err("An update is already being installed.".into());
         }
-        inner.machine.begin_download()?;
-        let Some(pending) = inner.pending.clone() else {
+        inner.machine.begin_install(expected_version)?;
+        let Some(pending) = inner.pending.clone().filter(|u| Some(&u.version) == inner.machine.available.as_ref()) else {
             let msg = "No verified update metadata is loaded. Check for updates again.".to_string();
             inner.machine.fail_install(msg.clone());
             drop(inner);
@@ -1627,11 +1790,7 @@ fn install_on_windows(
     // and log first, then the engine through its normal shutdown (cursor back, keys released).
     // If any of this panics, `installer` is dropped, which ends the suspended process, and
     // `run_install` starts Seam again.
-    app.state::<UpdateController>()
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .handoff_started = true;
+    begin_windows_handoff(app);
     save_restart_marker_for_app(app, None);
     crate::shutdown_engine(app);
     app.cleanup_before_exit();
@@ -1649,6 +1808,14 @@ fn install_on_windows(
     }
 }
 
+#[cfg(all(windows, feature = "real-engine"))]
+fn begin_windows_handoff(app: &AppHandle) {
+    let ctrl = app.state::<UpdateController>();
+    let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+    inner.handoff_started = true;
+    inner.machine.installer_accepted();
+}
+
 #[cfg(feature = "real-engine")]
 fn finish_install_blocked(app: &AppHandle, code: BlockCode) {
     let ctrl = app.state::<UpdateController>();
@@ -1657,6 +1824,8 @@ fn finish_install_blocked(app: &AppHandle, code: BlockCode) {
     inner.machine.fail_install_blocked(code);
     drop(inner);
     crate::bridge::emit_snapshot(app);
+    #[cfg(windows)]
+    note_visible_refusal(app);
 }
 
 #[cfg(feature = "real-engine")]
@@ -1671,13 +1840,14 @@ fn finish_install_error(app: &AppHandle, msg: String) {
 
 #[cfg(all(feature = "mock-engine", not(feature = "real-engine")))]
 pub async fn run_check(app: &AppHandle, manual: bool) -> Reply<UpdateSnapshot> {
-    let channel = {
+    let (channel, id) = {
         let ctrl = app.state::<UpdateController>();
         let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !inner.machine.begin_check(manual)? {
+            drop(inner);
             return current_update_snapshot(app);
         }
-        inner.machine.channel()
+        (inner.machine.channel(), inner.machine.check_id)
     };
     crate::bridge::emit_snapshot(app);
 
@@ -1686,7 +1856,7 @@ pub async fn run_check(app: &AppHandle, manual: bool) -> Reply<UpdateSnapshot> {
     {
         let ctrl = app.state::<UpdateController>();
         let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.machine.channel() != channel {
+        if inner.machine.check_id != id {
             drop(inner);
             return current_update_snapshot(app);
         }
@@ -1702,16 +1872,13 @@ pub async fn run_check(app: &AppHandle, manual: bool) -> Reply<UpdateSnapshot> {
 }
 
 #[cfg(all(feature = "mock-engine", not(feature = "real-engine")))]
-pub async fn run_install(app: &AppHandle) -> Reply<()> {
+pub async fn run_install(app: &AppHandle, expected_version: &str) -> Reply<()> {
     let already_ready = {
         let ctrl = app.state::<UpdateController>();
         let mut inner = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.machine.state() == UpdateState::Ready {
-            true
-        } else {
-            inner.machine.begin_download()?;
-            false
-        }
+        let ready = inner.machine.state() == UpdateState::Ready;
+        inner.machine.begin_install(expected_version)?;
+        ready
     };
 
     if !already_ready {
@@ -1797,8 +1964,8 @@ pub async fn check_update(app: AppHandle) -> Reply<Value> {
 }
 
 #[tauri::command]
-pub async fn install_update(app: AppHandle) -> Reply<()> {
-    run_install(&app).await
+pub async fn install_update(app: AppHandle, expected_version: String) -> Reply<()> {
+    run_install(&app, &expected_version).await
 }
 
 /// Saves this computer's update channel (`"stable"` or `"beta"`) and drops whatever the old
@@ -2402,6 +2569,244 @@ mod tests {
         assert_eq!(m.snapshot(&base).failed, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_update_loads_only_a_valid_bounded_file() {
+        const HINT: &[u8] = br#"{"version":"1.0.1","code":"policy","seen":true}"#;
+        for size in [0, 1, 1024, 1025] {
+            let dir = marker_dir();
+            if size != 0 {
+                let mut bytes = HINT.to_vec();
+                bytes.resize(size, b' ');
+                std::fs::write(dir.join("update-refusal.json"), bytes).unwrap();
+            }
+            let mut m = UpdateMachine::new("1.0.0", true);
+            m.load_refusal(&dir);
+            assert!(m.begin_download().is_err());
+            m.finish_check_available("1.0.1".into(), None).unwrap();
+            assert_eq!(m.blocked, (size == 1024).then_some(BlockCode::Policy));
+            assert_eq!(m.blocked_known, size == 1024);
+            if size != 1024 {
+                assert_eq!(m.state(), UpdateState::Available);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Developer Mode or symbolic link privilege"]
+    fn refused_update_ignores_a_link_to_a_valid_hint() {
+        let dir = marker_dir();
+        let target = dir.join("ordinary.json");
+        let bytes = br#"{"version":"1.0.1","code":"policy","seen":true}"#;
+        std::fs::write(&target, bytes).unwrap();
+        std::os::windows::fs::symlink_file(&target, dir.join("update-refusal.json")).unwrap();
+        let mut m = UpdateMachine::new("1.0.0", true);
+        m.load_refusal(&dir);
+        assert!(m.refusal.is_none());
+        m.finish_check_available("1.0.1".into(), None).unwrap();
+        assert_eq!(m.state(), UpdateState::Available);
+        assert!(!m.blocked_known);
+        assert_eq!(std::fs::read(target).unwrap(), bytes);
+    }
+
+    #[test]
+    fn refused_update_stays_retryable_across_silent_checks() {
+        let mut m = UpdateMachine::new("1.0.0", true);
+        m.apply_mock_preset("blocked-known");
+        let initial = serde_json::to_value(m.snapshot(&Value::Null)).unwrap();
+        assert_eq!(initial["state"], "error");
+        assert_eq!(initial["available"], "1.0.1");
+        assert_eq!(initial["blocked"], "smartAppControl");
+        assert_eq!(initial["blockedKnown"], true);
+        assert_eq!(m.begin_check(false), Ok(true));
+        assert_eq!(serde_json::to_value(m.snapshot(&Value::Null)).unwrap(), initial);
+        m.finish_check_error(false, "offline".into());
+        assert_eq!(serde_json::to_value(m.snapshot(&Value::Null)).unwrap(), initial);
+        assert_eq!(m.begin_check(true), Ok(true));
+        m.finish_check_available("1.0.1".into(), None).unwrap();
+        assert_eq!(serde_json::to_value(m.snapshot(&Value::Null)).unwrap(), initial);
+        m.begin_download().unwrap();
+        assert_eq!(m.available(), Some("1.0.1"));
+        assert_eq!(m.state(), UpdateState::Downloading);
+    }
+
+    #[test]
+    fn refused_update_hidden_during_a_recheck_stays_fresh() {
+        let mut m = UpdateMachine::new("1.0.0", true);
+        m.finish_check_available("1.0.1".into(), None).unwrap();
+        m.begin_download().unwrap();
+        m.fail_install_blocked(BlockCode::Policy);
+        assert_eq!(m.begin_check(false), Ok(true));
+        m.finish_check_available("1.0.1".into(), None).unwrap();
+        let snap = serde_json::to_value(m.snapshot(&Value::Null)).unwrap();
+        assert_eq!(snap["state"], "error");
+        assert_eq!(snap["blocked"], "policy");
+        assert_eq!(snap["blockedKnown"], false);
+    }
+
+    #[test]
+    fn refused_update_is_quiet_only_after_a_visible_window_and_another_check() {
+        for initially_visible in [false, true] {
+            let dir = marker_dir();
+            let mut m = UpdateMachine::new("1.0.0", true);
+            m.load_refusal(&dir);
+            m.finish_check_available("1.0.1".into(), None).unwrap();
+            m.begin_download().unwrap();
+            m.fail_install_blocked(BlockCode::AppControl);
+            m.note_visibility(initially_visible);
+            assert!(!m.snapshot(&Value::Null).blocked_known);
+
+            // A restart can restore a hint, never an offer or permission to download.
+            let mut restarted = UpdateMachine::new("1.0.0", true);
+            restarted.load_refusal(&dir);
+            assert!(restarted.begin_download().is_err());
+            let mut pending = None;
+            let describe = |v: &&str| (v.to_string(), None);
+            for visible_before_check in [initially_visible, true] {
+                assert_eq!(restarted.begin_check(false), Ok(true));
+                restarted
+                    .complete_check(restarted.check_id, false, &mut pending, Ok(Some("1.0.1")), false, describe)
+                    .unwrap();
+                let snap = restarted.snapshot(&Value::Null);
+                assert_eq!(snap.state, UpdateState::Error);
+                assert_eq!(snap.available.as_deref(), pending);
+                assert_eq!(pending, Some("1.0.1"));
+                assert_eq!(snap.blocked, Some(BlockCode::AppControl));
+                assert_eq!(snap.blocked_known, visible_before_check);
+                assert_eq!(snap.message.as_deref(), Some(BlockCode::AppControl.message()));
+                // Showing from the tray alone suffices, with no focus event.
+                restarted.note_visibility(true);
+                assert_eq!(restarted.snapshot(&Value::Null), snap);
+            }
+            assert_eq!(restarted.begin_check(false), Ok(true));
+            restarted
+                .complete_check(restarted.check_id, false, &mut pending, Err("offline".into()), false, describe)
+                .unwrap();
+            assert_eq!(pending, Some("1.0.1"));
+            assert!(restarted.snapshot(&Value::Null).blocked_known);
+            restarted.begin_download().unwrap();
+            restarted.fail_install_blocked(BlockCode::AppControl);
+            assert!(!restarted.snapshot(&Value::Null).blocked_known);
+            restarted.begin_download().unwrap();
+            restarted.installer_accepted();
+            let mut old = UpdateMachine::new("1.0.0", true);
+            old.load_refusal(&dir);
+            old.finish_check_available("1.0.1".into(), None).unwrap();
+            assert_eq!(old.state(), UpdateState::Available);
+        }
+    }
+
+    #[test]
+    fn refused_update_background_check_offers_a_newer_version_and_forgets_the_old_one() {
+        let dir = marker_dir();
+        let mut m = UpdateMachine::new("1.0.0", true);
+        m.load_refusal(&dir);
+        m.apply_mock_preset("blocked-known");
+        assert_eq!(m.begin_check(false), Ok(true));
+        m.finish_check_available("1.0.2".into(), None).unwrap();
+        let snap = m.snapshot(&Value::Null);
+        assert_eq!(snap.state, UpdateState::Available);
+        assert_eq!(snap.available.as_deref(), Some("1.0.2"));
+        assert!(!snap.blocked_known && snap.blocked.is_none() && snap.message.is_none());
+        let mut restarted = UpdateMachine::new("1.0.0", true);
+        restarted.load_refusal(&dir);
+        assert!(restarted.refusal.is_none());
+    }
+
+    #[test]
+    fn refused_update_retry_cannot_start_a_version_found_before_the_command_arrives() {
+        let mut m = UpdateMachine::new("1.0.0", true);
+        m.apply_mock_preset("blocked-known");
+        let clicked = m.available().unwrap().to_owned();
+        let mut pending = Some("1.0.1");
+        assert_eq!(m.begin_check(false), Ok(true));
+        m.complete_check(m.check_id, false, &mut pending, Ok(Some("1.0.2")), false, |v| {
+            (v.to_string(), None)
+        }).unwrap();
+        assert_eq!(pending, Some("1.0.2"));
+        assert!(m.begin_install(&clicked).is_err(), "the button offered {clicked}");
+        assert_eq!(m.state(), UpdateState::Available);
+        assert_eq!(m.available(), pending);
+        m.begin_install("1.0.2").unwrap();
+        assert_eq!(m.state(), UpdateState::Downloading);
+    }
+
+    #[test]
+    fn refused_update_partial_beta_outage_keeps_the_retry_until_a_newer_offer() {
+        let mut m = UpdateMachine::new("1.0.0", true).with_channel(UpdateChannel::Beta);
+        let beta = "1.1.0-beta.2";
+        m.finish_check_available(beta.into(), None).unwrap();
+        m.fail_install_blocked(BlockCode::Policy);
+        m.note_visibility(true);
+        let mut pending = Some(beta);
+        let describe = |v: &&str| (v.to_string(), None);
+        // The beta manifest failed. Stable answered with no update or an older version.
+        for offer in [Some(beta), None, Some("1.0.1")] {
+            assert_eq!(m.begin_check(false), Ok(true));
+            m.complete_check(m.check_id, false, &mut pending, Ok(offer), true, describe).unwrap();
+            assert_eq!(pending, Some(beta));
+            assert_eq!(m.available(), pending);
+            let snap = m.snapshot(&Value::Null);
+            assert_eq!(snap.blocked, Some(BlockCode::Policy));
+            assert!(snap.blocked_known);
+            let mut retry = m.clone();
+            retry.begin_install(beta).unwrap();
+            assert_eq!(retry.state(), UpdateState::Downloading);
+        }
+        // Both manifests answering with no update really does withdraw the offer.
+        let mut withdrawn = m.clone();
+        let mut old = pending;
+        assert_eq!(withdrawn.begin_check(false), Ok(true));
+        withdrawn.complete_check(withdrawn.check_id, false, &mut old, Ok(None), false, describe).unwrap();
+        assert_eq!(old, None);
+        assert!(withdrawn.begin_install(beta).is_err());
+
+        assert_eq!(m.begin_check(false), Ok(true));
+        m.complete_check(m.check_id, false, &mut pending, Ok(Some("1.1.0")), true, describe).unwrap();
+        assert_eq!(pending, Some("1.1.0"));
+        assert_eq!(m.state(), UpdateState::Available);
+        assert!(m.refusal.is_none());
+    }
+
+    #[test]
+    fn refused_update_late_check_cannot_replace_an_explicit_retry() {
+        let mut m = UpdateMachine::new("1.0.0", true);
+        m.apply_mock_preset("blocked-known");
+        let mut pending = Some("1.0.1");
+        assert_eq!(m.begin_check(false), Ok(true));
+        let id = m.check_id;
+        m.begin_download().unwrap();
+        m.complete_check(id, false, &mut pending, Ok(Some("1.0.2")), false, |v| (v.to_string(), None)).unwrap();
+        assert_eq!(m.state(), UpdateState::Downloading);
+        assert_eq!(pending, Some("1.0.1"));
+        assert_eq!(m.available(), pending);
+    }
+
+    #[test]
+    fn refused_update_only_remembers_application_control_and_policy() {
+        use BlockCode::*;
+        for code in [SmartAppControl, AppControl, Policy, Antivirus, AccessDenied, Other] {
+            let mut m = UpdateMachine::new("1.0.0", true);
+            m.finish_check_available("1.0.1".into(), None).unwrap();
+            m.fail_install_blocked(code);
+            m.note_visibility(true);
+            m.finish_check_available("1.0.1".into(), None).unwrap();
+            let snap = m.snapshot(&Value::Null);
+            let known = matches!(code, SmartAppControl | AppControl | Policy);
+            assert_eq!(snap.blocked, known.then_some(code));
+            assert_eq!(snap.blocked_known, known);
+            if known {
+                let text = snap.message.unwrap();
+                assert!(!text.contains("will not help"));
+                assert!(if code == SmartAppControl {
+                    text.contains("Windows could not confirm") && text.ends_with("It may allow it later.")
+                } else {
+                    text.contains("The update can be installed only if that policy allows it.")
+                });
+            }
+        }
     }
 
     #[test]

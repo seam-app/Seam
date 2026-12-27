@@ -9,6 +9,7 @@
 //! `seam-return-log` thread, the only one that touches the file. Rotates once to
 //! `cursor-return.previous.tsv`. Rows hold numbers and fixed words only: no positions, no keys,
 //! no names of programs, devices or computers.
+//! The separate cursor-crossing log records coarse edge and movement classes on focus returns.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};

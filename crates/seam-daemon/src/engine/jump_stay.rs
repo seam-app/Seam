@@ -94,10 +94,25 @@ impl HotState {
         if action == HotkeyAction::Clipboard {
             return self.open_history();
         }
+        self.return_fix.cancel();
         let order = self.jump_order.clone();
         let choice = jump_choice(action, &order, self.session.focus().host, self.session.back_host(), |host| {
             self.can_take_cursor(host)
         });
+        #[cfg(test)]
+        if matches!(action, HotkeyAction::Jump(_)) {
+            let local = self.session.local_host();
+            let slot = order.iter().position(|id| *id == local);
+            let target = match &choice {
+                JumpChoice::To(host) if *host == local => "keyboard",
+                JumpChoice::To(host) if *host == self.session.focus().host => "current remote",
+                JumpChoice::To(_) => "other remote",
+                JumpChoice::NoSuchComputer => "missing",
+                JumpChoice::Unavailable(_) => "unavailable",
+                JumpChoice::Nowhere => "none",
+            };
+            super::JUMP_AT_KEY.set(Some((slot, target)));
+        }
         let host = match choice {
             JumpChoice::To(host) => host,
             JumpChoice::NoSuchComputer => return (Vec::new(), Cue::new("jump:noComputer", None)),

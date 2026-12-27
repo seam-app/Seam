@@ -45,9 +45,7 @@ pub enum FailureReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BlockCode {
-    /// Windows Smart App Control refused the installer because it has no publisher signature.
-    /// Windows offers no per-file way past it, and Seam looks for none. The installed version
-    /// keeps working; a signed installer is what ends this.
+    /// Windows Smart App Control refused the installer. Seam never bypasses that decision.
     SmartAppControl,
     /// An application-control (code integrity) policy refused the file, on a computer where
     /// Smart App Control is not what enforces it (a policy of an organisation, for example).
@@ -95,14 +93,17 @@ impl BlockCode {
         }
     }
 
-    /// The sentence under the title of the update popover. It names no setting to switch off and
-    /// offers another attempt only where one can help.
+    pub fn remember_refusal(self) -> bool {
+        matches!(self, Self::SmartAppControl | Self::AppControl | Self::Policy)
+    }
+
+    /// Fallback copy for the update popover. The page can also name the version.
     pub fn message(self) -> &'static str {
         match self {
-            Self::SmartAppControl => "Smart App Control, a Windows protection, didn't let the installer run because it is not signed yet. Trying again or downloading it by hand will not help on this computer. Seam keeps working on this version.",
-            Self::AppControl => "An app control policy on this computer didn't let the installer run. Trying again will not help here. If an organization manages this computer, its administrator can help. Seam keeps working on this version.",
+            Self::SmartAppControl => "Smart App Control, a Windows protection, didn't let the installer run. Windows could not confirm that this version of Seam is safe. It may allow it later.",
+            Self::AppControl => "An app control policy on this computer didn't let the installer run. The update can be installed only if that policy allows it. If an organization manages this computer, its administrator can help.",
             Self::Antivirus => "Security software on this computer stopped the installer. You can try again later. Seam keeps working on this version.",
-            Self::Policy => "A policy on this computer doesn't allow the installer to run. Trying again will not help here. If an organization manages this computer, its administrator can help. Seam keeps working on this version.",
+            Self::Policy => "A policy on this computer doesn't allow the installer to run. The update can be installed only if that policy allows it. If an organization manages this computer, its administrator can help.",
             Self::AccessDenied => "Windows didn't let the installer start. You can try again or install it from the download page. Seam keeps working on this version.",
             Self::Other => "The installer couldn't start. You can try again or install it from the download page. Seam keeps working on this version.",
         }
